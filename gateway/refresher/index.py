@@ -8,14 +8,20 @@ model surface current WITHOUT a human in the loop, and does it safely:
 
   1. Probe the live Mantle catalog by invocation (gateway/refresher/probe_core),
      producing a fresh capability matrix (chat_completions / responses /
-     messages), correctly path-aware and account-gate aware.
+     messages), correctly path-aware and account-gate aware. A probe that
+     ended in a timeout, a 429 or a 5xx decides nothing: that model keeps the
+     state it has in the served list (in if it was in, out if it was out),
+     and the run's report and notification name it. The served list is what
+     _current_caps reads: empty where the interceptor has no MODEL_CAPS
+     variable (the metering interceptor as deployed, which serves the file in
+     its package), and there such a model stays out.
 
   2. COLLAPSE GUARD — refuse to apply a matrix that catastrophically shrinks a
      currently-populated lane (a transient Mantle blip can 400 everything). A
      bad probe must never empty every user's model dropdown; instead we alert
      and leave the last-good list in place.
 
-  3. Apply the matrix to the interceptor Lambda's MODEL_CAPS environment
+  3. Apply the settled lists to the interceptor Lambda's MODEL_CAPS environment
      variable (that's where the capability list lives — no gateway config
      change needed to refresh the listing).
 
@@ -27,10 +33,12 @@ model surface current WITHOUT a human in the loop, and does it safely:
      models appear in the dropdown but 400 on selection.
 
   5. Notify via SNS with a human-readable diff (+added / -removed per lane), or
-     an alert if the guard tripped or the run failed.
+     an alert if the guard tripped or the run failed. A run that changes
+     nothing notifies only when it has undecided models to name.
 
-Idempotent: if the fresh matrix equals what's already live, it does nothing
-(beyond the connector re-snapshot, which is itself idempotent).
+Idempotent: if the settled lists equal what's already live, it writes nothing
+(beyond the connector re-snapshot, which is itself idempotent, and the
+notification that names undecided models when there are any).
 
 Environment:
   INTERCEPTOR_FUNCTION_NAME  interceptor Lambda whose MODEL_CAPS we update (required)
@@ -61,7 +69,7 @@ import os
 
 import boto3
 
-from probe_core import CAPS_COMMENT, probe_matrix
+from probe_core import CAPS_COMMENT, LANES, kept_text, probe_matrix, settle
 
 REGION = os.environ.get("MANTLE_REGION") or os.environ.get("AWS_REGION", "us-east-1")
 INTERCEPTOR = os.environ["INTERCEPTOR_FUNCTION_NAME"]
@@ -71,8 +79,6 @@ CONNECTOR_TARGET_NAME = os.environ.get("CONNECTOR_TARGET_NAME", "bedrock")
 CONNECTOR_ID = os.environ.get("CONNECTOR_ID", "bedrock-mantle")
 SNS_TOPIC_ARN = os.environ.get("SNS_TOPIC_ARN", "")
 COLLAPSE_MIN_RATIO = float(os.environ.get("COLLAPSE_MIN_RATIO", "0.5"))
-
-LANES = ("chat_completions", "responses", "messages")
 
 _lambda = boto3.client("lambda")
 _agc = boto3.client("bedrock-agentcore-control")
@@ -180,10 +186,17 @@ def handler(event, context):
         _notify("model-refresher: PROBE FAILED", f"Region {REGION}: {e}\nNo changes applied.")
         raise
 
-    # 2. Compare to what's live.
+    # 2. Compare to what's live. A model the probe could not decide (timeout,
+    # 429, 5xx) stays as the served list has it, so it never shows in the diff.
     env_vars, current = _current_caps()
-    fresh_caps = {lane: fresh[lane] for lane in LANES}
+    fresh_caps, kept = settle(fresh, current)
     diff = _diff(current, fresh_caps)
+    unknown = kept_text(kept)
+    unknown_note = (
+        "\n\nNo answer from these probes (timeout, 429 or 5xx); each model keeps "
+        f"the state it had:\n{unknown}" if unknown else "")
+    if unknown:
+        _log("undecided probes, state kept: " + unknown.replace("\n", " | "))
 
     if not diff:
         # No listing change. Still re-snapshot the connector so any model that
@@ -193,7 +206,11 @@ def handler(event, context):
         except Exception as e:  # noqa: BLE001
             _log(f"connector re-snapshot failed (non-fatal): {e}")
         _log("no capability change; MODEL_CAPS unchanged")
-        return {"changed": False, "region": REGION, "caps": {k: len(v) for k, v in fresh_caps.items()}}
+        if unknown:
+            _notify("model-refresher: no change; some probes got no answer",
+                    f"Region {REGION}. MODEL_CAPS unchanged.{unknown_note}")
+        return {"changed": False, "region": REGION, "unknown": kept,
+                "caps": {k: len(v) for k, v in fresh_caps.items()}}
 
     # 3. Collapse guard.
     tripped, why = _collapse_tripped(current, fresh_caps)
@@ -202,9 +219,9 @@ def handler(event, context):
             "model-refresher: COLLAPSE GUARD TRIPPED — no changes applied",
             f"Region {REGION}. A lane shrank suspiciously (likely a transient Mantle "
             f"error), so the live list was left untouched.\n\nGuard hit: {why}\n\n"
-            f"Proposed diff (NOT applied):\n{diff}",
+            f"Proposed diff (NOT applied):\n{diff}{unknown_note}",
         )
-        return {"changed": False, "guard_tripped": True, "reason": why}
+        return {"changed": False, "guard_tripped": True, "reason": why, "unknown": kept}
 
     # 4. Apply the new MODEL_CAPS to the interceptor ($LATEST).
     new_env = dict(env_vars)
@@ -229,7 +246,7 @@ def handler(event, context):
             "model-refresher: connector re-snapshot FAILED",
             f"Region {REGION}. The connector re-snapshot failed — new models may "
             f"list yet 404 on selection until the connector target is refreshed."
-            f"\n\nError: {e}\n\nDiff:\n{diff}",
+            f"\n\nError: {e}\n\nDiff:\n{diff}{unknown_note}",
         )
 
     # 6. If the gateway invokes via an alias→published-version (metering module),
@@ -244,15 +261,16 @@ def handler(event, context):
                 f"Region {REGION}. MODEL_CAPS was written to $LATEST but the gateway "
                 f"invokes the interceptor via alias {INTERCEPTOR_ALIAS!r}, and publishing "
                 f"a new version / repointing the alias failed — so the new list is NOT "
-                f"serving traffic yet. Re-run once resolved.\n\nError: {e}\n\nDiff:\n{diff}",
+                f"serving traffic yet. Re-run once resolved.\n\nError: {e}\n\nDiff:\n{diff}"
+                f"{unknown_note}",
             )
             return {"changed": True, "alias_promote_failed": True,
-                    "resnapshot_failed": resnapshot_failed, "diff": diff}
+                    "resnapshot_failed": resnapshot_failed, "diff": diff, "unknown": kept}
 
     if resnapshot_failed:
-        return {"changed": True, "resnapshot_failed": True, "diff": diff}
-    _notify("model-refresher: model list updated", f"Region {REGION}.\n\n{diff}")
-    return {"changed": True, "region": REGION, "diff": diff,
+        return {"changed": True, "resnapshot_failed": True, "diff": diff, "unknown": kept}
+    _notify("model-refresher: model list updated", f"Region {REGION}.\n\n{diff}{unknown_note}")
+    return {"changed": True, "region": REGION, "diff": diff, "unknown": kept,
             "caps": {k: len(v) for k, v in fresh_caps.items()}}
 
 

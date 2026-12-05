@@ -8,3 +8,6 @@ cryptography
 # pipe/metering_filter.py declares its valves as a pydantic model (Open WebUI's own).
 pydantic>=2,<3
 pytest==9.1.1
+# gateway/refresher/probe_core.py sends its probes with requests (the refresher
+# function's own package; test_model_refresher.py stubs the calls).
+requests>=2.31.0

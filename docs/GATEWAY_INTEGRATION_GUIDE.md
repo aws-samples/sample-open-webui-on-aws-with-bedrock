@@ -164,9 +164,14 @@ git diff -- config/model-capabilities.json
 ```
 
 The probe tries the supported candidate API paths for every available Mantle
-catalog model. A successful response—or a timeout after request acceptance—is
-treated as lane support; an observed account gate excludes the model. That
-heuristic is useful evidence, not a service-level guarantee.
+catalog model. Only a successful response is treated as lane support; an
+observed account gate excludes the model. A probe that ends in a timeout, a 429
+or a 5xx decides nothing: that model keeps the lane membership it had (in the
+snapshot file for this command, in the served list for the scheduled refresher)
+and the run names it. With `--metering`, the interceptor as deployed serves the
+snapshot in its package and the refresher reads its served list as empty until
+a run has written one, so there such a model stays out. That heuristic is
+useful evidence, not a service-level guarantee.
 
 ### Scheduled refresh
 
@@ -183,7 +188,9 @@ Then run `./deploy.sh` with the deployment's usual flags. The opt-in refresher:
 2. refuses a suspicious collapse of a previously populated lane;
 3. updates the interceptor's served capability configuration;
 4. updates the target so connector routing can refresh; and
-5. publishes a lane diff to the `ModelRefreshTopicArn` SNS topic.
+5. publishes a lane diff to the `ModelRefreshTopicArn` SNS topic, with the
+   models whose probes got no answer (timeout, 429 or 5xx) and so kept their
+   state. A run with such models and no diff still publishes their names.
 
 It is off by default. A later CDK deployment starts from the checked-in snapshot,
 so commit intentional probe results even when live refresh is enabled.
