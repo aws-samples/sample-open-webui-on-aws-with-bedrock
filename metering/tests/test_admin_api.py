@@ -615,7 +615,7 @@ def test_the_sweeper_leaves_an_estimate_a_reset_closed(table, monkeypatch):
     monkeypatch.setattr(sweeper, "_metric", lambda *a, **k: None)
     after_reset = _snapshot(table)
     sweeper.handler({}, None)  # its query asks for OPEN: a RESET estimate is not in it
-    assert sweeper._resolve(stale, 2_000_000_000) == (sweeper.SETTLED, 0.0)  # and its write holds only on OPEN
+    assert sweeper._resolve(stale, 2_000_000_000) == (sweeper.SETTLED, 0.0, [])  # and its write holds only on OPEN
     assert _snapshot(table) == after_reset
 
 

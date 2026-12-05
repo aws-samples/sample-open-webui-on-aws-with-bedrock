@@ -12,6 +12,10 @@
 //     metering's own fault. It names exactly the reasons the interceptor
 //     answers with a 503 or a 500, read here from the interceptor's own table,
 //     so a reason added there without the alarm fails this test.
+//  3. One alarm notifies the alerts topic when the sweeper's runs fail for 15
+//     minutes on end: the Errors of that function, in each of 3 periods of 5
+//     minutes, a period with no run not counted. The schedule is the only
+//     retry, so a failed run is one error.
 //
 // Credential-free, the same way as `npm run synth:offline`.
 
@@ -154,5 +158,52 @@ describe('what the metering stack shows and tells its operator', () => {
     for (const callers of ['quota', 'rate', 'contention', 'no_token', 'token_unverified', 'no_subject', 'body', 'output_tokens']) {
       expect(reasons).not.toContain(callers);
     }
+  });
+
+  test('one alarm tells the alerts topic when the sweeper fails for 15 minutes on end', () => {
+    const topics = ofType('AWS::SNS::Topic');
+    expect(topics).toHaveLength(1);
+    const sweepers = ofType('AWS::Lambda::Function')
+      .filter(([, r]) => r.Properties.FunctionName === 'open-webui-metering-sweeper');
+    expect(sweepers).toHaveLength(1);
+    const sweeper = sweepers[0][0];
+
+    const alarms = ofType('AWS::CloudWatch::Alarm').map(([, r]) => r.Properties);
+    const found = alarms.filter((a) => a.AlarmName === 'open-webui-metering-sweeper-errors');
+    expect(found).toHaveLength(1);
+    const alarm = found[0];
+    expect(alarm.AlarmActions).toEqual([{ Ref: topics[0][0] }]);
+    expect(alarm.ActionsEnabled).not.toBe(false);
+
+    // Lambda's own count of failed invocations, of this function and no other.
+    expect(alarm.Metrics).toBeUndefined();
+    expect(alarm.Namespace).toBe('AWS/Lambda');
+    expect(alarm.MetricName).toBe('Errors');
+    expect(alarm.Dimensions).toEqual([{ Name: 'FunctionName', Value: { Ref: sweeper } }]);
+    expect(alarm.Statistic).toBe('Sum');
+
+    // An error in each of 3 consecutive 5-minute periods (the schedule's
+    // rate): not one failed run, and not a period without a run.
+    expect(alarm.Period).toBe(300);
+    expect(alarm.ComparisonOperator).toBe('GreaterThanOrEqualToThreshold');
+    expect(alarm.Threshold).toBe(1);
+    expect(alarm.EvaluationPeriods).toBe(3);
+    expect(alarm.DatapointsToAlarm).toBe(3);
+    expect(alarm.TreatMissingData).toBe('notBreaching');
+
+    // The period is the schedule's: one scheduled run in each.
+    const schedules = ofType('AWS::Events::Rule')
+      .filter(([, r]) => JSON.stringify(r.Properties.Targets ?? []).includes(`"${sweeper}"`));
+    expect(schedules).toHaveLength(1);
+    expect(schedules[0][1].Properties.ScheduleExpression).toBe('rate(5 minutes)');
+    expect(schedules[0][1].Properties.State).toBe('ENABLED');
+
+    // Lambda does not run a failed scheduled run again: one failed run is
+    // one error, so 3 periods with an error are 3 failed runs.
+    const retries = ofType('AWS::Lambda::EventInvokeConfig')
+      .filter(([, r]) => JSON.stringify(r.Properties.FunctionName) === JSON.stringify({ Ref: sweeper }));
+    expect(retries).toHaveLength(1);
+    expect(retries[0][1].Properties.MaximumRetryAttempts).toBe(0);
+    expect(retries[0][1].Properties.Qualifier).toBe('$LATEST');
   });
 });

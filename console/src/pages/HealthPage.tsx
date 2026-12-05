@@ -159,7 +159,7 @@ export default function HealthPage() {
             <Header
               variant="h2"
               counter={`(${estimates.data?.estimates.length ?? 0})`}
-              description="Admission reservations currently in force. Anything older than 15 minutes resolves on the sweeper's next pass."
+              description="Admission reservations currently in force. Anything older than 15 minutes is closed by the sweeper's next run; one that stays is held by another write or cannot be closed (the sweeper's log names it)."
             >
               Open reservations
             </Header>

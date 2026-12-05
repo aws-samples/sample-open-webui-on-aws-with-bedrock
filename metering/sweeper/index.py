@@ -23,6 +23,15 @@ a counter reset) closed first is skipped. One whose transaction DynamoDB
 cancelled because another write held the estimate or its counter stays OPEN
 and is taken by the next run. SweptEstimates and SweptEstimateUSD count only
 what this function closed.
+
+An estimate whose transaction is cancelled for any other cause cannot be
+closed by this function. It is logged as an error and stays OPEN, the run goes
+on to the estimates behind it, and once the pages are finished and the metrics
+and the summary line are out the run fails, so the function's Errors metric
+(and the alarm on it) shows that such an estimate exists. A write error that
+is not a cancellation (throttling, the table or the role refusing) ends the
+run where it is, after the metrics and the summary line for what it had
+closed ("complete": false); the next scheduled run starts over.
 """
 
 import datetime
@@ -59,11 +68,17 @@ def _metric(name: str, value: float, unit: str = "Count"):
 SWEPT = "swept"  # closed by this function
 SETTLED = "settled"  # no longer OPEN: a settlement or a reset closed it first
 CONFLICT = "conflict"  # another write held one of its rows: still OPEN, for the next run
+FAILED = "failed"  # cancelled for a cause that is neither: still OPEN, and the run fails at its end
 
 
-def _resolve(est: dict, now: int) -> tuple[str, float]:
-    """Close one estimate. Returns what happened and the amount closed (0
-    unless SWEPT)."""
+class EstimatesNotClosed(RuntimeError):
+    """Raised at the end of a run that met estimates it could not close."""
+
+
+def _resolve(est: dict, now: int) -> tuple[str, float, list[str]]:
+    """Close one estimate. Returns what happened, the amount closed (0 unless
+    SWEPT) and, for FAILED, the codes of the cancellation's reasons (one per
+    item of the transaction, empty when DynamoDB gave none)."""
     key = est["pk"]["S"]  # EST#<idem-key>
     sub = est.get("sub", {}).get("S", "unknown")
     # The estimate's own time dates what is written for it: the ledger row's
@@ -153,7 +168,7 @@ def _resolve(est: dict, now: int) -> tuple[str, float]:
         ]
     try:
         ddb.transact_write_items(TransactItems=tx)
-        return SWEPT, usd
+        return SWEPT, usd, []
     except ClientError as e:
         if e.response.get("Error", {}).get("Code") != "TransactionCanceledException":
             raise
@@ -162,19 +177,37 @@ def _resolve(est: dict, now: int) -> tuple[str, float]:
         if codes and codes[0] == "ConditionalCheckFailed":
             # a settle raced us and won — correct outcome, nothing to do
             log.info(f"estimate {key} settled concurrently; skipped")
-            return SETTLED, 0.0
+            return SETTLED, 0.0, []
         if "TransactionConflict" in codes and not set(codes) - {"None", "TransactionConflict"}:
             # an admission, a settlement or a reset was writing the estimate
             # or its counter: nothing says the estimate is closed
             log.info(f"estimate {key} not swept: conflict with another write; left for the next run")
-            return CONFLICT, 0.0
-        raise  # cancelled for a cause that is neither: a failure of the store
+            return CONFLICT, 0.0, []
+        # Cancelled for a cause that is neither. Nothing was written (a
+        # transaction is all or nothing), and the cause may last as long as
+        # the estimate does: the caller goes on to the ones behind it.
+        log.error(f"estimate {key} not closed: transaction cancelled, reasons [{', '.join(codes) or 'none given'}]; "
+                  "it stays OPEN")
+        return FAILED, 0.0, codes
+
+
+def _report(resolved: int, resolved_usd: float, settled: int, conflicts: int, failed: int, complete: bool):
+    """The metrics and the summary line of one run, once. complete is false
+    for a run that an error ended before its last page."""
+    if resolved:
+        _metric("SweptEstimates", resolved)
+        _metric("SweptEstimateUSD", resolved_usd, "None")
+    log.info(json.dumps({"resolved": resolved, "usd": round(resolved_usd, 6), "mode": MODE,
+                         "settled_concurrently": settled, "conflicts": conflicts, "failed": failed,
+                         "complete": complete}))
 
 
 def handler(event, context):
     now = int(time.time())
     cutoff = now - MAX_STREAM_SECONDS
-    resolved, resolved_usd, settled, conflicts = 0, 0.0, 0, 0
+    resolved, resolved_usd, settled, conflicts, failed = 0, 0.0, 0, 0, 0
+    first_failed = ""
+    complete = False
     kwargs = {
         "TableName": TABLE,
         "IndexName": "estimates",
@@ -183,23 +216,33 @@ def handler(event, context):
         "ExpressionAttributeValues": {":open": {"S": "OPEN"}, ":cutoff": {"N": str(cutoff)}},
         "Limit": 200,
     }
-    while True:
-        page = ddb.query(**kwargs)
-        for est in page.get("Items", []):
-            outcome, usd = _resolve(est, now)
-            if outcome == SWEPT:
-                resolved += 1
-                resolved_usd += usd
-            elif outcome == SETTLED:
-                settled += 1
-            else:
-                conflicts += 1
-        lek = page.get("LastEvaluatedKey")
-        if not lek:
-            break
-        kwargs["ExclusiveStartKey"] = lek
-    if resolved:
-        _metric("SweptEstimates", resolved)
-        _metric("SweptEstimateUSD", resolved_usd, "None")
-    log.info(json.dumps({"resolved": resolved, "usd": round(resolved_usd, 6), "mode": MODE,
-                         "settled_concurrently": settled, "conflicts": conflicts}))
+    try:
+        while True:
+            page = ddb.query(**kwargs)
+            for est in page.get("Items", []):
+                outcome, usd, codes = _resolve(est, now)
+                if outcome == SWEPT:
+                    resolved += 1
+                    resolved_usd += usd
+                elif outcome == SETTLED:
+                    settled += 1
+                elif outcome == CONFLICT:
+                    conflicts += 1
+                else:
+                    failed += 1
+                    if failed == 1:
+                        first_failed = f"{est['pk']['S']} [{', '.join(codes) or 'none given'}]"
+            lek = page.get("LastEvaluatedKey")
+            if not lek:
+                complete = True
+                break
+            kwargs["ExclusiveStartKey"] = lek
+    finally:
+        # Also on the way out with an error (a read or a write the store or
+        # the role refused): what this run closed is closed, and is reported.
+        _report(resolved, resolved_usd, settled, conflicts, failed, complete)
+    if failed:
+        # The run did all it could and still fails: an estimate that cannot be
+        # closed holds its amount on a user's counter until it expires.
+        raise EstimatesNotClosed(
+            f"{failed} estimate(s) could not be closed and stay OPEN; the first: {first_failed}")

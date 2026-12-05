@@ -225,10 +225,38 @@ export class MeteringStack extends cdk.Stack {
     });
     this.table.grantReadWriteData(sweeperFn);
     sweeperFn.addToRolePolicy(metricsPolicy);
+    // The schedule invokes asynchronously, and Lambda would run a failed
+    // asynchronous invocation twice more (about 1 and 3 minutes later): one
+    // failed scheduled run would be three runs and up to three Errors. The
+    // schedule is the retry: the next run is 5 minutes later and reads the
+    // same estimates. With 0, a failed scheduled run is one run and one Error,
+    // which is what the alarm below counts.
+    sweeperFn.configureAsyncInvoke({ retryAttempts: 0 });
     new events.Rule(this, 'SweeperSchedule', {
       schedule: events.Schedule.rate(cdk.Duration.minutes(5)),
       targets: [new targets.LambdaFunction(sweeperFn)],
     });
+    // A run fails when it met an estimate it could not close (it has closed
+    // the others first), when the table or the role refused it, or when it
+    // ran out of time. One failed run is not news: the next one starts over.
+    // Three 5-minute periods in a row with an error are 15 minutes in which
+    // estimates the sweeper should have closed may still be on users' counters.
+    // A period with no run at all has no datapoint and does not breach.
+    const sweeperErrorsAlarm = new cloudwatch.Alarm(this, 'SweeperErrorsAlarm', {
+      alarmName: `${envPrefix}open-webui-metering-sweeper-errors`,
+      alarmDescription:
+        'The metering sweeper failed in each of 3 consecutive 5-minute periods: an estimate it cannot close '
+        + '(its key and the reasons are in the function\'s log), the table or the role refusing its reads or '
+        + 'writes, or runs cut off by the timeout. '
+        + 'docs/METERING.md, "Orphaned estimates and direct callers".',
+      metric: sweeperFn.metricErrors({ statistic: 'Sum', period: cdk.Duration.minutes(5) }),
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      threshold: 1,
+      evaluationPeriods: 3,
+      datapointsToAlarm: 3,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    sweeperErrorsAlarm.addAlarmAction(new cwactions.SnsAction(this.alertsTopic));
 
     // ── Rollup: group counters from the table stream (outside the settle tx) ─
     const rollupFn = new lambda.Function(this, 'RollupFn', {
