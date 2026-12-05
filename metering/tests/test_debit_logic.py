@@ -150,6 +150,8 @@ class _FakeTable:
         self.catalog_error = None
         self.unprocessed = False
         self.conflicts = 0  # transactions to cancel for a concurrent write
+        self.conflict_at = []  # each key: one transaction cancelled for a concurrent write to that row
+        self.transactions = []  # every transaction sent, written or not
         self.between = []  # each is called once, after a settle's reads and before its write
         for r in pricing:
             self.put(r)
@@ -157,10 +159,11 @@ class _FakeTable:
     def put(self, item):
         self.rows[(item["pk"]["S"], item["sk"]["S"])] = copy.deepcopy(item)
 
-    def open_estimate(self, key, sub, created_at, usd="0.01", model=MODEL):
+    def open_estimate(self, key, sub, created_at, usd="0.01", model=MODEL, window=None):
         self.put({"pk": {"S": f"EST#{key}"}, "sk": {"S": "EST"}, "state": {"S": "OPEN"},
                   "sub": {"S": sub}, "model": {"S": model}, "usd": {"N": usd},
-                  "created_at": {"N": str(created_at)}})
+                  "created_at": {"N": str(created_at)},
+                  **({"window": {"S": window}} if window else {})})
 
     def counter(self):
         return {k: float(v["N"]) for k, v in self.rows.get(COUNTER, {}).items() if "N" in v}
@@ -242,6 +245,7 @@ class _FakeTable:
                            "CancellationReasons": [{"Code": c} for c in codes]}, "TransactWriteItems")
 
     def transact_write_items(self, TransactItems):
+        self.transactions.append(copy.deepcopy(TransactItems))
         if self.between:
             self.between.pop(0)()
         ops = []
@@ -249,11 +253,17 @@ class _FakeTable:
             (kind, op), = t.items()
             src = op["Item"] if kind == "Put" else op["Key"]
             ops.append((kind, (src["pk"]["S"], src["sk"]["S"]), op))
+        # as DynamoDB: "Transaction request cannot include multiple operations on one item"
+        assert len({key for _, key, _ in ops}) == len(ops), [key for _, key, _ in ops]
         if not all(self._check(key, op) for _, key, op in ops):
             self._cancel(["None" if self._check(key, op) else "ConditionalCheckFailed" for _, key, op in ops])
         if self.conflicts:
             self.conflicts -= 1
             self._cancel(["TransactionConflict"] + ["None"] * (len(ops) - 1))
+        if self.conflict_at:
+            held = self.conflict_at.pop(0)
+            assert held in [key for _, key, _ in ops], held
+            self._cancel(["TransactionConflict" if key == held else "None" for _, key, _ in ops])
         for kind, key, op in ops:
             if kind == "Put":
                 self.put(op["Item"])
@@ -573,6 +583,171 @@ FIRST = {"input_tokens": 1000, "output_tokens": 400}
 BOTH = {"input_tokens": 2450, "output_tokens": 650}
 
 
+# ── An estimate of one month settled by a usage event of the next ───────────
+# The interceptor adds an estimate to the counter of the month of its
+# admission; the settlement takes it off that counter, not the event's.
+
+JUNE = ("USE#alice#2026-06", "COUNTER")
+JULY_1 = TS - 14 * 86400  # 2026-07-01T00:00:00Z
+ADMITTED = JULY_1 - 10  # 2026-06-30T23:59:50Z
+ENDED = JULY_1 + 20
+JULY = ("USE#alice#2026-07", "COUNTER")
+
+
+def _numbers(table, key):
+    return {k: float(v["N"]) for k, v in table.rows.get(key, {}).items() if "N" in v}
+
+
+def _june_holds(table, usd="0.02", **estimate):
+    """June's counter as the interceptor left it: one open estimate on it."""
+    table.open_estimate("late", "alice", created_at=ADMITTED, usd=usd, **estimate)
+    table.rows[JUNE] = {"pk": {"S": JUNE[0]}, "sk": {"S": "COUNTER"}, "w": {"S": "2026-06"},
+                        "used_usd": {"N": "1.5"}, "est_usd": {"N": usd}, "req_count": {"N": "7"}}
+
+
+def _counter_updates(tx):
+    return [t["Update"] for t in tx if "Update" in t and t["Update"]["Key"]["sk"] == {"S": "COUNTER"}]
+
+
+def test_estimate_of_the_month_before_comes_off_that_months_counter(table):
+    _june_holds(table, window="2026-06")
+
+    debit.handler(_usage(ts=ENDED), None)
+
+    june, july = _numbers(table, JUNE), _numbers(table, JULY)
+    assert june["est_usd"] == pytest.approx(0.0)
+    assert june["used_usd"] == 1.5 and june["req_count"] == 7  # nothing of the charge
+    assert table.rows[JUNE]["w"] == {"S": "2026-06"}
+    assert "est_usd" not in table.rows[JULY]  # never held the estimate: not written, not below 0
+    assert july["used_usd"] == pytest.approx(USD) and july["req_count"] == 1
+    assert july["used_in"] == 1000 and july["used_out"] == 100
+    assert table.rows[JULY]["w"] == {"S": "2026-07"}
+    assert [k[0] for k in table.ledger()] == ["LEDGER#2026-07-01"]
+    assert table.rows[("EST#late", "EST")]["state"] == {"S": "SETTLED"}
+    (tx,) = table.transactions  # one transaction: both counters, or neither
+    assert [u["Key"]["pk"]["S"] for u in _counter_updates(tx)] == [JULY[0], JUNE[0]]
+    assert "est_usd" not in _counter_updates(tx)[0]["UpdateExpression"]
+    assert "used_usd" not in _counter_updates(tx)[1]["UpdateExpression"]
+
+
+def test_estimate_of_the_events_month_is_one_counter_update(table):
+    """A transaction refuses two operations on one item."""
+    table.open_estimate("mine", "alice", created_at=TS - 10, usd="0.02", window="2026-07")
+    table.rows[COUNTER] = {"pk": {"S": COUNTER[0]}, "sk": {"S": "COUNTER"}, "est_usd": {"N": "0.02"}}
+
+    debit.handler(_usage(), None)
+
+    (tx,) = table.transactions
+    (update,) = _counter_updates(tx)
+    assert update["Key"]["pk"] == {"S": COUNTER[0]} and "est_usd" in update["UpdateExpression"]
+    keys = [(op.get("Item") or op["Key"])["pk"]["S"] for t in tx for op in t.values()]
+    assert len(keys) == len(set(keys)) == 4
+    c = table.counter()
+    assert c["est_usd"] == pytest.approx(0.0) and c["used_usd"] == pytest.approx(USD)
+
+
+def test_estimate_without_a_window_comes_off_the_month_it_was_made_in(table):
+    _june_holds(table)  # a row of a version that wrote no window
+
+    debit.handler(_usage(ts=ENDED), None)
+
+    assert _numbers(table, JUNE)["est_usd"] == pytest.approx(0.0)
+    assert "est_usd" not in table.rows[JULY] and _numbers(table, JULY)["used_usd"] == pytest.approx(USD)
+
+
+def test_estimates_window_is_read_before_its_time(table):
+    """The interceptor writes both from one clock; where a row's differ, the
+    counter that was written is the one its window names."""
+    _june_holds(table, window="2026-06")
+    table.rows[("EST#late", "EST")]["created_at"] = {"N": str(JULY_1 + 5)}
+
+    debit.handler(_usage(ts=ENDED), None)
+
+    assert _numbers(table, JUNE)["est_usd"] == pytest.approx(0.0) and "est_usd" not in table.rows[JULY]
+
+
+def test_estimates_counter_that_held_only_estimates_is_stamped_with_its_own_month(table):
+    """The admission writes no w: the settlement's stamp is the estimate's
+    month, not the event's, so the row is listed under June."""
+    _june_holds(table, window="2026-06")
+    del table.rows[JUNE]["w"]
+
+    debit.handler(_usage(ts=ENDED), None)
+
+    assert table.rows[JUNE]["w"] == {"S": "2026-06"} and table.rows[JUNE]["updated_at"] == {"N": str(ENDED)}
+
+
+def test_estimate_of_a_later_month_than_its_event_comes_off_its_own_counter(table):
+    """An event sent again late (a redrive) with its first time, matched to an
+    estimate admitted since."""
+    table.open_estimate("next", "alice", created_at=TS, usd="0.02", window="2026-07")
+    table.rows[JULY] = {"pk": {"S": JULY[0]}, "sk": {"S": "COUNTER"}, "est_usd": {"N": "0.02"}}
+
+    debit.handler(_usage(ts=ADMITTED), None)
+
+    assert _numbers(table, JULY) == pytest.approx({"est_usd": 0.0, "updated_at": ADMITTED})
+    assert "est_usd" not in table.rows[JUNE] and _numbers(table, JUNE)["used_usd"] == pytest.approx(USD)
+    assert [k[0] for k in table.ledger()] == ["LEDGER#2026-06-30"]
+
+
+def test_estimate_with_neither_window_nor_time_comes_off_the_events_month():
+    assert debit._estimate_window({"pk": {"S": "EST#x"}}, "2026-07") == "2026-07"
+    assert debit._estimate_window({"created_at": {"N": str(ADMITTED)}}, "2026-07") == "2026-06"
+    assert debit._estimate_window({"created_at": {"N": f"{ADMITTED}.5"}}, "2026-07") == "2026-06"
+    assert debit._estimate_window(
+        {"window": {"S": "2026-05"}, "created_at": {"N": str(ADMITTED)}}, "2026-07") == "2026-05"
+
+
+def test_estimate_of_the_month_before_swept_first_touches_neither_counters_estimates(table):
+    _june_holds(table, window="2026-06")
+
+    def swept():  # the sweeper's refund: the estimate closed and taken off June, in one write
+        table.rows[("EST#late", "EST")]["state"] = {"S": "REFUNDED"}
+        table.rows[JUNE]["est_usd"] = {"N": "0.0"}
+
+    table.between.append(swept)
+
+    debit.handler(_usage(ts=ENDED), None)
+
+    # as the sweeper left it: the retry does not write June's counter at all
+    assert _numbers(table, JUNE) == {"used_usd": 1.5, "est_usd": 0.0, "req_count": 7}
+    assert "est_usd" not in table.rows[JULY] and _numbers(table, JULY)["used_usd"] == pytest.approx(USD)
+    first, retry = table.transactions
+    assert len(_counter_updates(first)) == 2
+    (update,) = _counter_updates(retry)
+    assert update["Key"]["pk"] == {"S": JULY[0]} and "est_usd" not in update["UpdateExpression"]
+    assert len(table.ledger()) == 1 and table.rows[("EST#late", "EST")]["state"] == {"S": "REFUNDED"}
+
+
+def test_a_hold_on_the_estimates_counter_raises_and_the_retry_settles_whole(table):
+    """An admission or the sweeper holds June's counter: no condition failed,
+    so the charge is not written without its estimate."""
+    _june_holds(table, window="2026-06")
+    before = copy.deepcopy(table.rows)
+    table.conflict_at.append(JUNE)
+
+    with pytest.raises(ClientError) as cancelled:
+        debit.handler(_usage(ts=ENDED), None)
+    reasons = [r["Code"] for r in cancelled.value.response["CancellationReasons"]]
+    assert reasons == ["None", "None", "None", "TransactionConflict", "None"]
+    assert table.rows == before and len(table.transactions) == 1  # no retry without the estimate
+
+    debit.handler(_usage(ts=ENDED), None)
+    assert _numbers(table, JUNE)["est_usd"] == pytest.approx(0.0)
+    assert _numbers(table, JULY)["used_usd"] == pytest.approx(USD) and "est_usd" not in table.rows[JULY]
+    assert table.rows[("EST#late", "EST")]["state"] == {"S": "SETTLED"}
+
+
+def test_threshold_check_reads_the_events_month(table, monkeypatch):
+    _june_holds(table, window="2026-06")
+    checked = []
+    monkeypatch.setattr(debit, "_threshold_check", lambda sub, window: checked.append((sub, window)))
+
+    debit.handler(_usage(ts=ENDED), None)
+
+    assert checked == [("alice", "2026-07")]
+
+
 def _usd(tin, tout):
     return tin * 2.2e-06 + tout * 1.1e-05
 
@@ -814,3 +989,60 @@ def test_an_event_that_is_not_a_message_sum_settles_whole_and_once(table, event)
     assert _charged(table) == [(1000, 400), (2450, 650)] and not _records(table)
     assert table.counter()["used_usd"] == pytest.approx(_usd(3450, 1050))
     assert table.metrics.count("DuplicateSettles") == 1
+
+
+def test_message_sums_estimate_of_the_month_before_comes_off_that_months_counter(table):
+    _june_holds(table, window="2026-06")
+
+    debit.handler(_usage(ts=ENDED, **SUM, **FIRST), None)
+
+    assert _numbers(table, JUNE) == pytest.approx({"used_usd": 1.5, "est_usd": 0.0, "req_count": 7,
+                                                   "updated_at": ENDED})
+    july = _numbers(table, JULY)
+    assert "est_usd" not in table.rows[JULY]
+    assert july["used_usd"] == pytest.approx(_usd(1000, 400)) and july["req_count"] == 1
+    assert _charged(table) == [(1000, 400)] and table.ledger()[0][0] == "LEDGER#2026-07-01"
+    assert table.rows[("EST#late", "EST")]["state"] == {"S": "SETTLED"}
+    (tx,) = table.transactions
+    assert [u["Key"]["pk"]["S"] for u in _counter_updates(tx)] == [JULY[0], JUNE[0]]
+
+
+def test_message_sums_estimate_of_the_month_before_swept_first_touches_neither_counters_estimates(table):
+    _june_holds(table, window="2026-06")
+    table.between.append(lambda: table.rows[("EST#late", "EST")].update(state={"S": "REFUNDED"}))
+    june = copy.deepcopy(table.rows[JUNE])
+
+    debit.handler(_usage(ts=ENDED, **SUM, **FIRST), None)
+
+    assert table.rows[JUNE] == june and "est_usd" not in table.rows[JULY]
+    assert _charged(table) == [(1000, 400)]
+    (update,) = _counter_updates(table.transactions[-1])
+    assert update["Key"]["pk"] == {"S": JULY[0]} and "est_usd" not in update["UpdateExpression"]
+
+
+def test_message_sum_with_a_hold_on_the_estimates_counter_raises(table):
+    _june_holds(table, window="2026-06")
+    before = copy.deepcopy(table.rows)
+    table.conflict_at.append(JUNE)
+
+    with pytest.raises(ClientError) as cancelled:
+        debit.handler(_usage(ts=ENDED, **SUM, **FIRST), None)
+
+    reasons = [r["Code"] for r in cancelled.value.response["CancellationReasons"]]
+    assert reasons == ["None", "None", "None", "TransactionConflict", "None"]
+    assert table.rows == before and len(table.transactions) == 1
+
+    debit.handler(_usage(ts=ENDED, **SUM, **FIRST), None)
+    assert _numbers(table, JUNE)["est_usd"] == pytest.approx(0.0) and "est_usd" not in table.rows[JULY]
+    assert _charged(table) == [(1000, 400)] and table.rows[("EST#late", "EST")]["state"] == {"S": "SETTLED"}
+
+
+def test_message_sums_estimate_of_the_events_month_is_one_counter_update(table):
+    table.open_estimate("mine", "alice", created_at=TS - 10, usd="0.02", window="2026-07")
+    table.rows[COUNTER] = {"pk": {"S": COUNTER[0]}, "sk": {"S": "COUNTER"}, "est_usd": {"N": "0.02"}}
+
+    debit.handler(_usage(**SUM, **FIRST), None)
+
+    (tx,) = table.transactions
+    (update,) = _counter_updates(tx)
+    assert "est_usd" in update["UpdateExpression"] and table.counter()["est_usd"] == pytest.approx(0.0)

@@ -336,7 +336,9 @@ The debit Lambda prices the event and attempts one DynamoDB transaction that:
   it updates the record of what is charged instead, described below);
 - inserts a unique `LEDGER#<day>` row;
 - adds actual USD/input/output/request counts to the monthly user counter;
-- subtracts the matched reservation; and
+- subtracts the matched reservation from the counter that holds it, the one
+  of the month the estimate was admitted in (the same counter, except for a
+  reply that ends in the month after its request); and
 - changes the matched estimate from OPEN to SETTLED.
 
 For an event that is not a `message` sum, provider response ID is the
@@ -731,12 +733,14 @@ afterwards. A reset does not clear it. Until that month ends, admission's
 condition on open estimates (`est_usd` below the room that recorded spend
 leaves under the hard limit) leaves that much of the user's open estimates
 uncounted. The check on recorded spend is not affected (it counts a negative
-`est_usd` as 0), and the next month's counter is new. In this version one
-write can still make `est_usd` negative: a settlement takes the estimate it
-matched off the counter of the month of its usage event, so an estimate made
-in a month's last moments whose reply ends in the next month is subtracted
-from the new month's counter, which never held it (the old month's counter
-keeps it).
+`est_usd` as 0), and the next month's counter is new. No writer of this
+version makes `est_usd` negative: a settlement takes the estimate it matched
+off the counter of the month the estimate was admitted in, as the sweeper and
+the reset do, also when the reply ends in the next month (the charge and its
+ledger row are the next month's). Earlier versions took it off the counter of
+the month of the usage event, which never held it, and left it on the old
+month's. A counter they left below 0 this way stays so until its month ends,
+as in the reset's case above.
 
 The reset reads the OPEN estimates of every user (they share one index
 partition) to the end before it writes anything, with no page bound: a read

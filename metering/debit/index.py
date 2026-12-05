@@ -11,7 +11,12 @@ Settlement contract (design §4.2 E2):
     Put idempotency row IF attribute_not_exists(pk)  ← first-writer-wins
     Put ledger row      IF attribute_not_exists(pk)
     Update user counter ADD used_usd/actual tokens, subtract the matching estimate
+    Update the estimate   OPEN → SETTLED, IF it is still OPEN
   }
+The estimate comes off the counter that holds it, the one of the month it was
+admitted in. When that is not the month of the usage event (a reply that ends
+after a month's last midnight), the transaction holds two counter updates: the
+event's month gets the charge, the estimate's month loses the estimate.
 The idempotency row (IDEM#<key> / IDEM) does not hold the event time, so a
 redelivery of the same usage with another time is still one debit. For a key
 that is not a provider response id it also holds the token counts (_settle).
@@ -158,6 +163,18 @@ def _find_open_estimate(sub: str, model: str) -> dict | None:
 
 def _month_window(ts: int) -> str:
     return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m")
+
+
+def _estimate_window(est: dict, default: str) -> str:
+    """The month of the counter that holds an estimate: the `window` the
+    interceptor wrote on it; for a row without one, the month of its
+    `created_at` (as the sweeper); with neither, `default`."""
+    window = est.get("window", {}).get("S")
+    if window:
+        return window
+    if "created_at" in est:
+        return _month_window(int(float(est["created_at"]["N"])))
+    return default
 
 
 def _idempotency_key(d: dict) -> str:
@@ -323,6 +340,7 @@ def _charge(detail: dict, tin: int, tout: int, tcached: int, record: dict | None
     est_pk = None
     est_lane = None
     est_group = None
+    est_window = window
     try:
         est = _find_open_estimate(sub, model)
         if est:
@@ -330,6 +348,7 @@ def _charge(detail: dict, tin: int, tout: int, tcached: int, record: dict | None
             est_usd = float(est.get("usd", {}).get("N", "0"))
             est_lane = est.get("lane", {}).get("S") or None
             est_group = est.get("billing_group", {}).get("S") or None
+            est_window = _estimate_window(est, window)
             est_used = True
     except ClientError as e:
         log.warning(f"estimate lookup failed for {key}: {e}")
@@ -387,6 +406,14 @@ def _charge(detail: dict, tin: int, tout: int, tcached: int, record: dict | None
     # Counter model: total-in-force = used_usd + est_usd. Settlement moves the
     # matched estimate out of est_usd and the actual into used_usd. The w stamp
     # projects the counter into the by-window GSI (admin console reads, D4).
+    # The actual goes to the month of the event; the estimate comes off the
+    # counter the interceptor added it to, the month of its admission. They
+    # are one counter except for a reply that ends in the month after its
+    # request, or an event of a month's first minutes matched to an estimate
+    # of the month before: then the estimate's counter has an update of its
+    # own in the transaction, and the event's counter's est_usd, which never
+    # held this estimate, is not written.
+    est_elsewhere = est_used and est_window != window
     values = {
         ":d": {"N": str(round(usd, 8))},
         ":i": {"N": str(tin)},
@@ -475,7 +502,23 @@ def _charge(detail: dict, tin: int, tout: int, tcached: int, record: dict | None
             }
         }
 
-    tx = [idem_put, ledger_put, _counter_update(est_used)]
+    tx = [idem_put, ledger_put, _counter_update(est_used and not est_elsewhere)]
+    if est_elsewhere:
+        tx.append(
+            {
+                "Update": {
+                    "TableName": TABLE,
+                    "Key": {"pk": {"S": f"USE#{sub}#{est_window}"}, "sk": {"S": "COUNTER"}},
+                    "UpdateExpression": "SET est_usd = if_not_exists(est_usd, :zero) - :e, updated_at = :now, w = :w",
+                    "ExpressionAttributeValues": {
+                        ":e": {"N": str(est_usd)},
+                        ":zero": {"N": "0"},
+                        ":now": {"N": str(ts)},
+                        ":w": {"S": est_window},
+                    },
+                }
+            }
+        )
     if est_used and est_pk:
         tx.append(
             {
