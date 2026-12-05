@@ -405,9 +405,24 @@ class FakeGateway:
         self.targets = [{"name": "bedrock", "targetId": "T1"}] if targets is None else targets
         self.updates = []
         self.fail = None
+        self.fail_list = None
+        self.page_size = 50
+        self.lists = []
+        self.repeat_token = None
 
     def list_gateway_targets(self, **kwargs):
-        return {"items": list(self.targets)}
+        self.lists.append(kwargs)
+        # A listing that does not end fails here, not by filling the memory.
+        assert len(self.lists) <= 20, "list_gateway_targets called without end"
+        if self.fail_list:
+            raise self.fail_list
+        if self.repeat_token:
+            return {"items": [], "nextToken": self.repeat_token}
+        start = int(kwargs.get("nextToken") or 0)
+        page = {"items": list(self.targets[start:start + self.page_size])}
+        if start + self.page_size < len(self.targets):
+            page["nextToken"] = str(start + self.page_size)
+        return page
 
     def update_gateway_target(self, **kwargs):
         if self.fail:
@@ -633,18 +648,130 @@ def test_a_failed_target_refresh_is_reported_and_the_list_still_applies(monkeypa
     assert "throttled" in note["Message"] and "[responses] kept out: x" in note["Message"]
 
 
-def test_a_failed_target_refresh_with_no_change_is_not_fatal(monkeypatch):
-    run = Run(monkeypatch, SERVED)
+UNCHANGED_SUBJECT = "model-refresher: connector re-snapshot FAILED; the list is unchanged"
+NOT_FOUND = "connector target 'bedrock' not found on gateway gw-1"
+
+
+def _fail_refresh(run):
     run.gateway.fail = RuntimeError("throttled")
-    out = run.handle(matrix_of(cc=SERVED[CC], rs=SERVED[RS], ms=SERVED[MS]))
-    assert out["changed"] is False and run.sns.published == []
+    return "throttled"
 
 
-def test_a_missing_target_is_skipped(monkeypatch):
-    run = Run(monkeypatch, SERVED)
+def _lose_target(run):
     run.gateway.targets = [{"name": "other", "targetId": "T9"}]
-    assert run.mod._resnapshot_connector() == "connector-target-not-found"
+    return NOT_FOUND
+
+
+FAILURES = pytest.mark.parametrize("fail", [_fail_refresh, _lose_target], ids=["call failed", "target not found"])
+
+
+def _assert_unchanged_failure_note(run, error):
+    """One notification, which says what failed, that nothing changed and
+    what to check."""
+    [note] = run.sns.published
+    assert note["Subject"] == UNCHANGED_SUBJECT and len(note["Subject"]) <= 100
+    assert f"Error: {error}" in note["Message"]
+    assert "unchanged" in note["Message"]
+    assert "What to check: that gateway gw-1 has a target named 'bedrock'" in note["Message"]
+    assert "bedrock-agentcore:ListGatewayTargets and UpdateGatewayTarget" in note["Message"]
+    return note
+
+
+@FAILURES
+def test_a_failed_target_refresh_with_no_change_is_not_fatal_and_notifies_once(monkeypatch, fail):
+    # Before: only logged, so a re-snapshot that failed on every run was seen by nobody.
+    run = Run(monkeypatch, SERVED)
+    error = fail(run)
+    out = run.handle(matrix_of(cc=SERVED[CC], rs=SERVED[RS], ms=SERVED[MS]))
+    assert out == {"changed": False, "resnapshot_failed": True, "region": REGION, "unknown": {},
+                   "caps": {CC: 4, RS: 2, MS: 1}}
+    assert run.written() == [] and run.gateway.updates == []
+    note = _assert_unchanged_failure_note(run, error)
+    assert "MODEL_CAPS unchanged." in note["Message"] and "No answer from these probes" not in note["Message"]
+
+
+def test_a_failed_target_refresh_and_undecided_probes_with_no_change_are_one_notification(monkeypatch):
+    run = Run(monkeypatch, SERVED)
+    _fail_refresh(run)
+    out = run.handle(matrix_of(cc=SERVED[CC], rs=SERVED[RS], ms=SERVED[MS], unknown={RS: ["x"]}))
+    assert out["changed"] is False and out["resnapshot_failed"] is True
+    note = _assert_unchanged_failure_note(run, "throttled")
+    assert "[responses] kept out: x" in note["Message"]
+
+
+def test_a_missing_target_is_a_failed_refresh(monkeypatch):
+    run = Run(monkeypatch, SERVED)
+    _lose_target(run)
+    with pytest.raises(run.mod.TargetNotFound, match=NOT_FOUND):
+        run.mod._resnapshot_connector()
     assert run.gateway.updates == []
+
+
+def test_a_missing_target_is_reported_and_the_list_still_applies(monkeypatch):
+    # Before: the run published "model list updated" and nothing about the target.
+    run = Run(monkeypatch, SERVED)
+    _lose_target(run)
+    out = run.handle(matrix_of(cc=["a", "b", "c"], rs=SERVED[RS], ms=SERVED[MS]))
+    assert out == {"changed": True, "resnapshot_failed": True,
+                   "diff": "[chat_completions] 4->3: -d", "unknown": {}}
+    assert run.written() == [{CC: ["a", "b", "c"], RS: ["a", "b"], MS: ["claude"]}]
+    [note] = run.sns.published
+    assert note["Subject"] == "model-refresher: connector re-snapshot FAILED"
+    assert NOT_FOUND in note["Message"]
+
+
+def test_the_target_is_found_on_a_later_page_of_the_gateways_targets(monkeypatch):
+    # A target past the first page is not "not found".
+    run = Run(monkeypatch, SERVED)
+    run.gateway.targets = [{"name": f"other-{i}", "targetId": f"O{i}"} for i in range(3)] + [
+        {"name": "bedrock", "targetId": "T1"}, {"name": "after", "targetId": "O9"}]
+    run.gateway.page_size = 2
+    out = run.handle(matrix_of(cc=SERVED[CC], rs=SERVED[RS], ms=SERVED[MS]))
+    assert "resnapshot_failed" not in out and run.sns.published == []
+    assert [u["targetId"] for u in run.gateway.updates] == ["T1"]
+    # It stops at the page that has it.
+    assert [k.get("nextToken") for k in run.gateway.lists] == [None, "2"]
+    assert all(k["gatewayIdentifier"] == "gw-1" for k in run.gateway.lists)
+
+
+def test_a_target_on_no_page_is_not_found_after_every_page(monkeypatch):
+    run = Run(monkeypatch, SERVED)
+    run.gateway.targets = [{"name": f"other-{i}", "targetId": f"O{i}"} for i in range(5)]
+    run.gateway.page_size = 2
+    out = run.handle(matrix_of(cc=SERVED[CC], rs=SERVED[RS], ms=SERVED[MS]))
+    assert out["resnapshot_failed"] is True and run.gateway.updates == []
+    assert [k.get("nextToken") for k in run.gateway.lists] == [None, "2", "4"]
+    _assert_unchanged_failure_note(run, NOT_FOUND)
+
+
+def test_an_empty_page_with_a_token_does_not_end_the_listing(monkeypatch):
+    run = Run(monkeypatch, SERVED)
+    run.gateway.targets = [None, {"name": "bedrock", "targetId": "T1"}]
+    run.gateway.page_size = 1
+    listing = run.gateway.list_gateway_targets
+    run.gateway.list_gateway_targets = lambda **kw: {
+        k: ([t for t in v if t] if k == "items" else v) for k, v in listing(**kw).items()}
+    out = run.handle(matrix_of(cc=SERVED[CC], rs=SERVED[RS], ms=SERVED[MS]))
+    assert "resnapshot_failed" not in out and [u["targetId"] for u in run.gateway.updates] == ["T1"]
+
+
+def test_a_token_given_twice_ends_the_listing_as_not_found(monkeypatch):
+    # Before: a listing whose answer always carried a token never ended.
+    run = Run(monkeypatch, SERVED)
+    run.gateway.repeat_token = "again"
+    out = run.handle(matrix_of(cc=SERVED[CC], rs=SERVED[RS], ms=SERVED[MS]))
+    assert out["resnapshot_failed"] is True
+    assert [k.get("nextToken") for k in run.gateway.lists] == [None, "again"]
+    _assert_unchanged_failure_note(run, NOT_FOUND)
+
+
+def test_a_failed_listing_of_the_targets_is_a_failed_refresh(monkeypatch, capsys):
+    run = Run(monkeypatch, SERVED)
+    run.gateway.fail_list = RuntimeError("AccessDeniedException")
+    out = run.handle(matrix_of(cc=SERVED[CC], rs=SERVED[RS], ms=SERVED[MS]))
+    assert out["resnapshot_failed"] is True and run.gateway.updates == []
+    _assert_unchanged_failure_note(run, "AccessDeniedException")
+    assert "model-refresher: connector re-snapshot failed: AccessDeniedException" in capsys.readouterr().out
 
 
 def test_a_failed_notification_does_not_fail_the_run(monkeypatch, capsys):
@@ -998,6 +1125,19 @@ def test_a_failed_write_leaves_the_row_notifies_and_raises(monkeypatch):
     [note] = run.sns.published
     assert note["Subject"] == "model-refresher: LIST WRITE FAILED — nothing written"
     assert "still serves the row's list" in note["Message"]
+    assert "re-snapshot" not in note["Message"]
+
+
+@FAILURES
+def test_a_failed_target_refresh_is_named_when_the_write_fails(monkeypatch, fail):
+    run = RowRun(monkeypatch, row_item(SERVED, rev=2))
+    error = fail(run)
+    run.table.fail["put_item"] = RuntimeError("ProvisionedThroughputExceededException")
+    with pytest.raises(RuntimeError, match="ProvisionedThroughputExceededException"):
+        run.handle(matrix_of(cc=NEW[CC], rs=NEW[RS], ms=NEW[MS]))
+    [note] = run.sns.published
+    assert note["Subject"] == "model-refresher: LIST WRITE FAILED — nothing written"
+    assert "re-snapshot of this run FAILED" in note["Message"] and error in note["Message"]
 
 
 def test_the_guard_compares_against_the_packaged_file_when_the_row_is_absent(monkeypatch):
@@ -1041,13 +1181,83 @@ def test_a_released_row_without_caps_is_left_alone_when_the_probe_agrees(monkeyp
     assert out["rev"] == 5 and run.caps() == NEW
 
 
-def test_a_failed_target_refresh_is_named_in_what_a_held_run_publishes(monkeypatch):
+@FAILURES
+def test_a_failed_target_refresh_is_named_in_what_a_held_run_publishes(monkeypatch, fail):
     run = RowRun(monkeypatch, row_item(SERVED, rev=2, hold={"BOOL": True}))
-    run.gateway.fail = RuntimeError("throttled")
+    error = fail(run)
     out = run.handle(matrix_of(cc=NEW[CC], rs=NEW[RS], ms=NEW[MS]))
-    assert out["held"] is True
+    assert out["held"] is True and out["resnapshot_failed"] is True
     [note] = run.sns.published
-    assert "re-snapshot of this run FAILED" in note["Message"] and "throttled" in note["Message"]
+    assert note["Subject"] == "model-refresher: list HELD by an operator — nothing written"
+    assert "re-snapshot of this run FAILED" in note["Message"] and error in note["Message"]
+
+
+@FAILURES
+def test_a_failed_target_refresh_with_no_change_against_the_row_notifies_once(monkeypatch, fail):
+    # Before: only logged. Most runs change nothing, so nobody saw it.
+    run = RowRun(monkeypatch, row_item(SERVED, rev=3))
+    error = fail(run)
+    out = run.handle(matrix_of(cc=SERVED[CC], rs=SERVED[RS], ms=SERVED[MS]))
+    assert out == {"changed": False, "resnapshot_failed": True, "region": REGION, "unknown": {},
+                   "caps": {CC: 4, RS: 2, MS: 1}}
+    assert run.table.names() == ["get_item"] and run.gateway.updates == []
+    note = _assert_unchanged_failure_note(run, error)
+    assert "The list is unchanged." in note["Message"] and "No answer from these probes" not in note["Message"]
+
+
+def test_a_failed_target_refresh_and_undecided_probes_against_the_row_are_one_notification(monkeypatch):
+    run = RowRun(monkeypatch, row_item(SERVED, rev=3))
+    _fail_refresh(run)
+    out = run.handle(matrix_of(cc=SERVED[CC], rs=SERVED[RS], ms=SERVED[MS], unknown={MS: ["m"]}))
+    assert out["changed"] is False and out["resnapshot_failed"] is True
+    note = _assert_unchanged_failure_note(run, "throttled")
+    assert "[messages] kept out: m" in note["Message"]
+
+
+@FAILURES
+def test_a_failed_target_refresh_is_named_when_the_row_cannot_be_read(monkeypatch, fail):
+    run = RowRun(monkeypatch, row_item(SERVED))
+    error = fail(run)
+    run.table.fail["get_item"] = RuntimeError("timed out")
+    with pytest.raises(RuntimeError, match="timed out"):
+        run.handle(matrix_of(cc=NEW[CC], rs=NEW[RS], ms=NEW[MS]))
+    [note] = run.sns.published
+    assert note["Subject"] == "model-refresher: LIST READ FAILED — nothing written"
+    assert "re-snapshot of this run FAILED" in note["Message"] and error in note["Message"]
+
+
+@FAILURES
+def test_a_failed_target_refresh_is_named_when_the_guard_trips_against_the_row(monkeypatch, fail):
+    run = RowRun(monkeypatch, row_item(SERVED, rev=3))
+    error = fail(run)
+    out = run.handle(matrix_of(cc=["a"], rs=SERVED[RS], ms=SERVED[MS]))
+    assert out["guard_tripped"] is True and out["resnapshot_failed"] is True
+    [note] = run.sns.published
+    assert "COLLAPSE GUARD TRIPPED" in note["Subject"]
+    assert "re-snapshot of this run FAILED" in note["Message"] and error in note["Message"]
+
+
+@FAILURES
+def test_a_failed_target_refresh_is_named_when_the_list_is_not_servable(monkeypatch, fail):
+    run = RowRun(monkeypatch, bundled={})
+    error = fail(run)
+    out = run.handle(matrix_of(ms=["claude"]))
+    assert out["refused"] is True and out["resnapshot_failed"] is True
+    [note] = run.sns.published
+    assert "not a servable list" in note["Subject"]
+    assert "re-snapshot of this run FAILED" in note["Message"] and error in note["Message"]
+
+
+@FAILURES
+def test_a_failed_target_refresh_is_named_when_the_write_is_refused(monkeypatch, fail):
+    run = RowRun(monkeypatch, row_item(SERVED, rev=3))
+    error = fail(run)
+    run.table.before_put = lambda table: table.items[ROW].update(rev={"N": "4"})
+    out = run.handle(matrix_of(cc=NEW[CC], rs=NEW[RS], ms=NEW[MS]))
+    assert out["write_refused"] is True and out["resnapshot_failed"] is True
+    [note] = run.sns.published
+    assert "changed during the run" in note["Subject"]
+    assert "re-snapshot of this run FAILED" in note["Message"] and error in note["Message"]
 
 
 def test_a_guard_trip_against_a_row_says_how_to_drop_a_leftover_row(monkeypatch):
@@ -1073,15 +1283,16 @@ def test_a_list_the_rule_would_not_serve_is_never_written(monkeypatch):
     assert note["Subject"] == "model-refresher: probe result is not a servable list — nothing written"
 
 
-def test_a_failed_target_refresh_is_reported_and_the_row_still_written(monkeypatch):
+@FAILURES
+def test_a_failed_target_refresh_is_reported_and_the_row_still_written(monkeypatch, fail):
     run = RowRun(monkeypatch)
-    run.gateway.fail = RuntimeError("throttled")
+    error = fail(run)
     out = run.handle(matrix_of(cc=NEW[CC], rs=NEW[RS], ms=NEW[MS]))
     assert out == {"changed": True, "resnapshot_failed": True, "rev": 1,
                    "diff": "[chat_completions] 4->4: +new; -d", "unknown": {}}
     assert run.caps() == NEW
     [note] = run.sns.published
-    assert note["Subject"] == "model-refresher: connector re-snapshot FAILED" and "throttled" in note["Message"]
+    assert note["Subject"] == "model-refresher: connector re-snapshot FAILED" and error in note["Message"]
 
 
 def test_the_package_in_the_source_tree_finds_the_repository_file(monkeypatch):

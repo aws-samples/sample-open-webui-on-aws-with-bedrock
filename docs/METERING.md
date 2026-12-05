@@ -581,7 +581,9 @@ What stands in for a canary:
 - every write keeps the list it replaced in `previous`.
 
 Every refusal is published to the `ModelRefreshTopicArn` topic. Subscribe to
-it: it is also where a held row is reported, on every run.
+it: it is also where a held row is reported, on every run, and where a run
+says that its refresh of the gateway target failed or found no target, also
+when the list is unchanged.
 
 The guard has one case with no automatic way out: the packaged snapshot was
 probed in another Region or account, or a lane has lost more than half its

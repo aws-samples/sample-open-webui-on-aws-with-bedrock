@@ -192,6 +192,10 @@ Then run `./deploy.sh` with the deployment's usual flags. The opt-in refresher:
 5. publishes a lane diff to the `ModelRefreshTopicArn` SNS topic, with the
    models whose probes got no answer (timeout, 429 or 5xx) and so kept their
    state. A run with such models and no diff still publishes their names.
+   A run whose target update failed, or that found no target under the
+   configured name, says so in the one notification it publishes: also when
+   the list is unchanged and every probe answered, with the error and what to
+   check.
 
 With `--metering` the target is refreshed first, on every run: also when the
 guard refuses, when the list is held and when the list could not be read.

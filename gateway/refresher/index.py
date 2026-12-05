@@ -25,12 +25,20 @@ model surface current WITHOUT a human in the loop, and does it safely:
      brand-new model (or one that moved paths) will list but fail to *route*
      until the target is refreshed. A no-op update_gateway_target (re-PUT of the
      identical config) forces a zero-downtime re-snapshot. Without this, new
-     models appear in the dropdown but 400 on selection.
+     models appear in the dropdown but fail on selection. A target that is not
+     found under CONNECTOR_TARGET_NAME is a failed re-snapshot, like a refused
+     or failed call.
 
   5. Notify via SNS with a human-readable diff (+added / -removed per lane), or
      an alert if the guard tripped or the run failed. A run that changes
-     nothing notifies only when it has undecided models to name, or when an
-     operator holds the list.
+     nothing notifies only when it has undecided models to name, when an
+     operator holds the list, or when its re-snapshot failed. A run publishes
+     at most one notification: a failed re-snapshot is named in it, whatever
+     else it reports, and the handler's return value carries
+     `resnapshot_failed` (a run that raises, on a failed read or write of the
+     row, has no return value: its notification names the failure). A run
+     that does not reach the re-snapshot reports none: in the base sample,
+     one the guard refuses or whose read or write of MODEL_CAPS raises.
 
 Where the served list lives, and what a run does to it:
 
@@ -65,7 +73,8 @@ Where the served list lives, and what a run does to it:
 
 Idempotent: if the settled lists equal what's already live, it writes nothing
 (beyond the connector re-snapshot, which is itself idempotent, and the
-notification that names undecided models when there are any). The exception
+notification that names undecided models or a failed re-snapshot when there
+are any). The exception
 is a row whose `caps` is not valid and that nobody holds: the run replaces it.
 
 Environment:
@@ -185,14 +194,28 @@ def _collapse_tripped(old, new):
     return False, ""
 
 
+class TargetNotFound(RuntimeError):
+    """No target of the gateway has the name CONNECTOR_TARGET_NAME."""
+
+
 def _resnapshot_connector():
     """Force the bedrock-mantle connector to re-read its model/path map by
-    re-PUTting its identical config. Zero-downtime; the target stays live."""
-    targets = _agc.list_gateway_targets(gatewayIdentifier=GATEWAY_ID, maxResults=50).get("items", [])
-    match = next((t for t in targets if t.get("name") == CONNECTOR_TARGET_NAME), None)
+    re-PUTting its identical config. Zero-downtime; the target stays live.
+    Raises when the call fails and when no target of the gateway has the
+    name: either way nothing was re-snapshotted, and the caller reports it."""
+    match, token, seen = None, None, set()
+    while match is None:
+        page = _agc.list_gateway_targets(
+            gatewayIdentifier=GATEWAY_ID, maxResults=50, **({"nextToken": token} if token else {}))
+        match = next((t for t in page.get("items", []) if t.get("name") == CONNECTOR_TARGET_NAME), None)
+        token = page.get("nextToken")
+        # A token given twice would list without end: it ends the listing.
+        if not token or token in seen:
+            break
+        seen.add(token)
     if not match:
-        _log(f"connector target {CONNECTOR_TARGET_NAME!r} not found; skipping re-snapshot")
-        return "connector-target-not-found"
+        raise TargetNotFound(
+            f"connector target {CONNECTOR_TARGET_NAME!r} not found on gateway {GATEWAY_ID}")
     _agc.update_gateway_target(
         gatewayIdentifier=GATEWAY_ID,
         targetId=match["targetId"],
@@ -206,6 +229,34 @@ def _resnapshot_connector():
     )
     _log(f"connector target {CONNECTOR_TARGET_NAME!r} re-snapshotted")
     return "connector-resnapshotted"
+
+
+def _try_resnapshot():
+    """The re-snapshot's error, or None when the target was re-snapshotted."""
+    try:
+        _resnapshot_connector()
+    except Exception as e:  # noqa: BLE001 — reported by the caller, never fatal
+        _log(f"connector re-snapshot failed: {e}")
+        return e
+    return None
+
+
+def _notify_resnapshot_failed_unchanged(error, unchanged, unknown_note):
+    """The one notification of a run that changes nothing and whose
+    re-snapshot failed. Most runs change nothing, so without it a re-snapshot
+    that fails on every run would be seen by nobody."""
+    _notify(
+        "model-refresher: connector re-snapshot FAILED; the list is unchanged",
+        f"Region {REGION}. {unchanged} The connector re-snapshot failed, so a "
+        f"model that is new or that moved paths under the same id may list yet "
+        f"404 on selection until the connector target is refreshed.\n\nError: "
+        f"{error}\n\nWhat to check: that gateway {GATEWAY_ID} has a target named "
+        f"{CONNECTOR_TARGET_NAME!r} (this function's CONNECTOR_TARGET_NAME; a "
+        f"target that was renamed, or deleted and created under another name, "
+        f"is not found), and that this function's role still allows "
+        f"bedrock-agentcore:ListGatewayTargets and UpdateGatewayTarget on that "
+        f"gateway and its targets. The next run tries again.{unknown_note}",
+    )
 
 
 def _unknown_note(kept):
@@ -237,17 +288,19 @@ def _run_env(fresh):
 
     if not diff:
         # No listing change. Still re-snapshot the connector so any model that
-        # changed paths under the same id routes correctly.
-        try:
-            _resnapshot_connector()
-        except Exception as e:  # noqa: BLE001
-            _log(f"connector re-snapshot failed (non-fatal): {e}")
+        # changed paths under the same id routes correctly. A failure does
+        # not fail the run; it is the run's one notification.
+        resnapshot_error = _try_resnapshot()
         _log("no capability change; MODEL_CAPS unchanged")
-        if unknown_note:
+        out = {"changed": False, "region": REGION, "unknown": kept,
+               "caps": {k: len(v) for k, v in fresh_caps.items()}}
+        if resnapshot_error is not None:
+            _notify_resnapshot_failed_unchanged(resnapshot_error, "MODEL_CAPS unchanged.", unknown_note)
+            out["resnapshot_failed"] = True
+        elif unknown_note:
             _notify("model-refresher: no change; some probes got no answer",
                     f"Region {REGION}. MODEL_CAPS unchanged.{unknown_note}")
-        return {"changed": False, "region": REGION, "unknown": kept,
-                "caps": {k: len(v) for k, v in fresh_caps.items()}}
+        return out
 
     # 3. Collapse guard.
     tripped, why = _collapse_tripped(current, fresh_caps)
@@ -269,14 +322,13 @@ def _run_env(fresh):
     _log("MODEL_CAPS updated on the models filter")
 
     # 5. Re-snapshot the connector so newly-listed models actually route.
-    try:
-        _resnapshot_connector()
-    except Exception as e:  # noqa: BLE001
+    resnapshot_error = _try_resnapshot()
+    if resnapshot_error is not None:
         _notify(
             "model-refresher: connector re-snapshot FAILED",
             f"Region {REGION}. The connector re-snapshot failed — new models may "
             f"list yet 404 on selection until the connector target is refreshed."
-            f"\n\nError: {e}\n\nDiff:\n{diff}{unknown_note}",
+            f"\n\nError: {resnapshot_error}\n\nDiff:\n{diff}{unknown_note}",
         )
         return {"changed": True, "resnapshot_failed": True, "diff": diff, "unknown": kept}
     _notify("model-refresher: model list updated", f"Region {REGION}.\n\n{diff}{unknown_note}")
@@ -319,12 +371,16 @@ def _run_row(fresh):
     # 2. Re-snapshot the connector. It does not depend on the row: it runs
     # when the row is held, unreadable or unchanged too, and before the write,
     # so that a model the write lists already routes.
-    resnapshot_error = None
-    try:
-        _resnapshot_connector()
-    except Exception as e:  # noqa: BLE001
-        resnapshot_error = e
-        _log(f"connector re-snapshot failed: {e}")
+    resnapshot_error = _try_resnapshot()
+    # A re-snapshot that failed is named in the one notification this run
+    # publishes, whichever it is, and in every return value. A run with
+    # nothing else to publish (no change, every probe answered) publishes it
+    # alone.
+    resnapshot_note = (
+        f"\n\nThe connector re-snapshot of this run FAILED — new models may list "
+        f"yet 404 on selection until the connector target is refreshed. Error: "
+        f"{resnapshot_error}" if resnapshot_error is not None else "")
+    failed = {"resnapshot_failed": True} if resnapshot_error is not None else {}
 
     # 3. Read the row. Only "no such row" is an absent row: any failed read
     # ends the run, because a diff against a guess could overwrite a good list.
@@ -336,15 +392,9 @@ def _run_row(fresh):
             f"Region {REGION}. {where} could not be read, so this run compared and "
             f"wrote nothing; the list being served is unchanged. If the metering "
             f"stack is not deployed yet, the first run after it is writes the row."
-            f"\n\nError: {e}",
+            f"\n\nError: {e}{resnapshot_note}",
         )
         raise
-
-    # A re-snapshot that failed is named in whatever this run publishes.
-    resnapshot_note = (
-        f"\n\nThe connector re-snapshot of this run FAILED — new models may list "
-        f"yet 404 on selection until the connector target is refreshed. Error: "
-        f"{resnapshot_error}" if resnapshot_error is not None else "")
 
     # 4. Compare to the served list, by the one rule.
     state = served_caps.row_state(item)
@@ -364,17 +414,19 @@ def _run_row(fresh):
             f"{serving}. To let the refresher write again, remove `hold` or delete "
             f"the row.\n\n{proposed}{unknown_note}{resnapshot_note}",
         )
-        return {"changed": False, "held": True, "diff": diff, "unknown": kept}
+        return {"changed": False, "held": True, "diff": diff, "unknown": kept, **failed}
 
     # A row that nobody holds and that the rule does not serve is replaced,
     # change or no change.
     repair = state == served_caps.MALFORMED
     if not diff and not repair:
         _log("no capability change; the row is unchanged")
-        if unknown_note:
+        if resnapshot_error is not None:
+            _notify_resnapshot_failed_unchanged(resnapshot_error, "The list is unchanged.", unknown_note)
+        elif unknown_note:
             _notify("model-refresher: no change; some probes got no answer",
                     f"Region {REGION}. The list is unchanged.{unknown_note}")
-        return {"changed": False, "region": REGION, "unknown": kept, "caps": counts}
+        return {"changed": False, "region": REGION, "unknown": kept, "caps": counts, **failed}
 
     # 6. Collapse guard.
     tripped, why = _collapse_tripped(current, fresh_caps)
@@ -395,7 +447,7 @@ def _run_row(fresh):
             f"error), so the live list ({serving}) was left untouched.\n\nGuard hit: {why}\n\n"
             f"Proposed diff (NOT applied):\n{diff}{leftover}{unknown_note}{resnapshot_note}",
         )
-        return {"changed": False, "guard_tripped": True, "reason": why, "unknown": kept}
+        return {"changed": False, "guard_tripped": True, "reason": why, "unknown": kept, **failed}
 
     # 7. Never write a list the rule would not serve.
     new_caps = served_caps.normalize(fresh_caps)
@@ -406,7 +458,7 @@ def _run_row(fresh):
             f"lanes of model ids, so the row was left as it is and the interceptor "
             f"serves {serving}.\n\nProposed diff (NOT applied):\n{diff}{unknown_note}{resnapshot_note}",
         )
-        return {"changed": False, "refused": True, "diff": diff, "unknown": kept}
+        return {"changed": False, "refused": True, "diff": diff, "unknown": kept, **failed}
 
     # 8. Write the row, on the condition that it is as this run read it.
     rev = _next_rev(item)
@@ -436,7 +488,7 @@ def _run_row(fresh):
                 f"and the row is as they left it. The next run compares again."
                 f"\n\nProposed diff (NOT applied):\n{diff}{unknown_note}{resnapshot_note}",
             )
-            return {"changed": False, "write_refused": True, "diff": diff, "unknown": kept}
+            return {"changed": False, "write_refused": True, "diff": diff, "unknown": kept, **failed}
         _notify(
             "model-refresher: LIST WRITE FAILED — nothing written",
             f"Region {REGION}. {where} could not be written; the interceptor still "
