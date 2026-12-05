@@ -72,7 +72,7 @@ both files.
 
 ### Metering Python
 
-The tests need `pytest`, `boto3`, and `cryptography`, pinned in
+The tests need `pytest`, `boto3`, `cryptography`, and `pydantic`, pinned in
 `metering/tests/requirements.txt` (generated from `requirements.in`; the
 command is in its header):
 

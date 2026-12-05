@@ -4,12 +4,13 @@
 title: Usage Metering
 id: metering
 description: Captures per-message token usage to the metering EventBridge bus and shows soft-quota warnings. Part of the opt-in metering module (docs/METERING.md); enforcement lives at the gateway, not here.
-version: 1.0.0
+version: 1.1.0
 license: MIT-0
 """
 
 # Global filter function seeded by pipe/metering_seed.py when the metering
-# module is enabled. Two jobs, both deliberately non-blocking:
+# module is enabled. Two jobs. Neither holds Open WebUI's event loop: every
+# AWS call runs in a worker thread, on a client with short timeouts.
 #
 #   outlet() — the METERING capture point. Open WebUI hands the completed
 #     message list (including the normalized per-message `usage` the app
@@ -18,6 +19,12 @@ license: MIT-0
 #     usage event per assistant message to the metering EventBridge bus. The
 #     debit Lambda (infra) settles it against the interceptor's admission
 #     estimate, keyed by the same idempotency scheme (design §4.1/§4.2).
+#     The outlet builds the event and returns; a task of its own sends it,
+#     retries a failure with backoff inside USAGE_EVENT_ATTEMPTS and
+#     USAGE_EVENT_DEADLINE_SECONDS, and logs an event that is still refused
+#     on one line (DROP_MARKER, then JSON) that docs/METERING.md shows how to
+#     send again. The line holds ids, group names, the model and token counts:
+#     no prompt, no reply, no email address.
 #
 #   inlet() — the SOFT-WARN UX. Reads a cached quota snapshot from DynamoDB
 #     (own counter row only) and emits a toast at >= the warn threshold.
@@ -26,14 +33,18 @@ license: MIT-0
 #     outlive operator resets; see 02-DESIGN §4.2 E3).
 #
 # Failure contract: metering must never break chat. Every code path swallows
-# its own exceptions, logs one line, and increments Metering/CaptureFailures.
+# its own exceptions and logs one line.
 
-__filter_version__ = "1.0.0"
+__filter_version__ = "1.1.0"
 
+import asyncio
 import json
 import logging
 import os
+import random
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 log = logging.getLogger(__name__)
 
@@ -41,11 +52,67 @@ from pydantic import BaseModel, Field
 
 try:
     import boto3
+    from botocore.config import Config as _BotoConfig
 except Exception:  # pragma: no cover - boto3 ships in the official image
     boto3 = None
 
 EVENT_SOURCE = "openwebui.metering"
 EVENT_DETAIL_TYPE = "usage"
+
+# First word of the one log line written for a usage event that was not
+# delivered. docs/METERING.md ("Send a dropped usage event again") reads it.
+DROP_MARKER = "METERING_USAGE_DROP"
+
+# One network attempt per call: the retry policy is this file's, so the time a
+# call can take is these two numbers and nothing botocore adds.
+CONNECT_TIMEOUT_SECONDS = 2
+READ_TIMEOUT_SECONDS = 5
+BACKOFF_BASE_SECONDS = 0.5
+BACKOFF_CAP_SECONDS = 8.0
+# Deliveries in flight at once. Each lives at most the deadline plus one call,
+# so this is reached only when the bus refuses for that long under load; an
+# event past it is logged as dropped at once instead of queued without end.
+MAX_PENDING_DELIVERIES = 200
+# The filter's own worker threads, not asyncio's default pool, which Open WebUI
+# uses too: a bus that hangs must not take the application's threads, nor the
+# inlet's read wait behind the outlet's sends.
+EVENT_WORKERS = 4
+SNAPSHOT_WORKERS = 2
+# After a failed snapshot read, do not read again for this long: a table that
+# does not answer must not cost every chat turn the read timeout.
+SNAPSHOT_RETRY_SECONDS = 60
+
+
+class _DeadlinePassed(Exception):
+    """A send that waited for a worker thread until after its deadline."""
+
+
+def _error_code(err: BaseException) -> str:
+    """The service's error code when there is one, else the class name. Never
+    the message: the drop line carries no free text."""
+    if isinstance(err, _DeadlinePassed):
+        return "Deadline"
+    response = getattr(err, "response", None)
+    if isinstance(response, dict):
+        code = (response.get("Error") or {}).get("Code")
+        if code:
+            return str(code)
+    return err.__class__.__name__
+
+
+def _retryable(err: BaseException) -> bool:
+    """A refusal the service will repeat (4xx other than throttling: no
+    grant, no such bus, a malformed entry) is not retried."""
+    if isinstance(err, _DeadlinePassed):
+        return False
+    response = getattr(err, "response", None)
+    if not isinstance(response, dict):
+        return True  # connection, timeout, anything without an answer
+    status = (response.get("ResponseMetadata") or {}).get("HTTPStatusCode") or 0
+    code = str((response.get("Error") or {}).get("Code") or "")
+    if status == 429 or "Throttl" in code or "TooManyRequests" in code:
+        return True
+    return not 400 <= int(status) < 500
 
 
 class Filter:
@@ -67,26 +134,82 @@ class Filter:
             default=3600,
             description="Do not repeat the soft-warn toast for the same user within this window.",
         )
+        WARN_READ_TIMEOUT_SECONDS: float = Field(
+            default=2.0,
+            description="Longest the inlet waits for the quota snapshot before letting the chat turn go on without a warning.",
+        )
+        USAGE_EVENT_ATTEMPTS: int = Field(
+            default=4,
+            description="How many times a usage event is sent before it is logged as dropped.",
+        )
+        USAGE_EVENT_DEADLINE_SECONDS: float = Field(
+            default=20.0,
+            description="No new attempt to send a usage event starts later than this after the first. The chat turn never waits for it.",
+        )
 
     def __init__(self):
         self.valves = self.Valves()
         self._events = None
         self._ddb = None
         self._warned_at: dict[str, float] = {}
+        self._snapshot_retry_at = 0.0
+        # Strong references: the event loop holds a task only weakly.
+        self._deliveries: set = set()
+        self._sleep = asyncio.sleep
+        self._now = time.monotonic
+        self._client_lock = threading.Lock()
+        # Threads start with the first call, not here.
+        self._event_pool = ThreadPoolExecutor(max_workers=EVENT_WORKERS, thread_name_prefix="metering-events")
+        self._snapshot_pool = ThreadPoolExecutor(max_workers=SNAPSHOT_WORKERS, thread_name_prefix="metering-snapshot")
 
     # ------------------------------------------------------------------ #
     # lazy clients (filter loads at app boot; region/bus come from env)
     # ------------------------------------------------------------------ #
 
+    # Called in worker threads only: making a client reads its service model
+    # from disk. One at a time: boto3's default session is shared.
+
+    def _client(self, service):
+        return boto3.client(
+            service,
+            region_name=self.valves.AWS_REGION_NAME,
+            config=_BotoConfig(
+                connect_timeout=CONNECT_TIMEOUT_SECONDS,
+                read_timeout=READ_TIMEOUT_SECONDS,
+                retries={"total_max_attempts": 1, "mode": "standard"},
+            ),
+        )
+
     def _events_client(self):
-        if self._events is None and boto3 is not None:
-            self._events = boto3.client("events", region_name=self.valves.AWS_REGION_NAME)
-        return self._events
+        with self._client_lock:
+            if self._events is None and boto3 is not None:
+                self._events = self._client("events")
+            return self._events
 
     def _ddb_client(self):
-        if self._ddb is None and boto3 is not None:
-            self._ddb = boto3.client("dynamodb", region_name=self.valves.AWS_REGION_NAME)
-        return self._ddb
+        with self._client_lock:
+            if self._ddb is None and boto3 is not None:
+                self._ddb = self._client("dynamodb")
+            return self._ddb
+
+    def _read_counter(self, sub: str, window: str):
+        """Worker thread: the caller's own counter row, or None."""
+        ddb = self._ddb_client()
+        if ddb is None:
+            return None
+        resp = ddb.get_item(
+            TableName=self.valves.METERING_TABLE,
+            Key={"pk": {"S": f"USE#{sub}#{window}"}, "sk": {"S": "COUNTER"}},
+            ProjectionExpression="used_usd, est_usd, soft_limit_usd, hard_limit_usd",
+        )
+        return resp.get("Item")
+
+    def _put_events(self, entries: list, deadline: float) -> dict:
+        """Worker thread: one PutEvents call, unless the wait for this thread
+        already took the send past its deadline."""
+        if self._now() > deadline:
+            raise _DeadlinePassed()
+        return self._events_client().put_events(Entries=entries)
 
     def _emit_capture_failure(self, err: Exception, where: str):
         log.warning(f"metering_filter: {where} failed (chat unaffected): {err.__class__.__name__}: {err}")
@@ -134,16 +257,17 @@ class Filter:
             now = time.time()
             if now - self._warned_at.get(sub, 0) < self.valves.WARN_SNOOZE_SECONDS:
                 return body
-            ddb = self._ddb_client()
-            if ddb is None:
+            if boto3 is None or now < self._snapshot_retry_at:
                 return body
             window = time.strftime("%Y-%m")
-            resp = ddb.get_item(
-                TableName=self.valves.METERING_TABLE,
-                Key={"pk": {"S": f"USE#{sub}#{window}"}, "sk": {"S": "COUNTER"}},
-                ProjectionExpression="used_usd, est_usd, soft_limit_usd, hard_limit_usd",
-            )
-            item = resp.get("Item")
+            try:
+                item = await asyncio.wait_for(
+                    asyncio.get_running_loop().run_in_executor(self._snapshot_pool, self._read_counter, sub, window),
+                    timeout=self.valves.WARN_READ_TIMEOUT_SECONDS,
+                )
+            except Exception:
+                self._snapshot_retry_at = now + SNAPSHOT_RETRY_SECONDS
+                raise
             if not item:
                 return body
             used = float(item.get("used_usd", {}).get("N", "0")) + float(item.get("est_usd", {}).get("N", "0"))
@@ -174,8 +298,7 @@ class Filter:
     async def outlet(self, body: dict, __user__: dict | None = None, __metadata__: dict | None = None) -> dict:
         try:
             bus = self.valves.METERING_BUS
-            events = self._events_client()
-            if not bus or events is None:
+            if not bus or boto3 is None:
                 return body
 
             user = __user__ or {}
@@ -230,18 +353,83 @@ class Filter:
             if not entries:
                 return body
 
-            resp = events.put_events(Entries=entries[:10])
-            failed = resp.get("FailedEntryCount", 0)
-            if failed:
-                # retry the failures once, then count and move on — never raise
-                retry = [e for e, r in zip(entries[:10], resp.get("Entries", [])) if r.get("ErrorCode")]
-                if retry:
-                    resp2 = events.put_events(Entries=retry)
-                    if resp2.get("FailedEntryCount", 0):
-                        self._emit_capture_failure(
-                            RuntimeError(f"{resp2['FailedEntryCount']} usage events undelivered after retry"),
-                            "outlet.put_events",
-                        )
+            self._start_delivery(entries[:10])
         except Exception as e:  # noqa: BLE001 — capture must never break chat
             self._emit_capture_failure(e, "outlet")
         return body
+
+    # ------------------------------------------------------------------ #
+    # delivery — a task of its own; the chat turn does not wait for it
+    # ------------------------------------------------------------------ #
+
+    def _start_delivery(self, entries: list):
+        if len(self._deliveries) >= MAX_PENDING_DELIVERIES:
+            self._log_dropped(entries, "Backlog", 0)
+            return
+        coro = self._deliver(entries)
+        try:
+            task = asyncio.get_running_loop().create_task(coro)
+        except Exception as e:  # noqa: BLE001 — no task, so nothing else will log it
+            coro.close()
+            self._log_dropped(entries, _error_code(e), 0)
+            return
+        self._deliveries.add(task)
+        task.add_done_callback(self._deliveries.discard)
+
+    async def _deliver(self, entries: list):
+        """Send the entries; retry what fails with backoff; log what is still
+        refused when the attempts or the deadline end. Raises nothing but its
+        own cancellation, and logs what it held before that."""
+        pending = entries
+        attempt = 0
+        reason = "Unknown"
+        try:
+            attempts = max(1, int(self.valves.USAGE_EVENT_ATTEMPTS))
+            deadline = self._now() + float(self.valves.USAGE_EVENT_DEADLINE_SECONDS)
+            loop = asyncio.get_running_loop()
+            while True:
+                attempt += 1
+                try:
+                    resp = await loop.run_in_executor(self._event_pool, self._put_events, pending, deadline)
+                    if not resp.get("FailedEntryCount"):
+                        return
+                    results = resp.get("Entries") or []
+                    failed = [(e, r.get("ErrorCode")) for e, r in zip(pending, results) if r.get("ErrorCode")]
+                    if failed:
+                        pending = [e for e, _ in failed]
+                        reason = str(failed[0][1])
+                    else:  # a count with no entry to match it: all are suspect
+                        reason = "FailedEntry"
+                except Exception as e:  # noqa: BLE001
+                    reason = _error_code(e)
+                    if not _retryable(e):
+                        break
+                if attempt >= attempts:
+                    break
+                delay = min(BACKOFF_CAP_SECONDS, BACKOFF_BASE_SECONDS * 2 ** (attempt - 1)) * random.uniform(0.5, 1.0)
+                if self._now() + delay >= deadline:
+                    break
+                await self._sleep(delay)
+        except asyncio.CancelledError:
+            # The server is stopping. The call in flight may have been
+            # accepted; a replay of an accepted event settles nothing twice.
+            self._log_dropped(pending, "Cancelled", attempt)
+            raise
+        except Exception as e:  # noqa: BLE001 — a bad valve, never the chat's problem
+            reason = _error_code(e)
+        self._log_dropped(pending, reason, attempt)
+
+    @staticmethod
+    def _log_dropped(entries: list, reason: str, attempts: int):
+        """One line per event: the marker, then JSON whose `detail` is the
+        event's detail as it was sent."""
+        for entry in entries:
+            try:
+                line = json.dumps(
+                    {"reason": reason, "attempts": attempts, "detail": json.loads(entry["Detail"])},
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+                log.error(f"{DROP_MARKER} {line}")
+            except Exception as e:  # noqa: BLE001
+                log.error(f"metering_filter: a dropped usage event could not be logged: {e.__class__.__name__}")

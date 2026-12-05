@@ -240,6 +240,46 @@ WebUI filter with two fail-soft hooks:
 - **outlet:** reads normalized usage persisted on the latest assistant message
   and emits one EventBridge usage event.
 
+Neither hook holds Open WebUI's event loop: each AWS call runs in a worker
+thread of the filter's own (four for events, two for the counter read, apart
+from the pool the application uses), on a client that makes one attempt with
+a 2-second connect and a 5-second read timeout. The inlet waits at most `WARN_READ_TIMEOUT_SECONDS`
+(2) for the counter and then lets the turn go on without a warning; after a
+read that failed it does not read again for a minute. The outlet builds the
+event and returns: the chat turn never waits for EventBridge.
+
+The event is sent by a task of its own. A failed send (the call, or the entry
+in an accepted call) is repeated with a doubling, jittered wait, at most
+`USAGE_EVENT_ATTEMPTS` (4) times and with no attempt starting later than
+`USAGE_EVENT_DEADLINE_SECONDS` (20) after the first. A refusal EventBridge
+would repeat (no grant, no such bus, a malformed entry) is not retried. An
+event that is still undelivered is written to the application log on one
+line, at ERROR:
+
+```text
+METERING_USAGE_DROP {"attempts":4,"detail":{...},"reason":"InternalFailure"}
+```
+
+`detail` is the event's detail as it was sent: the user's subject and Open
+WebUI ids, group names, the model, the chat, message and response ids, the
+token counts and the event time. It holds no prompt, no reply and no email
+address. `reason` is an error code or class name, never a message; `Backlog`
+means 200 sends were already waiting, `Deadline` that a send waited for
+a worker thread until after its deadline, and `Cancelled` that the server
+stopped during the retry (the last call may have been accepted). There is no queue
+between the filter and the bus: a task killed without a clean stop inside
+those 20 seconds loses its event with no line, and the reservation is then
+closed by the sweeper like any other request with no usage event.
+[Send a dropped usage event again](#send-a-dropped-usage-event-again) is the
+replay.
+
+The seeder installs the filter's code when a task starts, so a deployment
+runs a changed filter only after the Compute stack has been deployed with it
+and its tasks replaced. The seeder's log line `filter content sha256=` is the
+hash of the file it installed (`sha256sum pipe/metering_filter.py`); the
+valves an administrator set are kept, and the ones this version adds take
+their defaults.
+
 The interceptor forces `stream_options.include_usage=true` only for streamed
 Chat Completions. Responses and Messages depend on provider/Open WebUI usage
 normalization. If no nonzero usage is persisted, the outlet emits nothing.
@@ -526,6 +566,58 @@ the default `refund` mode the redriven usage is the only debit. In `settle`
 mode the sweeper has already debited the estimate, so compare the swept ledger
 rows of the period (`source` `SWEEPER`) with the queue before replaying, or the
 same request is charged twice.
+
+### Send a dropped usage event again
+
+A usage event the filter could not deliver (filter 1.1.0 and later) is one
+line in the Open WebUI log group, `/ecs/<prefix>open-webui`, that holds the
+word `METERING_USAGE_DROP` and then one JSON object (in Open WebUI's default
+text log format; with `LOG_FORMAT=json` the object is inside the record's
+message, escaped, and the script below skips it). Alarm on it with a metric
+filter on that word if you want to be told. To settle those requests,
+send each line's `detail` to the metering bus with the source and type the
+filter uses. Run this with the deployment's resource prefix and the bus name
+the Compute stack gave the task (`METERING_BUS`), from a principal allowed
+`logs:FilterLogEvents` on the group and `events:PutEvents` on the bus;
+`START` is the first moment to read, in epoch milliseconds:
+
+```bash
+aws logs filter-log-events --log-group-name /ecs/<prefix>open-webui \
+  --start-time "$START" --filter-pattern '"METERING_USAGE_DROP"' \
+  --query 'events[].message' --output json > dropped.json
+python3 - "$METERING_BUS" <<'REPLAY'
+import json, subprocess, sys
+bus = sys.argv[1]
+details = []
+for line in json.load(open("dropped.json")):
+    try:  # the object after the word, whatever the log format puts after it
+        text = line.split("METERING_USAGE_DROP ", 1)[1]
+        details.append(json.JSONDecoder().raw_decode(text)[0]["detail"])
+    except (IndexError, KeyError, TypeError, ValueError):
+        print("skipped, send it by hand:", line, file=sys.stderr)
+for start in range(0, len(details), 10):
+    entries = [{
+        "EventBusName": bus,
+        "Source": "openwebui.metering",
+        "DetailType": "usage",
+        "Detail": json.dumps(detail),
+    } for detail in details[start:start + 10]]
+    answer = json.loads(subprocess.run(
+        ["aws", "events", "put-events", "--entries", json.dumps(entries), "--output", "json"],
+        check=True, capture_output=True, text=True).stdout)
+    print(f"sent {len(entries)}, refused {answer['FailedEntryCount']}")
+    if answer["FailedEntryCount"]:
+        sys.exit("stopped: read the answer's ErrorCode, then run again")
+REPLAY
+```
+
+Running it twice, or for a line whose event had arrived after all, changes
+nothing: the debit function settles one event once (`DuplicateSettles` counts
+the rest), and the event time in `detail` is the one the first send carried,
+so the ledger row lands on that day. As with a redrive, in the default
+`refund` mode the sweeper has refunded the reservation and the replayed usage
+is the only debit; in `settle` mode the sweeper has already debited the
+estimate, so compare the swept rows of the period first.
 
 ### Roll back enforcement
 
