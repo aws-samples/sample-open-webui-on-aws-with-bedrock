@@ -17,22 +17,7 @@ import * as acm from 'aws-cdk-lib/aws-certificatemanager';
 import * as path from 'path';
 import { Construct } from 'constructs';
 import { Asset } from 'aws-cdk-lib/aws-s3-assets';
-
-/**
- * Fallback Open WebUI image, used only when no override reaches the stack via
- * CDK context (-c openWebuiImage=…). The supported deploy path (./deploy.sh)
- * always passes that context: it resolves the .env OPEN_WEBUI_IMAGE selection —
- * or, when unset, the latest official release — to an immutable @sha256 digest
- * (scripts/resolve-owui-image.py), so this constant only matters for bare
- * `cdk deploy` runs. It points at a known release tag rather than :latest
- * because ghcr's :latest is upstream's main-branch build, not a release.
- *
- * The sample runs the upstream image completely unmodified — the Amazon
- * Bedrock integration is delivered at runtime as an Open WebUI pipe function +
- * OpenAI connections that point at the AgentCore inference gateway. No fork,
- * no patches, no image build.
- */
-const DEFAULT_IMAGE = 'ghcr.io/open-webui/open-webui:v0.11.0';
+import { IMAGE_BY_DIGEST, checkedAppEnv } from './app-settings';
 
 export interface ComputeStackProps extends cdk.StackProps {
   vpc: ec2.Vpc;
@@ -54,10 +39,22 @@ export interface ComputeStackProps extends cdk.StackProps {
   /** ARN of an ACM certificate in us-east-1 for the custom domain. Required if domainName is set. */
   certificateArn?: string;
   /**
-   * Open WebUI container image reference (tag or digest). Passed from .env via
-   * CDK context (-c openWebuiImage=…). Falls back to DEFAULT_IMAGE when unset.
+   * Open WebUI container image, pinned by digest (`name@sha256:…`). Required:
+   * there is no default, and a tag is refused. From `-c openWebuiImage=…` or
+   * `openWebuiImage` in infra/deploy.config.json, where deploy.sh keeps it.
+   *
+   * The sample runs the upstream image completely unmodified — the Amazon
+   * Bedrock integration is delivered at runtime as an Open WebUI pipe function +
+   * OpenAI connections that point at the AgentCore inference gateway. No fork,
+   * no patches, no image build.
    */
   openWebuiImage?: string;
+  /**
+   * Operator settings added to the task's environment (context `appEnv`).
+   * Only the names in config/app-settings.json, never one the stack sets
+   * itself and never a credential (lib/app-settings.ts).
+   */
+  appEnv?: unknown;
   cpu?: number;
   memoryLimitMiB?: number;
   ecsDesiredCount?: number;
@@ -107,7 +104,20 @@ export class ComputeStack extends cdk.Stack {
     // Container Image — unmodified official Open WebUI, configurable via .env.
     // No Docker build anywhere; the Bedrock integration is seeded at runtime.
     // =====================
-    const imageUri = props.openWebuiImage ?? DEFAULT_IMAGE;
+    const imageUri = props.openWebuiImage;
+    if (!imageUri) {
+      throw new Error(
+        'No Open WebUI image given. Pass one pinned by digest: '
+        + '-c openWebuiImage=ghcr.io/open-webui/open-webui@sha256:<digest> '
+        + '(deploy.sh resolves a release tag to its digest and keeps it in infra/deploy.config.json).',
+      );
+    }
+    if (!IMAGE_BY_DIGEST.test(imageUri)) {
+      throw new Error(
+        `openWebuiImage must be pinned by digest (name@sha256:<64 hex>), got "${imageUri}". `
+        + 'A tag is resolved again at every task launch.',
+      );
+    }
     const containerImage = ecs.ContainerImage.fromRegistry(imageUri);
     const imageUriForOutput = imageUri;
 
@@ -241,8 +251,12 @@ export class ComputeStack extends cdk.Stack {
         'export DATABASE_URL="postgresql://${DATABASE_USER}:${DATABASE_PASSWORD}@${DATABASE_HOST}:${DATABASE_PORT}/${DATABASE_NAME}" && ' +
         pipeBootstrap +
         'exec bash start.sh'],
-      environment: {
-        WEBUI_URL: '',
+      environment: this.withAppEnv(props.appEnv, {
+        // The application's own address: the custom domain, else the
+        // distribution's name, read from the resource in this stack.
+        WEBUI_URL: cdk.Lazy.string({
+          produce: () => `https://${props.domainName ?? this.distribution.distributionDomainName}`,
+        }),
         PORT: '8080',
         STORAGE_PROVIDER: 's3',
         S3_BUCKET_NAME: uploadBucket.bucketName,
@@ -325,6 +339,11 @@ export class ComputeStack extends cdk.Stack {
         // with ENABLE_LOGIN_FORM=false and suppresses the redirect).
         OAUTH_AUTO_REDIRECT: 'true',
         ENABLE_LOGIN_FORM: 'false',
+        // Sign-in stays on. With WEBUI_AUTH off the application signs every
+        // visitor in as an administrator, and on a database that already has
+        // users it refuses sign-in. Fixed here so no operator setting can
+        // change it.
+        WEBUI_AUTH: 'true',
         // Encrypt tool/function valve values at rest (Fernet keyed off
         // WEBUI_SECRET_KEY). Existing plaintext valve rows stay readable
         // (decrypt_valves passes dicts through) and encrypt on next save.
@@ -335,7 +354,7 @@ export class ComputeStack extends cdk.Stack {
         // PGVECTOR_CREATE_EXTENSION defaults true and the app connects as the
         // admin user, so first boot creates the extension.
         VECTOR_DB: 'pgvector',
-      },
+      }),
       secrets: {
         WEBUI_SECRET_KEY: ecs.Secret.fromSecretsManager(webuiSecret, 'WEBUI_SECRET_KEY'),
         OAUTH_CLIENT_SECRET: ecs.Secret.fromSecretsManager(props.appClientSecret),
@@ -524,5 +543,10 @@ export class ComputeStack extends cdk.Stack {
       description: 'Container image URI deployed to ECS',
     });
     new cdk.CfnOutput(this, 'ServiceName', { value: this.fargateService.serviceName });
+  }
+
+  /** The stack's own environment plus the operator's checked settings. */
+  private withAppEnv(appEnv: unknown, stackEnvironment: Record<string, string>): Record<string, string> {
+    return { ...stackEnvironment, ...checkedAppEnv(appEnv, stackEnvironment) };
   }
 }

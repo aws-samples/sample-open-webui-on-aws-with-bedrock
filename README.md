@@ -103,15 +103,15 @@ The supported path is one orchestrated script—not bare CDK:
 git clone https://github.com/aws-samples/sample-open-webui-on-aws-with-bedrock.git
 cd sample-open-webui-on-aws-with-bedrock
 cp .env.example .env
-./deploy.sh
+./deploy.sh --image-latest
 ```
 
-The script selects the AWS profile/region, bootstraps CDK when needed, resolves the Open WebUI release, deploys the stacks, reconciles Cognito callbacks, updates the ECS task, and prints the application URL.
+The script selects the AWS profile/region, bootstraps CDK when needed, pins the Open WebUI release to a digest, runs `cdk deploy`, and prints the application URL. It ends at `cdk deploy`: the stacks carry the application's address, its settings and the Cognito callback. A new deployment without a custom domain takes two `cdk deploy` runs, which the script does in one go; later deploys (`./deploy.sh`) keep the pinned image.
 
 For a non-interactive test deployment:
 
 ```bash
-./deploy.sh --profile YOUR_PROFILE --region us-east-1 --yes
+./deploy.sh --image-latest --profile YOUR_PROFILE --region us-east-1 --yes
 ```
 
 After deployment, create the initial operator's Cognito account (self-registration is off unless you deploy with `--self-signup`), add it to `admin`, sign in, and validate one non-sensitive request in each non-empty lane. Follow the [deployment guide](docs/AWS_DEPLOYMENT_GUIDE.md) for prerequisites, model probing, custom domains, validation, troubleshooting, retained data, and account/region-bound cleanup.
@@ -124,7 +124,7 @@ Official Open WebUI release → immutable digest → ECS task on Fargate
                     AWS-authored runtime configuration
 ```
 
-The deployment starts the official image's own `start.sh`. Small AWS-authored seeders install two native gateway connections and the Claude pipe into the application database at runtime. Operators can leave `OPEN_WEBUI_IMAGE` unset to resolve the latest official release on each full deployment, or pin a tested release/digest for controlled upgrades and rollback.
+The deployment starts the official image's own `start.sh`. Small AWS-authored seeders install two native gateway connections and the Claude pipe into the application database at runtime. The image is pinned by digest and never changes by itself: operators name a tested release or digest (`OPEN_WEBUI_IMAGE`, `--image`), or take the newest official release with `--image-latest`, for each upgrade and rollback.
 
 This separation is operationally useful, but it does not transfer ownership: Open WebUI remains separately licensed and supported upstream. Read the [upgrade runbook](docs/UPGRADE_RUNBOOK.md) before changing versions.
 

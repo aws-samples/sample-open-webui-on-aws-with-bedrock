@@ -76,7 +76,8 @@ python3 -m venv .venv
 These need no AWS credentials and make no AWS call. `synth:offline` pins a
 placeholder account, `us-east-1`, and that region's CloudFront origin-facing
 prefix list id, with lookups off; `infra/cdk.json` answers the
-availability-zone lookup for the placeholder:
+availability-zone lookup for the placeholder. It also names a placeholder
+image digest and application address, which have no default:
 
 ```bash
 cd infra
@@ -95,7 +96,8 @@ npm run synth:offline -- -c metering=on
 ```
 
 A plain `npx cdk synth --quiet` looks up the prefix list and the availability
-zones in your account and therefore needs credentials.
+zones in your account and therefore needs credentials; it also needs
+`-c openWebuiImage=<digest>` and an address (`-c appHost=<host>` or a domain).
 Run `npx cdk diff` only with an account/profile you have independently verified.
 Do not deploy resources merely to make a contribution check pass.
 

@@ -17,7 +17,8 @@
 //
 // The synth needs no AWS credentials: the one context lookup (the CloudFront
 // prefix list) gets an explicit placeholder. Each setting under test is passed
-// on the command line, which wins over a developer's deploy.config.json.
+// on the command line, and a developer's deploy.config.json is not read
+// (test/offline.ts).
 
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
@@ -25,6 +26,7 @@ import * as os from 'os';
 import * as path from 'path';
 
 import { useConsolePlaceholder } from './console-placeholder';
+import { ADDRESS_ARGS, IMAGE_ARGS, NO_CONFIG_ARGS } from './offline';
 
 const INFRA_DIR = path.join(__dirname, '..');
 
@@ -45,7 +47,7 @@ function synthAll(settings: { metering: 'on' | 'off'; selfSignUp?: 'on' | 'off' 
   try {
     execFileSync(
       'npx',
-      ['cdk', 'synth', '--quiet', '--output', outDir, '-c', 'cloudfrontPrefixListId=pl-00000000', ...extraArgs],
+      ['cdk', 'synth', '--quiet', '--output', outDir, '-c', 'cloudfrontPrefixListId=pl-00000000', ...IMAGE_ARGS, ...ADDRESS_ARGS, ...NO_CONFIG_ARGS, ...extraArgs],
       { cwd: INFRA_DIR, env, stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000 },
     );
     const templates: Templates = {};

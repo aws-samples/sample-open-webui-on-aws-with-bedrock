@@ -4,9 +4,10 @@
 [Gateway architecture](../docs/GATEWAY_INTEGRATION_GUIDE.md)
 
 This directory contains the TypeScript AWS CDK v2 application. Consumers should
-deploy from the repository root with `./deploy.sh`; bare CDK does not perform
-image resolution, dependency vendoring, output collection, Cognito callback
-reconciliation, or the final ECS environment update.
+deploy from the repository root with `./deploy.sh`. The script ends at
+`cdk deploy`; what it adds is the input: it pins the image to a digest, vendors
+the Lambda dependencies, finds the application's address and passes the
+settings from `.env`. Bare CDK needs the same input as context (below).
 
 ## Composition
 
@@ -37,7 +38,8 @@ cp .env.example .env
 ```
 
 See the [deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md). Do not present
-`npx cdk deploy --all` as an equivalent quick start.
+`npx cdk deploy --all` as an equivalent quick start: it needs the image
+digest, the address and the vendored dependencies first.
 
 ## Configuration precedence
 
@@ -50,18 +52,29 @@ See the [deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md). Do not present
 `deploy.sh` forwards its supported flags and selected `.env` values into this
 contract. Not every CDK context key has a shell flag.
 
+`openWebuiImage`, `appHost`, `appEnv`, `domainName` and `certificateArn` belong
+to one deployment. On the command line the plain key is this run's deployment.
+In `deploy.config.json` a named environment reads keys of its own
+(`devAppHost`, `prodOpenWebuiImage`, …) and not the plain ones, which are the
+default deployment's: one deployment's image, address or domain is never taken
+for another.
+
 | Context | Default | Maintainer meaning |
 |---|---|---|
-| `openWebuiImage` | fallback tag in `lib/compute-stack.ts` | Consumer script normally supplies a resolved tag/digest. Bare CDK uses the fallback. |
+| `openWebuiImage` | none: synthesis refuses without it | The image, pinned by digest (`name@sha256:<64 hex>`); a tag is refused. The consumer script resolves and keeps it in `deploy.config.json`. |
+| `appHost` | none | The application's host when there is no `domainName`: the distribution's name, in lower case. The app client's callback is built from it. Without it or a domain, synthesis refuses. Consumer flag: `--app-host`; the script finds and keeps it. `devUrl` is its earlier name and is still read. |
+| `appHostPending` | unset | `true`, as CDK context and never from `deploy.config.json`, for the first deploy of a new deployment without a domain: the app client gets a placeholder callback and the Auth stack warns. Deploy again with `appHost`. |
+| `deployConfig` | `infra/deploy.config.json` | Path of the config file. A path that does not exist is an empty config; the tests use that so a developer's own file is not read. |
+| `appEnv` | `{}` | Operator settings for the task, as a JSON object. Only the names under `operatorSettings` in [`config/app-settings.json`](../config/app-settings.json), string values, no URL with credentials; anything else is refused. The consumer script fills it from `.env`. |
 | `metering` | `off` | `on` creates Metering and switches Gateway/Compute integration. Consumer flag: `--metering`. |
 | `meteringMode` | `enforce` | `observe` logs healthy deny decisions but still writes admission state. Consumer flag: `--metering-mode`. |
 | `meteringGsiPhase` | unset | One-time staged GSI rollout for older metering tables. Consumer flag: `--metering-gsi-phase 1`. |
 | `selfSignUp` | `off` | `on` lets people register their own Cognito account; otherwise an administrator creates each one. Consumer flag: `--self-signup`. |
 | `enableModelRefresh` | `false` | Adds scheduled probe, collapse guard, target refresh, and SNS diff. Consumer `.env`: `ENABLE_MODEL_REFRESH=true`. |
 | `modelRefreshRateHours` | `24` | Refresher cadence when enabled. |
-| `domainName` / `certificateArn` | unset | Custom CloudFront domain/certificate; consumer flags persist them locally. |
+| `domainName` / `certificateArn` | unset | Custom CloudFront domain/certificate; consumer flags persist them locally. A domain without a certificate is refused. |
 | `fargateCpu` / `fargateMemory` | 1024 / 2048 | Task sizing; consumer flags: `--cpu`, `--memory`. |
-| `environment` | unset | Maintainer dev/prod presets with prefixed stack names. `deploy.sh` expects default unprefixed outputs and does not support this context end to end. |
+| `environment` | unset | `dev` or `prod`: presets, `OpenWebUI-Dev-*`/`OpenWebUI-Prod-*` stack names and resource names that carry the environment. Consumer flag: `--environment`. |
 
 Do not commit `deploy.config.json` or `cdk.context.json`; they are local
 deployment state.
@@ -69,12 +82,12 @@ deployment state.
 ## Image and runtime integration
 
 Compute uses `ContainerImage.fromRegistry` and never builds Open WebUI. The
-supported script selects an official release by default and attempts to resolve
-it to a digest. The Fargate command downloads AWS-authored pipe/seeder assets,
+image is always a digest: the supported script resolves the release the
+operator names and keeps the digest, and the stack refuses a tag. The Fargate command downloads AWS-authored pipe/seeder assets,
 runs the seeders in the background, then executes upstream `bash start.sh`.
 
-The exact guarantees differ for a custom registry, an unresolved tag fallback,
-or bare CDK. See the [upgrade runbook](../docs/UPGRADE_RUNBOOK.md).
+Provenance differs for a custom registry. See the
+[upgrade runbook](../docs/UPGRADE_RUNBOOK.md).
 
 ## Important implementation boundaries
 
@@ -109,7 +122,8 @@ npm run synth:offline
 `synth:offline` needs no credentials and makes no AWS call: it pins a
 placeholder account, `us-east-1`, and that region's CloudFront origin-facing
 prefix list id, with lookups off, and `cdk.json` answers the availability-zone
-lookup for the placeholder. A plain
+lookup for the placeholder. It also names a placeholder image digest and
+address, which have no default. A plain
 `npx cdk synth --quiet` performs both lookups in your account. With
 `-c metering=on`, synthesis packages the built console, so build it first
 (`cd ../console && npm ci && npm run build`).

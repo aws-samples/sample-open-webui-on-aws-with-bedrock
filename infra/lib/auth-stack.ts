@@ -30,9 +30,11 @@ export class AuthStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: AuthStackProps) {
     super(scope, id, props);
 
+    const envPrefix = props?.environmentPrefix ? `${props.environmentPrefix}-` : '';
+
     // Cognito User Pool
     this.userPool = new cognito.UserPool(this, 'OpenWebUIUserPool', {
-      userPoolName: 'open-webui-users',
+      userPoolName: `${envPrefix}open-webui-users`,
       selfSignUpEnabled: props?.selfSignUp ?? false,
       signInAliases: {
         email: true,
@@ -67,9 +69,10 @@ export class AuthStack extends cdk.Stack {
     });
 
     // User Pool Client
+    const callbackUrls = props?.callbackUrls || ['https://localhost/oauth/oidc/callback'];
     this.userPoolClient = new cognito.UserPoolClient(this, 'OpenWebUIClient', {
       userPool: this.userPool,
-      userPoolClientName: 'open-webui-app',
+      userPoolClientName: `${envPrefix}open-webui-app`,
       generateSecret: true,
       authFlows: {
         userSrp: true,
@@ -83,7 +86,7 @@ export class AuthStack extends cdk.Stack {
           cognito.OAuthScope.EMAIL,
           cognito.OAuthScope.PROFILE,
         ],
-        callbackUrls: props?.callbackUrls || ['https://localhost/oauth/oidc/callback'],
+        callbackUrls,
         logoutUrls: props?.logoutUrls || ['https://localhost/auth'],
       },
       preventUserExistenceErrors: true,
@@ -103,7 +106,6 @@ export class AuthStack extends cdk.Stack {
     //   update of this resource makes CloudFormation read the secret's value
     //   back, which a deployment role that may not read secret values refuses,
     //   and the stack update rolls back (test/client-secret.test.ts pins them).
-    const envPrefix = props?.environmentPrefix ? `${props.environmentPrefix}-` : '';
     const cfnClient = this.userPoolClient.node.defaultChild as cognito.CfnUserPoolClient;
     this.appClientSecret = new secretsmanager.Secret(this, 'AppClientSecret', {
       secretName: `open-webui/${envPrefix}app-client-secret`,
@@ -161,6 +163,14 @@ export class AuthStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'UserPoolClientId', {
       value: this.userPoolClient.userPoolClientId,
       description: 'Cognito User Pool Client ID',
+    });
+
+    // What the app client redirects to after sign-in. A deployment's check
+    // compares it with the Compute stack's address: when the two differ,
+    // sign-in fails with a redirect mismatch.
+    new cdk.CfnOutput(this, 'AppCallbackUrl', {
+      value: callbackUrls[0],
+      description: 'Callback URL registered on the app client',
     });
 
     new cdk.CfnOutput(this, 'CognitoDomain', {

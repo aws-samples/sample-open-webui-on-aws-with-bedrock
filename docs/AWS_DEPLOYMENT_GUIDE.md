@@ -105,14 +105,29 @@ cd sample-open-webui-on-aws-with-bedrock
 cp .env.example .env
 ```
 
-`.env` is ignored deployment/application state. Never commit it. Secrets are
-stored in Secrets Manager rather than in `.env`.
+`.env` is ignored local input. Never commit it. Secrets are stored in Secrets
+Manager rather than in `.env`. The script reads the file and does not write to
+it. Of the application settings in it, the task definition carries the names
+listed under `operatorSettings` in
+[`config/app-settings.json`](../config/app-settings.json); the stacks set the
+application's address and the sign-in, database, cache and storage settings
+themselves. The script stops, and names the line, when `.env` gives one of the
+stacks' fixed settings (`setByStack` in that file) another value, has a line
+with a credential's name (a provider API key belongs in the application's
+connection settings: Admin Panel → Settings → Connections), or holds a URL
+with credentials in it. Every other line it does not pass on is named in its
+output and the deploy goes on: an address or id the stacks take from their own
+resources (`derivedByStack`: `WEBUI_URL`, `OAUTH_CLIENT_ID`, …) or a name it
+does not know. A `.env` written by an earlier version of the script holds such
+derived lines; they can stay or be removed. `--env-file` naming a file that
+does not exist stops the deploy.
 
 ### 2. Select the upstream image behavior
 
-Leave `OPEN_WEBUI_IMAGE` unset to have each full deploy discover the latest
-official release and normally resolve it to an immutable multi-architecture
-digest. To control upgrades, set a validated release tag or digest:
+There is no default image. The first deploy names one, the script keeps its
+immutable multi-architecture digest in the ignored `infra/deploy.config.json`,
+and every later deploy runs that digest until you name another. Name it in
+`.env`, or with `--image`:
 
 ```bash
 OPEN_WEBUI_IMAGE=ghcr.io/open-webui/open-webui:vX.Y.Z
@@ -120,14 +135,21 @@ OPEN_WEBUI_IMAGE=ghcr.io/open-webui/open-webui:vX.Y.Z
 OPEN_WEBUI_IMAGE=ghcr.io/open-webui/open-webui@sha256:YOUR_RECORDED_DIGEST
 ```
 
+or take the newest official release with `./deploy.sh --image-latest`. A tag
+left in `.env` is resolved again at each deploy; remove the line or write the
+digest to hold the version. `--image` or `--image-latest` beside an
+`OPEN_WEBUI_IMAGE` line in `.env` is refused: the line would undo the flag on
+the next deploy.
+
 Do not use `:latest`; upstream uses it for its main-branch build rather than a
-release. A tag can remain unresolved if registry access fails, and a custom
-registry override has different provenance. Read the
+release. The deploy stops when a tag cannot be resolved to a digest (registry
+access fails, or the reference is in another registry): give the digest
+itself. A custom registry has different provenance. Read the
 [upgrade runbook](UPGRADE_RUNBOOK.md) before pinning or changing a version.
 
 ### 3. Decide optional features
 
-- **Consumption governance:** add `--metering` to every full deploy that should
+- **Consumption governance:** add `--metering` to every deploy that should
   wire the module.
 - **Scheduled model refresh:** set `ENABLE_MODEL_REFRESH=true` in `.env` and,
   optionally, `MODEL_REFRESH_RATE_HOURS=24`.
@@ -149,7 +171,7 @@ sign-up link. The pool creates `admin`, `user`, `power-users`, and
 
 To let people register their own account, add `--self-signup` to every full
 deploy (or set `SELF_SIGNUP=on` in `.env`; bare CDK: `-c selfSignUp=on`). A
-full deploy without it closes registration again. `deploy.sh` sets
+deploy without it closes registration again. `deploy.sh` sets
 `DEFAULT_USER_ROLE=pending` and reads roles from the Cognito groups, so the
 intent is that a registered account has no access until an administrator adds
 it to a permitted group; group membership, not an approval inside the
@@ -164,21 +186,24 @@ Do not rely on upstream first-user promotion as the role-management plan, and
 with `--self-signup` do not expose the URL before that administrator exists.
 
 A deployment made before this setting existed has registration open. Its next
-full deploy closes it unless `--self-signup` is passed; the pool is updated in
+deploy closes it unless `--self-signup` is passed; the pool is updated in
 place and confirmed accounts keep working. With metering on, the same deploy
 changes the canary's app client in place (same client id, same canary users) to
 the single sign-in flow the canary functions use; nothing else may sign in
 through that client afterwards. The Gateway stack updates before the Metering
 stack, so a canary run in between can fail once. Sessions issued earlier
-through a client last until their tokens expire; to end one sooner, run
-`aws cognito-idp admin-user-global-sign-out` for the user.
+through a client last until their tokens expire. An operator can run
+`aws cognito-idp admin-user-global-sign-out` for the user: it ends the refresh
+of that user's sessions. An access token already issued is still accepted
+until it expires (the canary client's lasts 60 minutes).
 
 ## Deploy
 
 ### Interactive
 
 ```bash
-./deploy.sh
+./deploy.sh --image-latest   # the first deploy names the image (step 2)
+./deploy.sh                  # later deploys keep the pinned image
 ```
 
 ### Non-interactive
@@ -190,6 +215,8 @@ through a client last until their tokens expire; to end one sooner, run
   --yes
 ```
 
+Add `--image-latest` or `--image` on the first deploy, as above.
+
 For the opt-in module:
 
 ```bash
@@ -199,24 +226,53 @@ For the opt-in module:
   --yes
 ```
 
-Use `--skip-bootstrap` only after the account/region is bootstrapped. Use
-`--env-only` only after a full deployment exists; it updates task environment
-state and restarts the ECS service without synthesizing/deploying CDK.
+Use `--skip-bootstrap` only after the account/region is bootstrapped.
+`--environment dev` (or `prod`) deploys the `OpenWebUI-Dev-*`
+(`OpenWebUI-Prod-*`) stacks, whose resources carry the environment's name, so
+that two deployments can share an account and region.
 
 ### What the script does
 
 The supported script:
 
 1. validates local tools, AWS credentials, account, and configuration;
-2. installs CDK dependencies and optionally builds the metering console;
-3. vendors current SDK dependencies required by provisioner/refresher assets;
-4. bootstraps the target account/region unless skipped;
-5. resolves the selected Open WebUI image reference;
-6. runs `cdk deploy --all` with the selected feature/sizing contexts;
-7. reads stack outputs and writes non-secret local `.env` state;
-8. reconciles final Cognito callback/logout URLs; and
-9. registers/updates the ECS task definition with application environment
-   values and waits for the service deployment.
+2. checks the application settings in `.env` and keeps them in
+   `infra/deploy.config.json`;
+3. bootstraps the target account/region unless skipped;
+4. installs CDK dependencies and optionally builds the metering console;
+5. vendors current SDK dependencies required by provisioner/refresher assets;
+6. pins the Open WebUI image to a digest and keeps it in
+   `infra/deploy.config.json`;
+7. finds the application's address (below); and
+8. runs `cdk deploy --all` with the selected feature/sizing contexts and
+   prints the stacks' outputs from the file `cdk deploy` wrote.
+
+The script ends there. It makes no call to AWS after `cdk deploy`: the task
+definition, the app client and the service are what CloudFormation deployed.
+
+**The application's address.** The app client's callback must name the
+address people use, and the Auth stack deploys before the distribution exists,
+so the address is an input to the deploy:
+
+- With a custom domain (`--domain`), the domain is the address: one
+  `cdk deploy`.
+- Without one, the address is the distribution's own name. The script reads
+  it once from the Compute stack of an existing deployment and keeps it in
+  `infra/deploy.config.json` (`appHost`): one `cdk deploy`.
+- A new deployment without a domain has no address yet. Its first
+  `cdk deploy` creates the distribution, with a placeholder callback on the
+  app client; the script then runs `cdk deploy` a second time with the
+  distribution's name. Sign-in works after the second run. The Auth stack's
+  `AppCallbackUrl` output shows which callback is deployed.
+
+If the saved address is not the distribution's name, the script says so at the
+end and prints the command that corrects it (`--app-host`).
+
+With `--environment dev` or `prod` the script keeps that deployment's values
+under keys of their own in `infra/deploy.config.json` (`devAppHost`,
+`devOpenWebuiImage`, `devAppEnv`, `devDomainName`, `devCertificateArn`, and the
+same with `prod`). A named environment does not take the default deployment's
+image, address or domain from the file: each deployment is given its own.
 
 The Cognito app-client secret needs no step: the Auth stack stores it in
 Secrets Manager as `open-webui/app-client-secret`
@@ -226,8 +282,12 @@ the task definition reads it from there. The Compute stack's earlier
 definition; it stays for one release so that an ECS rollback to an earlier
 task-definition revision still starts.
 
-A bare `npx cdk deploy --all` does not reproduce all of those steps and is a
-maintainer primitive, not an equivalent consumer deployment path.
+A bare `npx cdk deploy --all` deploys the same stacks when it is given the
+same input: `-c openWebuiImage=<digest>` and, without a custom domain,
+`-c appHost=<the distribution's name>` (or `-c appHostPending=true` for the
+first run of a new deployment), after the preparation steps 4 and 5. Synthesis
+refuses to run without an image digest or without an address, and refuses a
+custom domain that has no certificate.
 
 ### Stack graph
 
@@ -349,8 +409,9 @@ Open WebUI visibility controls.
 ### Custom domain and DNS
 
 The stack can attach a custom domain/certificate to CloudFront, but it does not
-create Route 53 records. Create the appropriate DNS record after deployment and
-re-run the full deploy if callback/logout values need reconciliation.
+create Route 53 records. Create the appropriate DNS record after deployment.
+The app client's callback and sign-out addresses name the domain from the same
+deploy; there is nothing to reconcile afterwards.
 
 ### Additional providers
 
@@ -399,7 +460,9 @@ hops are HTTP, and this stack does not explicitly add an Aurora SSL mode to the
 application database URL.
 
 Application secrets are generated/stored in Secrets Manager and injected into
-the task. `.env` contains deployment/application state and must remain local.
+the task. `.env` is local deploy input and must remain local; so must
+`infra/deploy.config.json`, where the script keeps the image, address and
+settings between runs.
 
 ### Production considerations
 
@@ -444,26 +507,29 @@ Check:
 - AgentCore gateway and target state; and
 - metering DLQ, canaries, pricing freshness, and alarms when enabled.
 
-### Configuration-only update
+### Update
 
-```bash
-./deploy.sh --env-only --profile YOUR_PROFILE --region us-east-1
-```
-
-This restarts the service but does not deploy CDK. It is not appropriate for an
-image, gateway, stack, or metering-topology change.
-
-### Full update
+A changed setting in `.env`, a changed flag and a new image are all deployed
+the same way:
 
 ```bash
 ./deploy.sh --skip-bootstrap --profile YOUR_PROFILE --region us-east-1
-# retain --metering and --self-signup when the deployment uses them
+# retain --metering, --self-signup and --environment when the deployment uses them
 ```
 
-With `OPEN_WEBUI_IMAGE` unset, every full deploy re-resolves the latest official
-release. Follow the upgrade runbook and record the resulting digest.
+`cdk deploy` registers the new task definition and rolls the service. There is
+no separate configuration-only path: `--env-only` and `--skip-cdk` were
+removed, because what they changed was undone by the next `cdk deploy`.
+
+The image stays at the pinned digest. To change it, follow the
+[upgrade runbook](UPGRADE_RUNBOOK.md) and record the resulting digest.
 
 ## Troubleshooting
+
+The commands below name the default deployment (`OpenWebUI-*` stacks, cluster
+`open-webui-cluster`). For a named environment the stacks are
+`OpenWebUI-Dev-*` or `OpenWebUI-Prod-*` and resource names carry `dev-` or
+`prod-` in front.
 
 ### Compute stack fails with `ECS Deployment Alarm Detected`
 
@@ -540,9 +606,14 @@ stacks are still `CREATE_COMPLETE`, then re-run the same deploy command.
 
 ### Sign-in redirects or reports `redirect_mismatch`
 
-Run the full deploy again and compare the final application URL with the
-Cognito app client's callback/logout URLs. A custom-domain change requires
-both CloudFront/DNS and Cognito reconciliation.
+Compare the address people use with the Auth stack's `AppCallbackUrl` output
+(the deploy prints it as "Sign-in callback"). The callback comes from the
+deploy's input: the custom domain, or the saved distribution name. When it
+names another host, deploy again with the right one
+(`./deploy.sh --app-host <the distribution's name>`, or `--domain` and
+`--cert-arn`). A callback on `localhost` is the first run of a new deployment
+that was not followed by its second: run `./deploy.sh` again. A custom-domain
+change also needs the DNS record.
 
 ### User signs in but is not an administrator
 
@@ -580,8 +651,9 @@ cache policy is already disabled; a stale-cache explanation is usually wrong.
 ### Database connection fails at startup
 
 Confirm the ECS task definition has the database host/port/name/user values and
-Secrets Manager database-password reference. Re-run the supported deploy path
-to reconcile task state rather than hand-editing a running task definition.
+Secrets Manager database-password reference. The task definition is the one
+CloudFormation deployed: run the deploy again rather than hand-editing a
+running task definition.
 
 ### Metering denies or records unexpected values
 

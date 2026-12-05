@@ -28,6 +28,7 @@ import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { ADDRESS_ARGS, IMAGE_ARGS, NO_CONFIG_ARGS } from './offline';
 
 const INFRA_DIR = path.join(__dirname, '..');
 
@@ -36,6 +37,10 @@ const OFFLINE_ARGS = [
   '-c', 'account=111111111111',
   '-c', 'region=us-east-1',
   '-c', 'cloudfrontPrefixListId=pl-3b927c52',
+  // The app has no default image or address (test/offline.ts).
+  ...IMAGE_ARGS,
+  ...ADDRESS_ARGS,
+  ...NO_CONFIG_ARGS,
   '-c', 'metering=off',
 ];
 

@@ -17,18 +17,29 @@ contracts.
 
 ## Image-selection contract
 
-`OPEN_WEBUI_IMAGE` lives in the ignored root `.env` file:
+The deployed image is a digest, pinned in the ignored
+`infra/deploy.config.json` (`openWebuiImage`). It changes only when a deploy
+names another image: `OPEN_WEBUI_IMAGE` in the ignored root `.env` file,
+`./deploy.sh --image <reference>`, or `./deploy.sh --image-latest`. There is no
+default; a deploy with no pin and no image named stops.
 
 | Selection | Supported deploy behavior |
 |---|---|
-| Unset (default) | `deploy.sh` discovers the latest official release tag at deploy time and attempts to resolve its multi-architecture GHCR index to a digest. A later full deploy can therefore select a newer release. |
-| Official release tag | The resolver attempts to replace that tag with its immutable digest. If registry access fails, the script warns and passes the floating tag through. |
+| Nothing named | The digest pinned by the last deploy is deployed again. A redeploy never moves the version. |
+| `--image-latest` | `deploy.sh` discovers the latest official release tag and resolves its multi-architecture GHCR index to a digest. The deploy stops if either step fails. |
+| Official release tag | The resolver replaces the tag with its immutable digest. If registry access fails, the deploy stops: a tag is never deployed. A tag left in `.env` is resolved again at each deploy. |
 | Official digest | The exact reference is used without registry resolution. This is the most reproducible selection and the rollback format to record. |
-| Custom registry/reference | Passed through; the repository cannot claim official provenance or immutability for it. |
+| Custom registry/reference | Accepted only as a digest; the repository cannot claim official provenance for it. |
 
 Do not set `:latest`; upstream uses it for a main-branch image rather than a
-release. Bare CDK also has a fallback tag and skips important deployment-script
-steps, so use `./deploy.sh` for the lifecycle described here.
+release. Bare CDK has no fallback image either: synthesis refuses a missing
+image and a reference that is not a digest.
+
+A named environment (`./deploy.sh --environment dev`) has a pin of its own
+(`devOpenWebuiImage`, `prodOpenWebuiImage`): upgrading one deployment does not
+move another. `--image` or `--image-latest` beside an `OPEN_WEBUI_IMAGE` line
+in `.env` is refused, because the line is read on every deploy and the next
+one would go back to it.
 
 ## 1. Record the running state
 
@@ -38,7 +49,8 @@ Confirm the account and region first:
 aws sts get-caller-identity --profile YOUR_PROFILE
 ```
 
-Record the image reference CloudFormation knows:
+Record the image reference CloudFormation knows (the stack is
+`OpenWebUI-Dev-Compute` or `OpenWebUI-Prod-Compute` for a named environment):
 
 ```bash
 aws cloudformation describe-stacks \
@@ -48,18 +60,16 @@ aws cloudformation describe-stacks \
   --output text
 ```
 
-Also record:
+It is a digest, and the same one as `openWebuiImage` in
+`infra/deploy.config.json` on the machine that deployed it. Also record:
 
-- current task-definition revision and each running task's `imageDigest`;
+- current task-definition revision;
 - current application URL;
 - whether metering and scheduled model refresh are enabled;
 - Aurora cluster identifier and latest restorable time;
 - current stack status and any active alarms; and
-- the exact `.env` image selection without copying secrets into the change
-  record.
-
-If the task definition contains only a tag, the ECS running-task digest is the
-stronger rollback reference.
+- the image line in `.env`, if there is one, without copying secrets into the
+  change record.
 
 ## 2. Select and inspect the target
 
@@ -78,8 +88,8 @@ python3 scripts/resolve-owui-image.py \
   ghcr.io/open-webui/open-webui:vX.Y.Z
 ```
 
-Record the returned digest. If resolution warns and returns a tag, stop for any
-environment where floating task launches are unacceptable.
+Record the returned digest. If resolution warns and returns a tag, the registry
+could not be reached: `deploy.sh` stops on that reference.
 
 ### Known integration contracts to compare
 
@@ -156,7 +166,8 @@ Do not use a model-list HTTP 200 as the only inference check.
 
 ## 5. Deploy the target
 
-Set the reviewed digest in `.env`:
+Name the reviewed digest: add `--image <reference>` to the command below, or
+set it in `.env` (not both):
 
 ```bash
 OPEN_WEBUI_IMAGE=ghcr.io/open-webui/open-webui@sha256:YOUR_TARGET_DIGEST
@@ -172,7 +183,7 @@ Run the supported path with every feature flag the deployment already uses:
 ```
 
 A deployment that lets people register their own account passes
-`--self-signup` (or `SELF_SIGNUP=on` in `.env`) on every full deploy; without
+`--self-signup` (or `SELF_SIGNUP=on` in `.env`) on every deploy; without
 it the deploy closes registration
 ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#4-review-registration-and-groups)).
 
@@ -208,8 +219,9 @@ Record the new digest and validation evidence in the change record.
 ## 7. Roll back
 
 If the target is unhealthy, the deployment controls may return ECS to the prior
-task definition. For a regression discovered later, set the previously recorded
-digest in `.env` and run the same supported deployment command/feature flags.
+task definition. For a regression discovered later, name the digest recorded in
+step 1 (`--image`, or the `.env` line) and run the same supported deployment
+command/feature flags.
 
 ```bash
 OPEN_WEBUI_IMAGE=ghcr.io/open-webui/open-webui@sha256:PREVIOUS_DIGEST

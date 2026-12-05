@@ -616,6 +616,7 @@ export class MeteringStack extends cdk.Stack {
       userPool: props.userPool,
       userPoolDomainName: props.userPoolDomainName,
       httpApi,
+      environmentPrefix: props.environmentPrefix,
     });
 
     const authorizer = new apigwv2Authorizers.HttpJwtAuthorizer(

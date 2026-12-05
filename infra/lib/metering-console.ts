@@ -18,6 +18,8 @@ export interface MeteringConsoleProps {
   userPoolDomainName: string;
   /** The metering admin HTTP API this console fronts. */
   httpApi: apigwv2.HttpApi;
+  /** Environment name for resource name prefixing (e.g., "dev", "prod"). */
+  environmentPrefix?: string;
 }
 
 /**
@@ -177,7 +179,7 @@ function handler(event) {
     // grants admin capability (D2); this client only authenticates.
     this.client = new cognito.UserPoolClient(this, 'Client', {
       userPool: props.userPool,
-      userPoolClientName: 'metering-console',
+      userPoolClientName: `${props.environmentPrefix ? `${props.environmentPrefix}-` : ''}metering-console`,
       generateSecret: false,
       preventUserExistenceErrors: true,
       enableTokenRevocation: true,
