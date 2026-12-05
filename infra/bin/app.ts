@@ -11,6 +11,7 @@ import { AuthStack } from '../lib/auth-stack';
 import { GatewayStack } from '../lib/gateway-stack';
 import { ComputeStack } from '../lib/compute-stack';
 import { MeteringStack } from '../lib/metering-stack';
+import { absent, checkedDataSettings } from '../lib/data-settings';
 import { EnvironmentConfig, getDevConfig, getProdConfig } from '../lib/environment-config';
 
 const app = new cdk.App();
@@ -138,6 +139,25 @@ const cognitoDomainPrefix = envConfig
   ? `open-webui-${envConfig.environment}-${account}`
   : `open-webui-${account}`;
 
+// The data layer's settings (lib/data-settings.ts), each one this
+// deployment's own: context, or deploy.config.json under the same key
+// (`devRedisFailover`, … for a named environment). Read with ?? and not ||:
+// 0 is a value of redisSnapshotRetentionDays.
+function getDataSetting(key: string): unknown {
+  const scopedKey = envKey ? `${envKey}${key[0].toUpperCase()}${key.slice(1)}` : undefined;
+  const candidates = [
+    scopedKey ? app.node.tryGetContext(scopedKey) : undefined,
+    app.node.tryGetContext(key),
+    fileConfig[scopedKey ?? key],
+  ];
+  return candidates.find((value) => !absent(value));
+}
+const dataSettings = checkedDataSettings({
+  auroraBackupRetentionDays: getDataSetting('auroraBackupRetentionDays'),
+  redisSnapshotRetentionDays: getDataSetting('redisSnapshotRetentionDays'),
+  redisFailover: getDataSetting('redisFailover'),
+});
+
 // Network Stack
 const networkStack = new NetworkStack(app, `${prefix}Network`, { env });
 
@@ -149,6 +169,9 @@ const dataStack = new DataStack(app, `${prefix}Data`, {
   auroraMinCapacity: envConfig?.auroraMinCapacity,
   auroraMaxCapacity: envConfig?.auroraMaxCapacity,
   auroraDeletionProtection: envConfig?.auroraDeletionProtection,
+  auroraBackupRetentionDays: dataSettings.auroraBackupRetentionDays,
+  redisSnapshotRetentionDays: dataSettings.redisSnapshotRetentionDays,
+  redisFailover: dataSettings.redisFailover,
 });
 dataStack.addDependency(networkStack);
 

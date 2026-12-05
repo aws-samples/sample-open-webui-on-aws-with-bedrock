@@ -73,6 +73,9 @@ for another.
 | `selfSignUp` | `off` | `on` lets people register their own Cognito account; otherwise an administrator creates each one. Consumer flag: `--self-signup`. |
 | `enableModelRefresh` | `false` | Adds scheduled probe, collapse guard, target refresh, and SNS diff. Consumer `.env`: `ENABLE_MODEL_REFRESH=true`. |
 | `modelRefreshRateHours` | `24` | Refresher cadence when enabled. |
+| `auroraBackupRetentionDays` | `7` | Days Aurora keeps its automated backups, `1` to `35` (`lib/data-settings.ts`). Context or `deploy.config.json` (`devAuroraBackupRetentionDays`/`prodAuroraBackupRetentionDays` for a named environment); no shell flag. |
+| `redisSnapshotRetentionDays` | `1` | Days ElastiCache keeps each daily snapshot of the Redis node, `0` (none) to `35`. Context or `deploy.config.json`, as above; no shell flag. |
+| `redisFailover` | `off` | `on` makes the Redis replication group two nodes in two Availability Zones with automatic failover; it doubles the cache's price. Any value but `on` or `off` is refused. Context or `deploy.config.json`, as above; no shell flag. |
 | `waf` | `off` | `on` creates an AWS WAF web ACL in Compute and puts it on the application's distribution (`lib/app-edge.ts`); a monthly charge. Only where Compute is in `us-east-1`, where CloudFront web ACLs live; elsewhere synthesis refuses and names `webAclArn`. Any value but `on` or `off` is refused. Consumer flag: `--waf`. |
 | `webAclArn` | unset | An existing CloudFront web ACL (`arn:aws:wafv2:us-east-1:<account>:global/webacl/<name>/<id>`) for the application's distribution, instead of `waf=on`. Context or `deploy.config.json` (`devWebAclArn`/`prodWebAclArn` for a named environment); no shell flag. |
 | `domainName` / `certificateArn` | unset | Custom CloudFront domain/certificate; consumer flags persist them locally. A domain without a certificate is refused. |

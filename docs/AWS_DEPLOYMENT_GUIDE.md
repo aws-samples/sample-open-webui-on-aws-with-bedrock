@@ -204,6 +204,52 @@ Know these before you turn it on:
 Blocked and allowed counts are CloudWatch metrics of the web ACL (`AWS/WAFV2`,
 Region `Global`); sampled requests are in the AWS WAF console.
 
+### Data layer: backups and failover
+
+Three settings of the Data stack. None has a `deploy.sh` flag: give each as
+a key of `infra/deploy.config.json`, which `deploy.sh` and a bare
+`cdk deploy` both read, or, with bare CDK, as context
+(`-c auroraBackupRetentionDays=14`). In the file, a deployment made with `--environment` reads its own key
+(`devAuroraBackupRetentionDays`, `prodRedisFailover`, …), not the plain one.
+A value a setting does not take stops the synthesis.
+
+| Setting | Default | Values | What it does |
+|---|---|---|---|
+| `auroraBackupRetentionDays` | `7` | `1` to `35` | Days Aurora keeps its automated backups: how far back a point-in-time restore can reach. |
+| `redisSnapshotRetentionDays` | `1` | `0` to `35` | Days ElastiCache keeps each daily snapshot of the Redis node. `0` takes no snapshot. |
+| `redisFailover` | `off` | `on`, `off` | `on` adds a second Redis node in another Availability Zone and lets ElastiCache promote it when the first fails. |
+
+Know these before you change them:
+
+- **Cost.** Aurora does not charge for backup storage up to the size of the
+  cluster volume; what the retention period holds beyond that is billed per
+  GB-month, so a longer period costs more on a database that changes a lot
+  (CloudWatch metric `TotalBackupStorageBilled`; see
+  [Aurora backup storage](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-storage-backup.html)).
+  ElastiCache stores one snapshot for each cache without charge and bills
+  the rest per GiB-month. `redisFailover=on` runs two nodes instead of one:
+  it doubles what the cache costs.
+- **A snapshot is taken on the node that serves the application.** With one
+  node there is no replica to take it from, and the copy needs memory and
+  CPU of a `cache.t3.micro` while it runs (see
+  [Snapshot and restore](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/backups.html)).
+  ElastiCache chooses the daily window. If the cache slows down during it,
+  set `redisSnapshotRetentionDays` to `0`.
+- **What a Redis snapshot is for.** Redis holds state the application's
+  tasks share (WebSocket sessions among it), not chats or files. A snapshot is restored
+  into a new cache, never into the running one; the stack does not do that
+  for you.
+- **In place.** All three change an existing deployment without replacing
+  the cluster or the replication group. CloudFormation documents the Redis
+  properties they set as updated without interruption. For the cluster's
+  retention period its reference says "some interruptions" and the Aurora
+  guide says an outage doesn't occur during this change
+  ([Modifying an Aurora DB cluster](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Modifying.html)).
+  A redeploy of a deployment made before these settings existed moves
+  Aurora from 1 day to 7 and turns the daily Redis snapshot on. Going from
+  `redisFailover=on` back to `off` removes the second node; that update has
+  not been tried on a running group.
+
 ### 4. Review registration and groups
 
 Self-registration is a deployment setting and is off by default: the Cognito
@@ -522,6 +568,27 @@ referrer, the status and the user agent; no cookies and no request bodies.
 The query string of the sign-in callback carries the one-time authorization
 code. Objects expire after 90 days. Treat the bucket as personal data, and
 decide who may read it.
+
+Aurora keeps automated backups for 7 days and the Redis node is snapshotted
+daily, unless the deployment sets otherwise
+([Data layer: backups and failover](#data-layer-backups-and-failover)).
+Nothing in the sample tests a restore.
+
+What the sample does not do in the data layer, and you decide:
+
+- **The application connects as the cluster's master user.** It has every
+  right in the database; there is no separate role with only the rights the
+  application needs.
+- **No secret is rotated.** The database password and the other generated
+  secrets keep the value they were created with until you change them.
+- **No customer managed key.** Aurora, Redis, the upload bucket and the
+  secrets are encrypted with keys AWS manages for the service: you do not
+  control their key policy and cannot disable them.
+- **No Redis AUTH token.** Redis does not authenticate its clients; its
+  security group admits only the application's tasks.
+- **No access log on the upload bucket.** There is no record of who read or
+  wrote which uploaded object, unless you turn on S3 server access logging or
+  CloudTrail data events.
 
 Application secrets are generated/stored in Secrets Manager and injected into
 the task. `.env` is local deploy input and must remain local; so must

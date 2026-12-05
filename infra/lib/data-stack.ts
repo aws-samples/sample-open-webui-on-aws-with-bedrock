@@ -6,6 +6,7 @@ import * as rds from 'aws-cdk-lib/aws-rds';
 import * as elasticache from 'aws-cdk-lib/aws-elasticache';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import { Construct } from 'constructs';
+import { DATA_SETTING_DEFAULTS } from './data-settings';
 
 export interface DataStackProps extends cdk.StackProps {
   vpc: ec2.Vpc;
@@ -13,6 +14,12 @@ export interface DataStackProps extends cdk.StackProps {
   auroraMinCapacity?: number;
   auroraMaxCapacity?: number;
   auroraDeletionProtection?: boolean;
+  /** Context `auroraBackupRetentionDays` (lib/data-settings.ts): 1 to 35. Default 7. */
+  auroraBackupRetentionDays?: number;
+  /** Context `redisSnapshotRetentionDays`: 0 (no snapshot) to 35. Default 1. */
+  redisSnapshotRetentionDays?: number;
+  /** Context `redisFailover`: a second node and automatic failover. Default off. */
+  redisFailover?: boolean;
 }
 
 export class DataStack extends cdk.Stack {
@@ -27,6 +34,11 @@ export class DataStack extends cdk.Stack {
     super(scope, id, props);
 
     const { vpc, ecsSecurityGroup } = props;
+    const auroraBackupRetentionDays = props.auroraBackupRetentionDays
+      ?? DATA_SETTING_DEFAULTS.auroraBackupRetentionDays;
+    const redisSnapshotRetentionDays = props.redisSnapshotRetentionDays
+      ?? DATA_SETTING_DEFAULTS.redisSnapshotRetentionDays;
+    const redisFailover = props.redisFailover ?? DATA_SETTING_DEFAULTS.redisFailover;
 
     // =====================
     // Aurora PostgreSQL Serverless v2
@@ -75,6 +87,8 @@ export class DataStack extends cdk.Stack {
       ],
       defaultDatabaseName: 'openwebui',
       storageEncrypted: true,
+      // Automated backups: the window a point-in-time restore can reach.
+      backup: { retention: cdk.Duration.days(auroraBackupRetentionDays) },
       deletionProtection: props.auroraDeletionProtection ?? true,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
       // The generated admin password must be URL-safe: the compute stack
@@ -117,12 +131,19 @@ export class DataStack extends cdk.Stack {
       replicationGroupDescription: 'Open WebUI Redis',
       engine: 'redis',
       cacheNodeType: 'cache.t3.micro',
-      numCacheClusters: 1,
+      // One node unless the deployment asks for failover: the second node,
+      // in another Availability Zone, doubles what the cache costs.
+      numCacheClusters: redisFailover ? 2 : 1,
       cacheSubnetGroupName: redisSubnetGroup.ref,
       securityGroupIds: [this.redisSecurityGroup.securityGroupId],
       transitEncryptionEnabled: true,
       atRestEncryptionEnabled: true,
-      automaticFailoverEnabled: false,
+      automaticFailoverEnabled: redisFailover,
+      // Written out when off too: going back to one node says so.
+      multiAzEnabled: redisFailover,
+      // A daily snapshot, kept this many days; 0 takes none. Written out
+      // even when 0, so that an update turns snapshots off.
+      snapshotRetentionLimit: redisSnapshotRetentionDays,
     });
 
     this.redisEndpoint = this.redisReplicationGroup.attrPrimaryEndPointAddress;
