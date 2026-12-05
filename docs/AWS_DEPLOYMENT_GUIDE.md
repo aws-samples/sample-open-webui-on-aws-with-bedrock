@@ -379,7 +379,19 @@ For the opt-in module:
   --yes
 ```
 
-Use `--skip-bootstrap` only after the account/region is bootstrapped.
+The script runs `cdk bootstrap` only when the account and region need it. It
+reads one value, the SSM parameter `/cdk-bootstrap/hnb659fds/version` (the
+bootstrap version every stack checks at deploy; `hnb659fds` is CDK's default
+qualifier), and compares it with the version in the bootstrap template of the
+CDK CLI pinned in `infra/package-lock.json`. At that version or above nothing
+is run. The script bootstraps when the value is below it, absent or cannot be
+read (`ssm:GetParameter`), and when the CLI names no version. `--bootstrap`
+runs `cdk bootstrap` whatever the read says, for instance to restore the
+default bootstrap resources. `--skip-bootstrap` neither reads nor runs it: use
+it when the bootstrap is managed elsewhere (a customised template, another
+team's pipeline). With a qualifier of your own, set
+`@aws-cdk/core:bootstrapQualifier` in the `context` of `infra/cdk.json`: the
+stacks, `cdk bootstrap` and the script's read then all use that qualifier.
 `--environment dev` (or `prod`) deploys the `OpenWebUI-Dev-*`
 (`OpenWebUI-Prod-*`) stacks, whose resources carry the environment's name, so
 that two deployments can share an account and region.
@@ -391,8 +403,12 @@ The supported script:
 1. validates local tools, AWS credentials, account, and configuration;
 2. checks the application settings in `.env` and keeps them in
    `infra/deploy.config.json`;
-3. bootstraps the target account/region unless skipped;
-4. installs CDK dependencies and optionally builds the metering console;
+3. installs the CDK dependencies as `infra/package-lock.json` names them
+   (`npm ci`);
+4. bootstraps the target account/region when its bootstrap version is
+   absent, unreadable or below the pinned CDK CLI's, or always with
+   `--bootstrap`, or never with `--skip-bootstrap`, and optionally builds the
+   metering console;
 5. vendors the SDK packages the provisioner/refresher assets need, from each
    directory's `requirements.txt` (exact versions with hashes), and again
    whenever that file has changed since the last run;
@@ -766,7 +782,7 @@ A changed setting in `.env`, a changed flag and a new image are all deployed
 the same way:
 
 ```bash
-./deploy.sh --skip-bootstrap --profile YOUR_PROFILE --region us-east-1
+./deploy.sh --profile YOUR_PROFILE --region us-east-1
 # retain --metering, --self-signup, --waf and --environment when the deployment uses them
 ```
 

@@ -36,6 +36,23 @@ done
 [[ -n "$API" && -n "$TOKEN" ]] || { echo "need METERING_API + METERING_TOKEN (or --api/--token)" >&2; exit 1; }
 hdr=(-H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json")
 
+# One call of the admin API. A 2xx answer prints as it is. For a status of 400
+# or above the API's answer says what was wrong (a 400 names the field, a 409
+# a counter that is busy): it is printed on stderr and the exit status is 22,
+# curl's own for such a status. A call that got no answer exits with curl's
+# status and curl's message.
+call() {
+  local out status body
+  out=$(curl -sS -w '\n%{http_code}' "${hdr[@]}" "$@") || return $?
+  status="${out##*$'\n'}"
+  body="${out%$'\n'*}"
+  if [[ ! "$status" =~ ^[0-9]{3}$ ]] || (( 10#$status >= 400 )); then
+    printf 'HTTP %s\n%s\n' "$status" "$body" >&2
+    return 22
+  fi
+  printf '%s\n' "$body"
+}
+
 body_policy() {
   local json="{\"hard_limit_usd\": ${HARD:?--hard required}"
   [[ -n "$SOFT" ]] && json+=", \"soft_limit_usd\": $SOFT"
@@ -47,17 +64,16 @@ case "$CMD" in
   policy)
     scope=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$TARGET")
     if [[ -n "$HARD" ]]; then
-      curl -sf "${hdr[@]}" -X PUT "$API/policy/$scope" -d "$(body_policy)"
+      call -X PUT "$API/policy/$scope" -d "$(body_policy)"
     else
-      curl -sf "${hdr[@]}" "$API/policy/$scope"
+      call "$API/policy/$scope"
     fi ;;
   usage)
-    curl -sf "${hdr[@]}" "$API/usage/$TARGET${WINDOW:+?window=$WINDOW}" ;;
+    call "$API/usage/$TARGET${WINDOW:+?window=$WINDOW}" ;;
   override)
-    curl -sf "${hdr[@]}" -X POST "$API/override" -d "{\"sub\": \"$TARGET\", \"hard_limit_usd\": ${HARD:?--hard required}}" ;;
+    call -X POST "$API/override" -d "{\"sub\": \"$TARGET\", \"hard_limit_usd\": ${HARD:?--hard required}}" ;;
   reset)
-    curl -sf "${hdr[@]}" -X POST "$API/counter-reset" -d "{\"sub\": \"$TARGET\"${WINDOW:+, \"window\": \"$WINDOW\"}}" ;;
+    call -X POST "$API/counter-reset" -d "{\"sub\": \"$TARGET\"${WINDOW:+, \"window\": \"$WINDOW\"}}" ;;
   *)
     grep '^#   ' "$0" | sed 's/^#   //'; exit 1 ;;
 esac
-echo

@@ -10,9 +10,10 @@
  * every call, and hold it to what it is now: it prepares the input, runs
  * `cdk deploy`, and reads the stacks' outputs only from the file cdk wrote.
  */
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { createHash } from 'crypto';
 import * as fs from 'fs';
+import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 
@@ -31,6 +32,14 @@ echo "aws $*" >> "$STUB_LOG"
 case "$*" in
   *"sts get-caller-identity"*) echo 111111111111;;
   *"configure list-profiles"*) ;;
+  # The real CLI prints lines of the form: export AWS_ACCESS_KEY_ID=value (no quotes).
+  *"configure export-credentials"*) printf '%s' "$STUB_CREDS";;
+  *"ssm get-parameter"*)
+    case "\${STUB_BOOTSTRAP:-missing}" in
+      missing) echo "An error occurred (ParameterNotFound) when calling the GetParameter operation" >&2; exit 254;;
+      denied)  echo "An error occurred (AccessDeniedException) when calling the GetParameter operation" >&2; exit 254;;
+      *)       echo "$STUB_BOOTSTRAP";;
+    esac;;
   *"cloudformation describe-stacks"*)
     case "\${STUB_COMPUTE:-missing}" in
       missing) echo "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id X does not exist" >&2; exit 254;;
@@ -47,12 +56,21 @@ if [ "$1" = "cdk" ] && [ "$2" = "deploy" ]; then
   out=""; prev=""
   for a in "$@"; do [ "$prev" = "--outputs-file" ] && out="$a"; prev="$a"; done
   [ -n "$out" ] && printf '%s' "$STUB_OUTPUTS" > "$out"
+  env | grep '^AWS_' > "$STUB_LOG.env"
   exit "\${STUB_DEPLOY_RC:-0}"
+fi
+# The pinned CLI's bootstrap template, as far as the script reads it: the
+# version sits under the resource CdkBootstrapVersion, after another Value.
+if [ "$1" = "cdk" ] && [ "$2" = "bootstrap" ] && [ "$3" = "--show-template" ]; then
+  [ "\${STUB_CLI_BOOTSTRAP:-34}" = none ] && exit 1
+  [ "$STUB_CLI_BOOTSTRAP" = real ] && exec cat "$STUB_REAL_TEMPLATE"
+  printf 'Resources:\n  Other:\n    Properties:\n      Value: "7"\n  CdkBootstrapVersion:\n    Type: AWS::SSM::Parameter\n    Properties:\n      Type: String\n      Value: "%s"\nOutputs:\n  BootstrapVersion:\n    Value: "99"\n' "\${STUB_CLI_BOOTSTRAP:-34}"
+  exit 0
 fi
 [ "$2" = "--version" ] && echo "2.0.0 (build stub)"
 exit 0
 `,
-  npm: '#!/bin/bash\necho "npm $*" >> "$STUB_LOG"\n',
+  npm: '#!/bin/bash\necho "npm $*" >> "$STUB_LOG"\nexit "${STUB_NPM_RC:-0}"\n',
   // Stands for pip: installs, into --target, a directory and its metadata for each
   // `name==version` line of the -r file. STUB_PIP_RC is its exit status.
   pip3: `#!/bin/bash
@@ -77,7 +95,11 @@ exec "$REAL_PYTHON3" "$@"
 `,
 };
 
-interface Run { status: number | null; out: string; calls: string[]; config: Record<string, any>; dir: string }
+interface Run {
+  status: number | null; out: string; calls: string[]; config: Record<string, any>; dir: string;
+  /** The AWS_ variables `cdk deploy` ran with. */
+  cdkEnv: Record<string, string>;
+}
 
 function outputs(prefix: string, host = HOST): string {
   return JSON.stringify({
@@ -101,6 +123,26 @@ function run(opts: {
   dir?: string;
   /** Exit status of the stand-in `pip3 install`. */
   pipRc?: number;
+  /** What the operator types, a line per question; without it the run has --yes. */
+  typed?: string[];
+  /** 'skip' (the default) passes --skip-bootstrap, 'check' passes nothing, 'force' passes --bootstrap. */
+  bootstrap?: 'skip' | 'check' | 'force';
+  /** The account's bootstrap version: a number, 'missing' (the default) or 'denied'. */
+  accountBootstrap?: string;
+  /**
+   * The version in the pinned CLI's bootstrap template; 'none' when the CLI prints no
+   * template, 'real' for the template of the CLI installed in infra/node_modules.
+   */
+  cliBootstrap?: string;
+  /** Exit status of the stand-in `npm`. */
+  npmRc?: number;
+  /** Files written into the run's directory (its HOME too) before the run, by relative path. */
+  files?: Record<string, string>;
+  /** More of the environment the script starts with. */
+  extraEnv?: Record<string, string>;
+  /** Deploy with this named profile, whose exported credentials are `creds`. */
+  profile?: string;
+  creds?: string;
 }): Run {
   const dir = opts.dir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-script-'));
   for (const d of ['bin', 'infra', 'scripts', 'config', 'gateway/provisioner', 'gateway/refresher']) {
@@ -120,18 +162,36 @@ function run(opts: {
   }
   if (opts.resolver) fs.writeFileSync(path.join(dir, 'scripts', 'resolve-owui-image.py'), opts.resolver);
   fs.writeFileSync(path.join(dir, '.env'), opts.env ?? '');
+  for (const [file, text] of Object.entries(opts.files ?? {})) fs.writeFileSync(path.join(dir, file), text);
   if (opts.config || opts.rawConfig !== undefined) {
     fs.writeFileSync(path.join(dir, 'infra', 'deploy.config.json'), opts.rawConfig ?? JSON.stringify(opts.config));
   }
   const log = path.join(dir, 'calls.log');
   fs.rmSync(log, { force: true });
   const realPython = spawnSync('bash', ['-c', 'command -v python3'], { encoding: 'utf-8' }).stdout.trim();
-  const r = spawnSync('bash', [path.join(dir, 'deploy.sh'), '--yes', '--region', 'us-east-1', '--skip-bootstrap', ...(opts.args ?? [])], {
+  fs.rmSync(`${log}.env`, { force: true });
+  const flags = [
+    ...(opts.typed ? [] : ['--yes']),
+    '--region', 'us-east-1',
+    ...({ skip: ['--skip-bootstrap'], check: [], force: ['--bootstrap'] }[opts.bootstrap ?? 'skip']),
+    ...(opts.profile ? ['--profile', opts.profile] : []),
+  ];
+  const r = spawnSync('bash', [path.join(dir, 'deploy.sh'), ...flags, ...(opts.args ?? [])], {
     encoding: 'utf-8',
+    // A run with --yes reads nothing: its input is empty, so a question asked by mistake stops it.
+    input: opts.typed ? opts.typed.map((l) => `${l}\n`).join('') : '',
+    // The run's own directory: a command that ran from an answer would leave its file here.
+    cwd: dir,
     env: {
       PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`,
       HOME: dir,
-      USE_AMBIENT_CREDS: '1',
+      ...(opts.profile ? {} : { USE_AMBIENT_CREDS: '1' }),
+      STUB_CREDS: opts.creds ?? '',
+      STUB_BOOTSTRAP: opts.accountBootstrap ?? 'missing',
+      STUB_CLI_BOOTSTRAP: opts.cliBootstrap ?? '34',
+      STUB_REAL_TEMPLATE: REAL_TEMPLATE,
+      STUB_NPM_RC: String(opts.npmRc ?? 0),
+      ...(opts.extraEnv ?? {}),
       STUB_LOG: log,
       STUB_COMPUTE: opts.compute ?? 'missing',
       STUB_OUTPUTS: opts.stubOutputs ?? outputs('OpenWebUI-'),
@@ -151,9 +211,14 @@ function run(opts: {
     calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf-8').split('\n').filter(Boolean) : [],
     config,
     dir,
+    cdkEnv: Object.fromEntries(
+      (fs.existsSync(`${log}.env`) ? fs.readFileSync(`${log}.env`, 'utf-8') : '').split('\n').filter(Boolean)
+        .map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]),
+    ),
   };
 }
 
+const REAL_TEMPLATE = path.join(REPO, 'infra', 'node_modules', 'aws-cdk', 'lib', 'api', 'bootstrap', 'bootstrap-template.yaml');
 const deploys = (r: Run) => r.calls.filter((c) => c.startsWith('npx cdk deploy'));
 
 describe('deploy.sh ends at cdk deploy', () => {
@@ -681,6 +746,340 @@ describe('deploy.sh vendors the gateway functions\' packages from their lock fil
       expect(props).toContain('lambda.Runtime.PYTHON_3_12');
       expect(props).not.toMatch(/architecture\s*:/);
     }
+  });
+});
+
+describe('deploy.sh runs nothing of what it is told: answers, .env values and exported credentials are text', () => {
+  const saved = { openWebuiImage: DIGEST, appHost: HOST };
+  // Each would leave a file in the run's directory if any part of it ran.
+  const HOSTILE = [
+    ['a command substitution', 'x$(touch RAN-1)y'],
+    ['backticks', 'x`touch RAN-2`y'],
+    ['a double quote that ends the assignment', 'x"; touch RAN-3; echo "y'],
+    // Under the old eval this one ran nothing either; it lost its backslash, which the stored value shows.
+    ['a single quote and a backslash', "x'; touch RAN-4; \\$(touch RAN-5) 'y"],
+  ];
+  // The script works in the run's directory and, from the bootstrap on, in infra.
+  const ran = (r: Run) => [r.dir, path.join(r.dir, 'infra')]
+    .flatMap((d) => fs.readdirSync(d)).filter((f) => f.startsWith('RAN'));
+
+  test('the script has no eval left', () => {
+    const script = fs.readFileSync(path.join(REPO, 'deploy.sh'), 'utf-8');
+    expect(script.split('\n').filter((l) => !l.trimStart().startsWith('#')).join('\n')).not.toMatch(/\beval\b/);
+  });
+
+  test.each(HOSTILE)('%s typed at a prompt is stored as typed', (_what, text) => {
+    // The questions, in order: region (a number), domain, certificate, CPU, memory, proceed.
+    // Domain and certificate have no value yet; CPU has one, and takes the other path of the helper.
+    const r = run({ config: saved, typed: ['1', text, `cert ${text}`, text, '', 'y'] });
+    expect(ran(r)).toEqual([]);
+    expect(r.status).toBe(0);
+    expect(deploys(r)).toHaveLength(1);
+    expect(deploys(r)[0]).toContain(`-c fargateCpu=${text} -c fargateMemory=2048`);
+    expect(r.config.domainName).toBe(text);
+    expect(r.config.certificateArn).toBe(`cert ${text}`);
+  });
+
+  test.each(HOSTILE)('%s as a value of .env is kept as written when --yes answers for it', (_what, text) => {
+    const r = run({ config: saved, env: `APP_DOMAIN=${text}\nCERTIFICATE_ARN=${CERTIFICATE}\n` });
+    expect(ran(r)).toEqual([]);
+    expect(r.status).toBe(0);
+    expect(r.config.domainName).toBe(text);
+  });
+
+  test.each([
+    ['a command substitution', 'a[$(touch RAN-6)]'],
+    ['text', 'us-east-1'],
+    ['a number past the last choice', '8'],
+    ['a number past the last choice that is no octal number', '08'],
+    ['zero', '0'],
+  ])('a choice from a list takes a number of the list: %s stops and runs nothing', (_what, choice) => {
+    const r = run({ config: saved, typed: [choice, '', '', '', 'y'] });
+    expect(ran(r)).toEqual([]);
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('Not one of the choices 1 to 7');
+    expect(deploys(r)).toEqual([]);
+  });
+
+  test('a choice from a list is the option of that number', () => {
+    const picked = run({ config: saved, typed: ['04', '', '', '', 'y'] });
+    expect(picked.status).toBe(0);
+    expect(picked.out).toMatch(/AWS Region:\s+\S*us-west-2/);
+  });
+
+  test('exported credentials are read as lines, not run: the three values reach cdk as written', () => {
+    const creds = [
+      'export AWS_ACCESS_KEY_ID=stand-in-key-id',
+      'export AWS_SECRET_ACCESS_KEY=secret$(touch RAN-7)`touch RAN-8`"; touch RAN-9; "',
+      'export AWS_SESSION_TOKEN=token=with=equals\r',
+      'touch RAN-10',
+      'export PATH=/nowhere',
+      'export AWS_REGION=$(touch RAN-11)',
+      '',
+    ].join('\n');
+    const r = run({ config: saved, profile: 'work', creds });
+    expect(ran(r)).toEqual([]);
+    expect(r.status).toBe(0);
+    expect(deploys(r)).toHaveLength(1);
+    expect(r.cdkEnv).toMatchObject({
+      AWS_ACCESS_KEY_ID: 'stand-in-key-id',
+      AWS_SECRET_ACCESS_KEY: 'secret$(touch RAN-7)`touch RAN-8`"; touch RAN-9; "',
+      AWS_SESSION_TOKEN: 'token=with=equals',
+      AWS_PROFILE: 'work',
+    });
+    // A name that is not a credential is not taken from that text.
+    expect(r.cdkEnv.AWS_REGION).toBeUndefined();
+  });
+
+  test('credentials the shell already held do not outlive the profile\'s: a token it did not export is gone', () => {
+    const r = run({
+      config: saved, profile: 'work',
+      creds: 'export AWS_ACCESS_KEY_ID=stand-in-key-id\nexport AWS_SECRET_ACCESS_KEY=stand-in-secret\n',
+      extraEnv: { AWS_SESSION_TOKEN: 'of-another-session', AWS_ACCESS_KEY_ID: 'of-another-session' },
+    });
+    expect(r.status).toBe(0);
+    expect(r.cdkEnv.AWS_ACCESS_KEY_ID).toBe('stand-in-key-id');
+    expect(r.cdkEnv.AWS_SESSION_TOKEN).toBeUndefined();
+  });
+
+  test('exported credentials with no access key stop the deploy', () => {
+    const r = run({ config: saved, profile: 'work', creds: 'export AWS_SESSION_TOKEN=only\n' });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('hold no access key');
+    expect(deploys(r)).toEqual([]);
+  });
+});
+
+describe('deploy.sh installs the lock file and bootstraps only when the account needs it', () => {
+  const saved = { openWebuiImage: DIGEST, appHost: HOST };
+  const bootstraps = (r: Run) => r.calls.filter((c) => c.startsWith('npx cdk bootstrap aws://'));
+  const reads = (r: Run) => r.calls.filter((c) => c.includes('ssm get-parameter'));
+  const before = (r: Run, a: string, b: string) => {
+    const [ia, ib] = [a, b].map((p) => r.calls.findIndex((c) => c.startsWith(p)));
+    return ia >= 0 && ib >= 0 && ia < ib;
+  };
+  const script = fs.readFileSync(path.join(REPO, 'deploy.sh'), 'utf-8');
+
+  test('the infra dependencies come from the lock file, once, before cdk bootstrap and cdk deploy', () => {
+    const r = run({ config: saved, bootstrap: 'check' });
+    expect(r.status).toBe(0);
+    expect(r.calls.filter((c) => c.startsWith('npm '))).toEqual(['npm ci --loglevel=error']);
+    expect(before(r, 'npm ci', 'npx cdk bootstrap')).toBe(true);
+    expect(before(r, 'npm ci', 'npx cdk deploy')).toBe(true);
+    // Nowhere in the script, the console's build included.
+    expect(script.split('\n').filter((l) => !l.trimStart().startsWith('#')).join('\n')).not.toMatch(/\bnpm (install|i)\b/);
+  });
+
+  test('npm ci failing stops before any bootstrap or deploy', () => {
+    const r = run({ config: saved, bootstrap: 'check', npmRc: 1 });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('npm ci failed');
+    expect(r.calls.filter((c) => c.startsWith('npx cdk bootstrap') || c.startsWith('npx cdk deploy'))).toEqual([]);
+  });
+
+  test('the version is read from the template of the CLI the lock file installs', () => {
+    const real = /\n  CdkBootstrapVersion:\n(?: {4}.*\n)*? {6}Value: ['"](\d+)['"]/.exec(fs.readFileSync(REAL_TEMPLATE, 'utf-8'));
+    expect(real).not.toBeNull();
+    const r = run({ config: saved, bootstrap: 'check', cliBootstrap: 'real', accountBootstrap: '1' });
+    expect(r.status).toBe(0);
+    expect(r.out).toContain(`is at version 1; the pinned CLI brings ${real![1]}.`);
+  });
+
+  test.each([
+    ['infra/cdk.json', 'infra/cdk.json', { context: { '@aws-cdk/core:bootstrapQualifier': 'team1' } }],
+    ['infra/cdk.context.json', 'infra/cdk.context.json', { '@aws-cdk/core:bootstrapQualifier': 'team1' }],
+    ['~/.cdk.json', '.cdk.json', { context: { '@aws-cdk/core:bootstrapQualifier': 'team1' } }],
+  ])('a qualifier set in %s is the one whose version is read', (_what, file, content) => {
+    const r = run({ files: { [file]: JSON.stringify(content) }, config: saved, bootstrap: 'check', accountBootstrap: '34' });
+    expect(r.status).toBe(0);
+    expect(reads(r)).toHaveLength(1);
+    expect(reads(r)[0]).toContain('--name /cdk-bootstrap/team1/version ');
+    expect(bootstraps(r)).toEqual([]);
+  });
+
+  test.each([
+    ['two files that name different qualifiers', { 'infra/cdk.json': '{"context": {"@aws-cdk/core:bootstrapQualifier": "team1"}}', '.cdk.json': '{"context": {"@aws-cdk/core:bootstrapQualifier": "team2"}}' }],
+    ['a context file that is not JSON', { 'infra/cdk.context.json': '{' }],
+    ['a qualifier that is not one', { 'infra/cdk.json': '{"context": {"@aws-cdk/core:bootstrapQualifier": "a/../b"}}' }],
+  ])('%s: no read, and the account is bootstrapped as before', (_what, files: Record<string, string>) => {
+    const r = run({ files, config: saved, bootstrap: 'check', accountBootstrap: '34' });
+    expect(r.status).toBe(0);
+    expect(reads(r)).toEqual([]);
+    expect(bootstraps(r)).toHaveLength(1);
+  });
+
+  test('FORCE_CDK_BOOTSTRAP in .env is not the flag', () => {
+    const r = run({ config: saved, bootstrap: 'check', accountBootstrap: '34', env: 'FORCE_CDK_BOOTSTRAP=true\n' });
+    expect(r.status).toBe(0);
+    expect(bootstraps(r)).toEqual([]);
+  });
+
+  test.each([['at the version the pinned CLI brings', '34'], ['above it', '100']])(
+    'an account %s is not bootstrapped: one read, then the deploy',
+    (_what, accountBootstrap) => {
+      const r = run({ config: saved, bootstrap: 'check', accountBootstrap });
+      expect(r.status).toBe(0);
+      expect(reads(r)).toEqual(['aws --region us-east-1 ssm get-parameter --name /cdk-bootstrap/hnb659fds/version --query Parameter.Value --output text']);
+      expect(bootstraps(r)).toEqual([]);
+      expect(r.out).toContain(`is at version ${accountBootstrap} (the pinned CLI brings 34): not run`);
+      expect(deploys(r)).toHaveLength(1);
+    },
+  );
+
+  test.each([
+    ['below the version the pinned CLI brings', '33', '34'],
+    ['below it by digits, not by text', '9', '34'],
+    ['with no bootstrap version', 'missing', '34'],
+    ['whose version cannot be read', 'denied', '34'],
+    ['whose version is not a number', 'None', '34'],
+    ['whose version is a number and more', '34 $(touch RAN-12)', '34'],
+    ['read by a CLI that names no version', '34', 'none'],
+    ['read by a CLI whose version is not a number', '34', 'x'],
+  ])('an account %s is bootstrapped before the deploy', (_what, accountBootstrap, cliBootstrap) => {
+    const r = run({ config: saved, bootstrap: 'check', accountBootstrap, cliBootstrap });
+    expect(r.status).toBe(0);
+    expect(bootstraps(r)).toEqual(['npx cdk bootstrap aws://111111111111/us-east-1']);
+    expect(before(r, 'npx cdk bootstrap aws://', 'npx cdk deploy')).toBe(true);
+    expect(deploys(r)).toHaveLength(1);
+  });
+
+  test('--bootstrap runs it on an account that is up to date, without the read', () => {
+    const r = run({ config: saved, bootstrap: 'force', accountBootstrap: '34' });
+    expect(r.status).toBe(0);
+    expect(reads(r)).toEqual([]);
+    expect(bootstraps(r)).toHaveLength(1);
+    expect(deploys(r)).toHaveLength(1);
+  });
+
+  test('--skip-bootstrap neither reads nor runs it, on an account that has none', () => {
+    const r = run({ config: saved, accountBootstrap: 'missing' });
+    expect(r.status).toBe(0);
+    expect(reads(r)).toEqual([]);
+    expect(r.calls.filter((c) => c.includes('cdk bootstrap'))).toEqual([]);
+    expect(deploys(r)).toHaveLength(1);
+  });
+
+  test('the commands printed at the end name --skip-bootstrap only when this run had it', () => {
+    const line = (r: Run) => r.out.split('\n').find((l) => l.includes('Redeploy (settings')) ?? '';
+    expect(line(run({ config: saved, bootstrap: 'check', accountBootstrap: '34' }))).toMatch(/\.\/deploy\.sh --region us-east-1 /);
+    expect(line(run({ config: saved }))).toMatch(/\.\/deploy\.sh --skip-bootstrap --region us-east-1 /);
+  });
+
+  test('--bootstrap and --skip-bootstrap exclude each other', () => {
+    const r = run({ config: saved, args: ['--bootstrap'] });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('exclude each other');
+    expect(r.calls).toEqual([]);
+  });
+
+  test('the guide and the help name what the script reads and both flags', () => {
+    const guide = fs.readFileSync(path.join(REPO, 'docs', 'AWS_DEPLOYMENT_GUIDE.md'), 'utf-8');
+    // The default qualifier and the context key are the script's own words.
+    const qualifier = /print\("([a-z0-9]+)"\)/.exec(script)![1];
+    expect(script).toContain('"/cdk-bootstrap/$1/version"');
+    expect(guide).toContain(`/cdk-bootstrap/${qualifier}/version`);
+    const key = /KEY = "([^"]+)"/.exec(script)![1];
+    expect(guide).toContain(key);
+    const help = run({ args: ['--help'] }).out;
+    for (const flag of ['--bootstrap', '--skip-bootstrap']) {
+      expect(guide).toContain(`\`${flag}\``);
+      expect(help).toMatch(new RegExp(`^  ${flag} `, 'm'));
+    }
+    expect(guide).not.toContain('bootstraps the target account/region unless skipped');
+  });
+});
+
+describe('scripts/set-quota.sh shows what the admin API answered', () => {
+  // The real curl, kept to this machine: no proxy, and no ~/.curlrc of the person running the tests.
+  const CURL_ENV = {
+    ...process.env, NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1',
+    HOME: fs.mkdtempSync(path.join(os.tmpdir(), 'set-quota-')),
+  };
+  // Stands for the admin API: answers every request with the status and body given.
+  async function quota(status: number, body: string, args: string[]) {
+    const seen: { method?: string; url?: string; auth?: string; sent: string }[] = [];
+    const server = http.createServer((req, res) => {
+      let sent = '';
+      req.on('data', (d) => { sent += d; });
+      req.on('end', () => {
+        seen.push({ method: req.method, url: req.url, auth: req.headers.authorization, sent });
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(body);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as { port: number };
+    try {
+      return await new Promise<{ code: number | null; stdout: string; stderr: string; seen: typeof seen }>((resolve) => {
+        const child = spawn('bash', [path.join(REPO, 'scripts', 'set-quota.sh'), ...args,
+          '--api', `http://127.0.0.1:${port}`, '--token', 'stand-in-token'], { env: CURL_ENV });
+        let stdout = ''; let stderr = '';
+        child.stdout.on('data', (d) => { stdout += d; });
+        child.stderr.on('data', (d) => { stderr += d; });
+        child.on('close', (code) => resolve({ code, stdout, stderr, seen }));
+      });
+    } finally {
+      server.close();
+    }
+  }
+  const CALLS: [string, string[], string, string, string][] = [
+    ['policy (write)', ['policy', 'GROUP#power-users', '--hard', '25'], 'PUT', '/policy/GROUP%23power-users', '{"hard_limit_usd": 25}'],
+    ['policy (read)', ['policy', 'DEFAULT'], 'GET', '/policy/DEFAULT', ''],
+    ['usage', ['usage', 'sub-1', '--window', '2026-01'], 'GET', '/usage/sub-1?window=2026-01', ''],
+    ['override', ['override', 'sub-1', '--hard', '20'], 'POST', '/override', '{"sub": "sub-1", "hard_limit_usd": 20}'],
+    ['reset', ['reset', 'sub-1'], 'POST', '/counter-reset', '{"sub": "sub-1"}'],
+  ];
+
+  test.each(CALLS)('%s: a 400 that names the field is printed on stderr, and the exit is not 0', async (_n, args, method, url, sent) => {
+    const body = '{"error": "hard_limit_usd must be a number"}';
+    const r = await quota(400, body, args);
+    // The request is the one the script always sent.
+    expect(r.seen).toEqual([{ method, url, auth: 'Bearer stand-in-token', sent }]);
+    expect(r.code).toBe(22);
+    expect(r.stderr).toContain('HTTP 400');
+    expect(r.stderr).toContain(body);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).not.toContain('stand-in-token');
+  });
+
+  test.each(CALLS)('%s: a 409 from a busy counter is printed with its estimates_closed', async (_n, args) => {
+    const body = '{"error": "counter busy", "estimates_closed": 3}';
+    const r = await quota(409, body, args);
+    expect(r.code).toBe(22);
+    expect(r.stderr).toContain('HTTP 409');
+    expect(r.stderr).toContain(body);
+    expect(r.stdout).toBe('');
+  });
+
+  test.each(CALLS)('%s: a 200 prints the answer on stdout as before, and nothing on stderr', async (_n, args) => {
+    const body = '{"ok": true}';
+    const r = await quota(200, body, args);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toBe(`${body}\n`);
+    expect(r.stderr).toBe('');
+  });
+
+  test('a 500 is printed the same way', async () => {
+    const r = await quota(500, '{"message": "Internal Server Error"}', ['usage', 'sub-1']);
+    expect(r.code).toBe(22);
+    expect(r.stderr).toContain('HTTP 500\n{"message": "Internal Server Error"}');
+  });
+
+  test('no answer at all: curl\'s own message and status', async () => {
+    // A port that was just open and is closed again.
+    const closed = http.createServer();
+    await new Promise<void>((resolve) => closed.listen(0, '127.0.0.1', resolve));
+    const { port } = closed.address() as { port: number };
+    await new Promise((resolve) => closed.close(resolve));
+    const r = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
+      const child = spawn('bash', [path.join(REPO, 'scripts', 'set-quota.sh'), 'usage', 'sub-1',
+        '--api', `http://127.0.0.1:${port}`, '--token', 'stand-in-token'], { env: CURL_ENV });
+      let stderr = '';
+      child.stderr.on('data', (d) => { stderr += d; });
+      child.on('close', (code) => resolve({ code, stderr }));
+    });
+    expect(r.code).toBe(7);
+    expect(r.stderr).toContain('curl');
   });
 });
 
