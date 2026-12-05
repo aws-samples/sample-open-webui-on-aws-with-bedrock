@@ -29,6 +29,9 @@ def _load():
 
 
 mf = _load()
+# No Open WebUI in a test: the version the filter reads is this one unless a
+# test sets another.
+mf._open_webui_version = lambda: "0.13.5"
 
 
 class ClientError(Exception):
@@ -133,8 +136,11 @@ ANTHROPIC = {"input_tokens": 70, "output_tokens": 9, "cache_read_input_tokens": 
         (ANTHROPIC, (70, 9, 50)),
         ({"prompt_tokens": 5, "completion_tokens": 0}, (5, 0, 0)),
         ({"input_tokens": 0, "output_tokens": 4}, (0, 4, 0)),
-        # the OpenAI names win where a provider sends both
-        ({"prompt_tokens": 11, "completion_tokens": 3, "input_tokens": 99, "output_tokens": 99}, (11, 3, 0)),
+        # Open WebUI sums input_tokens and output_tokens over a turn's model
+        # calls and leaves the last call's in the OpenAI names: the sums win
+        ({"prompt_tokens": 11, "completion_tokens": 3, "input_tokens": 99, "output_tokens": 99}, (99, 99, 0)),
+        ({"prompt_tokens": 11, "completion_tokens": 3, "input_tokens": 0, "output_tokens": 99}, (0, 99, 0)),
+        ({"prompt_tokens": 11, "completion_tokens": 3, "input_tokens": None, "output_tokens": None}, (11, 3, 0)),
         ({"prompt_tokens": 8, "completion_tokens": 2, "prompt_tokens_details": None}, (8, 2, 0)),
     ],
 )
@@ -165,8 +171,114 @@ def test_the_whole_event():
         "input_tokens": 120,
         "output_tokens": 30,
         "cached_tokens": 100,
+        "usage_scope": "message",
         "source": "FILTER",
     }
+
+
+# What Open WebUI stores on the message (utils/response.py merge_usage, read at
+# v0.11.0 and v0.13.5): input_tokens and output_tokens summed over the model
+# calls, the OpenAI names holding the last call's, the cached count summed.
+# A turn of three calls, two of them with tool results: 1000/50, 1200/80, 1500/300.
+TOOL_TURN = {
+    "input_tokens": 3700, "output_tokens": 430, "total_tokens": 1800,
+    "prompt_tokens": 1500, "completion_tokens": 300,
+    "prompt_tokens_details": {"cached_tokens": 2000},
+}
+# A reply of 1000/400, continued on the same message by a call of 1450/250.
+CONTINUED_FROM_0_12_5 = {  # the continuation starts from the message's stored usage
+    "input_tokens": 2450, "output_tokens": 650, "total_tokens": 1700,
+    "prompt_tokens": 1450, "completion_tokens": 250, "incomplete": False,
+}
+CONTINUED_BEFORE_0_12_5 = {  # it starts from nothing
+    "input_tokens": 1450, "output_tokens": 250, "total_tokens": 1700,
+    "prompt_tokens": 1450, "completion_tokens": 250,
+}
+
+
+def _detail_of(usage, version, monkeypatch):
+    monkeypatch.setattr(mf, "_open_webui_version", lambda: version)
+    events = Events()
+    _run_outlet(_filter(events), _body(usage))
+    (detail,) = events.calls[0]
+    return detail
+
+
+def test_a_turn_with_tool_calls_is_sent_as_the_sum_of_its_model_calls(monkeypatch):
+    detail = _detail_of(TOOL_TURN, "0.13.5", monkeypatch)
+    assert (detail["input_tokens"], detail["output_tokens"], detail["cached_tokens"]) == (3700, 430, 2000)
+
+
+@pytest.mark.parametrize(
+    "usage, version, expected",
+    [
+        (CONTINUED_FROM_0_12_5, "0.13.5", (2450, 650, "message")),
+        (CONTINUED_BEFORE_0_12_5, "0.11.0", (1450, 250, "turn")),
+    ],
+)
+def test_a_continued_reply_is_sent_with_what_its_usage_sums(usage, version, expected, monkeypatch):
+    detail = _detail_of(usage, version, monkeypatch)
+    assert (detail["input_tokens"], detail["output_tokens"], detail["usage_scope"]) == expected
+
+
+@pytest.mark.parametrize(
+    "usage, expected",
+    [
+        ({"prompt_tokens": 1500, "completion_tokens": 300}, (1500, 300)),
+        ({"prompt_tokens": 1500}, (1500, 0)),
+        ({"input_tokens": 3700, "prompt_tokens": 1500, "completion_tokens": 300}, (3700, 300)),  # each count by itself
+    ],
+)
+def test_a_usage_without_a_summed_name_is_sent_from_the_openai_name(usage, expected, monkeypatch):
+    detail = _detail_of(usage, "0.13.5", monkeypatch)
+    assert (detail["input_tokens"], detail["output_tokens"], detail["cached_tokens"]) == (*expected, 0)
+
+
+@pytest.mark.parametrize(
+    "version, scope",
+    [
+        ("0.12.5", "message"), ("v0.12.5", "message"), ("0.13.5", "message"), ("1.0.0", "message"),
+        ("0.12.10", "message"), ("0.12.5-dev", "message"),
+        ("0.12.4", "turn"), ("0.11.0", "turn"), ("0.10.0", "turn"), ("0.9.12", "turn"),
+    ],
+)
+def test_the_scope_is_the_message_from_0_12_5_and_the_turn_before(version, scope, monkeypatch):
+    assert _detail_of(OPENAI, version, monkeypatch)["usage_scope"] == scope
+
+
+@pytest.mark.parametrize("version", ["", "main", "0.12", None])
+def test_a_version_that_cannot_be_read_is_the_message_scope_with_one_line(version, monkeypatch, caplog):
+    monkeypatch.setattr(mf, "_open_webui_version", lambda: version)
+    events = Events()
+    f = _filter(events)
+    with caplog.at_level("WARNING"):
+        _run_outlet(f, _body(OPENAI))
+        _run_outlet(f, _body(OPENAI, id="msg-3"))
+    assert [d["usage_scope"] for (d,) in events.calls] == ["message", "message"]
+    assert len([r for r in caplog.records if "version could not be read" in r.getMessage()]) == 1
+
+
+def test_no_open_webui_to_ask_is_the_message_scope_with_one_line(monkeypatch, caplog):
+    def absent():
+        raise ImportError("No module named 'open_webui'")
+
+    monkeypatch.setattr(mf, "_open_webui_version", absent)
+    events = Events()
+    with caplog.at_level("WARNING"):
+        _run_outlet(_filter(events), _body(OPENAI))
+    assert events.calls[0][0]["usage_scope"] == "message"
+    assert len([r for r in caplog.records if "version could not be read" in r.getMessage()]) == 1
+
+
+def test_the_version_is_read_once_and_only_for_a_usage_event(monkeypatch):
+    reads = []
+    monkeypatch.setattr(mf, "_open_webui_version", lambda: reads.append(1) or "0.13.5")
+    f = _filter(Events())
+    _run_outlet(f, _body(None))
+    assert reads == []
+    _run_outlet(f, _body(OPENAI))
+    _run_outlet(f, _body(OPENAI, id="msg-3"))
+    assert reads == [1]
 
 
 def test_the_entry_names_the_bus_source_and_type():
@@ -492,7 +604,7 @@ def test_an_event_still_refused_is_logged_whole_on_one_line(caplog):
     # ids, group names, the model and token counts: nothing a person wrote
     assert set(drop["detail"]) == {
         "sub", "user_id", "groups", "model", "lane", "chat_id", "message_id", "response_id",
-        "input_tokens", "output_tokens", "cached_tokens", "source", "ts",
+        "input_tokens", "output_tokens", "cached_tokens", "usage_scope", "source", "ts",
     }  # fmt: skip
     for private in ("THE PROMPT TEXT", "THE REPLY TEXT", "person@example.com", "A Person", "must not carry"):
         assert private not in line

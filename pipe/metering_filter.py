@@ -4,7 +4,7 @@
 title: Usage Metering
 id: metering
 description: Captures per-message token usage to the metering EventBridge bus and shows soft-quota warnings. Part of the opt-in metering module (docs/METERING.md); enforcement lives at the gateway, not here.
-version: 1.1.0
+version: 1.2.0
 license: MIT-0
 """
 
@@ -25,6 +25,13 @@ license: MIT-0
 #     on one line (DROP_MARKER, then JSON) that docs/METERING.md shows how to
 #     send again. The line holds ids, group names, the model and token counts:
 #     no prompt, no reply, no email address.
+#     The counts are Open WebUI's sums over the model calls (`input_tokens`,
+#     `output_tokens`), not the last call's (`prompt_tokens`,
+#     `completion_tokens`), and `usage_scope` says what they sum: every call
+#     made under the message id (Open WebUI 0.12.5 and later, where a
+#     continued reply starts from the message's stored usage) or this turn's
+#     calls alone (before). The debit function charges a `message` sum less
+#     what it already charged for the message.
 #
 #   inlet() — the SOFT-WARN UX. Reads a cached quota snapshot from DynamoDB
 #     (own counter row only) and emits a toast at >= the warn threshold.
@@ -35,13 +42,14 @@ license: MIT-0
 # Failure contract: metering must never break chat. Every code path swallows
 # its own exceptions and logs one line.
 
-__filter_version__ = "1.1.0"
+__filter_version__ = "1.2.0"
 
 import asyncio
 import json
 import logging
 import os
 import random
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -81,6 +89,41 @@ SNAPSHOT_WORKERS = 2
 # After a failed snapshot read, do not read again for this long: a table that
 # does not answer must not cost every chat turn the read timeout.
 SNAPSHOT_RETRY_SECONDS = 60
+
+
+# Open WebUI 0.12.5 is the first release whose stream handler starts a continued
+# reply from the usage the message already holds (utils/middleware.py,
+# `usage = normalize_usage((message or {}).get('usage') or {}) if
+# existing_output else None`): from it the usage of a message is the sum of
+# every model call made under its id. Before it the sum is of one turn's calls.
+MESSAGE_SCOPE_FROM = (0, 12, 5)
+SCOPE_MESSAGE = "message"
+SCOPE_TURN = "turn"
+
+
+def _open_webui_version():
+    from open_webui.env import VERSION
+
+    return VERSION
+
+
+def _scope_of(version) -> str:
+    """`turn` for a release before MESSAGE_SCOPE_FROM, else `message`. Raises
+    on a version that does not start with three numbers."""
+    found = re.match(r"v?(\d+)\.(\d+)\.(\d+)", str(version).strip())
+    if not found:
+        raise ValueError("not a three-part version")
+    numbers = tuple(int(n) for n in found.groups())
+    return SCOPE_MESSAGE if numbers >= MESSAGE_SCOPE_FROM else SCOPE_TURN
+
+
+def _count(usage: dict, summed: str, alias: str) -> int:
+    """The summed count; the alias only where the sum is absent. After a turn
+    of several model calls the alias holds the last call's count."""
+    value = usage.get(summed)
+    if value is None:
+        value = usage.get(alias)
+    return int(value or 0)
 
 
 class _DeadlinePassed(Exception):
@@ -152,6 +195,7 @@ class Filter:
         self._events = None
         self._ddb = None
         self._warned_at: dict[str, float] = {}
+        self._usage_scope = None  # read once, at the first usage event
         self._snapshot_retry_at = 0.0
         # Strong references: the event loop holds a task only weakly.
         self._deliveries: set = set()
@@ -210,6 +254,21 @@ class Filter:
         if self._now() > deadline:
             raise _DeadlinePassed()
         return self._events_client().put_events(Entries=entries)
+
+    def _scope(self) -> str:
+        """What the usage of a message sums on this Open WebUI. A version that
+        cannot be read is `message`, the current releases' meaning, with one
+        log line."""
+        if self._usage_scope is None:
+            try:
+                self._usage_scope = _scope_of(_open_webui_version())
+            except Exception as e:  # noqa: BLE001
+                self._usage_scope = SCOPE_MESSAGE
+                log.warning(
+                    f"metering_filter: Open WebUI's version could not be read ({e.__class__.__name__}); "
+                    f"usage is sent as the sum of a message's model calls (usage_scope={SCOPE_MESSAGE})"
+                )
+        return self._usage_scope
 
     def _emit_capture_failure(self, err: Exception, where: str):
         log.warning(f"metering_filter: {where} failed (chat unaffected): {err.__class__.__name__}: {err}")
@@ -330,8 +389,8 @@ class Filter:
                     "message_id": msg.get("id") or "",
                     # provider response id when the app surfaced one (idempotency key #1)
                     "response_id": (usage.get("id") or msg.get("info", {}).get("id") or "") if isinstance(msg.get("info"), dict) else usage.get("id") or "",
-                    "input_tokens": int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0),
-                    "output_tokens": int(usage.get("completion_tokens") or usage.get("output_tokens") or 0),
+                    "input_tokens": _count(usage, "input_tokens", "prompt_tokens"),
+                    "output_tokens": _count(usage, "output_tokens", "completion_tokens"),
                     "cached_tokens": int(
                         (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
                         or usage.get("cache_read_input_tokens")
@@ -342,6 +401,7 @@ class Filter:
                 }
                 if detail["input_tokens"] == 0 and detail["output_tokens"] == 0:
                     continue
+                detail["usage_scope"] = self._scope()
                 entries.append(
                     {
                         "Source": EVENT_SOURCE,

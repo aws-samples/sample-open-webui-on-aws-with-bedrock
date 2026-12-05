@@ -262,7 +262,7 @@ METERING_USAGE_DROP {"attempts":4,"detail":{...},"reason":"InternalFailure"}
 
 `detail` is the event's detail as it was sent: the user's subject and Open
 WebUI ids, group names, the model, the chat, message and response ids, the
-token counts and the event time. It holds no prompt, no reply and no email
+token counts, their `usage_scope` and the event time. It holds no prompt, no reply and no email
 address. `reason` is an error code or class name, never a message; `Backlog`
 means 200 sends were already waiting, `Deadline` that a send waited for
 a worker thread until after its deadline, and `Cancelled` that the server
@@ -284,16 +284,53 @@ The interceptor forces `stream_options.include_usage=true` only for streamed
 Chat Completions. Responses and Messages depend on provider/Open WebUI usage
 normalization. If no nonzero usage is persisted, the outlet emits nothing.
 
+### What the usage of a message holds
+
+A turn can make several model calls: one per round of tool calls, and one
+more each time a reply is continued on the same message. Open WebUI stores
+one usage on the message, and what it holds depends on the release:
+
+| Open WebUI | Turn with tool calls | Reply continued on the same message |
+|---|---|---|
+| before 0.10.0 | the last call's counts | the continuation's last call |
+| 0.10.0 to 0.12.4 | the sum of the turn's calls | the sum of the continuation's calls |
+| 0.12.5 and later | the sum of the turn's calls | the sum of every call made under the message |
+
+The sums are in `input_tokens` and `output_tokens`. In 0.10.x
+`prompt_tokens` and `completion_tokens` hold the same sums; from 0.11.0 they
+hold the last call's counts only. So the filter (1.2.0 and later) reads the
+summed names, each count by itself, and uses the other name only where the
+summed one is absent; filter 1.1.0 read the others first and so, from 0.11.0,
+charged a turn with tool calls for its last call. Before 0.10.0 the stored usage is the
+last call's whichever name is read: the earlier calls of such a turn are not
+in any usage event.
+
+The event says which of the two sums it carries in `usage_scope`: `message`
+from Open WebUI 0.12.5, `turn` before it. The filter reads the version from
+Open WebUI once; a version it cannot read is taken as `message`, with one
+warning line in the application log. If that happens on a release before
+0.12.5, a continued reply is charged only for what its counts exceed the
+earlier ones by, which is too little: act on that line.
+
+A reply the user stops sends no usage event: the outlet does not run. From
+0.12.5 the calls that finished before the stop are stored on the message, so
+they are in the message's next event if the reply is continued; a stopped
+reply that is never continued is closed by the sweeper like any other request
+with no usage event.
+
+### Settlement
+
 The debit Lambda prices the event and attempts one DynamoDB transaction that:
 
-- inserts the idempotency row `IDEM#<idempotency key>`;
+- inserts the idempotency row `IDEM#<idempotency key>` (for a `message` sum
+  it updates the record of what is charged instead, described below);
 - inserts a unique `LEDGER#<day>` row;
 - adds actual USD/input/output/request counts to the monthly user counter;
 - subtracts the matched reservation; and
 - changes the matched estimate from OPEN to SETTLED.
 
-Provider response ID is the preferred idempotency input. The idempotency row
-does not hold the event time, so a second delivery of the same usage is one
+For an event that is not a `message` sum, provider response ID is the
+preferred idempotency input. The idempotency row does not hold the event time, so a second delivery of the same usage is one
 debit even when it carries another time; it expires with its ledger row. A
 response ID is the whole key. Any other key (chat and message ID, estimate key,
 or subject and event time) is extended with the event's input and output token
@@ -304,6 +341,51 @@ and write nothing; a duplicate response ID whose token counts differ from the
 settled row is also counted in `DuplicateSettleMismatch`, and the first debit
 stands. A debit settled before the idempotency row existed is recognised only
 when its redelivery carries the same event time.
+
+That is how an event is settled whose `usage_scope` is `turn` or absent, or
+that has no chat ID or no message ID: an event from Open WebUI before 0.12.5,
+the canary's event, an event of filter 1.1.0 or earlier, a line filter 1.1.0
+dropped and you send again. Its counts are the charge.
+
+An event with `usage_scope` `message` and a chat and message ID is a running
+sum, and is settled against a record of what has been charged for it,
+`DEBITED#<digest>`, instead of an idempotency row; its response ID is not
+used. The record is one per subject, chat ID, message ID, canonical model and
+routing, and holds the input, output and cached token counts charged so far.
+For each count the charge is the event's sum less the record, never below
+zero, and the record becomes the larger of the two. So a reply of 1000/400
+continued by a call of 1450/250 is two events, 1000/400 and 2450/650, and two
+ledger rows, 1000/400 and 1450/250. A ledger row of a sum has
+`usage_scope` `message`; its token counts and USD are what that one debit
+charged, and `sum_in` and `sum_out` are the message's sums once it was
+charged. Its sort key is `<time>#sum#<digest>#<sum_in>#<sum_out>`; the chat
+and message ID are on the record. An
+event with nothing left to charge (the same event again, a redrive, or an
+event that arrives after a later one of its message) is counted in
+`DuplicateSettles`, writes nothing and consumes no estimate. The record is
+written in the debit's transaction on the condition that it is still what the
+charge was computed from: of two events of one message settled at the same
+moment one is refused, reads the record again and charges what is left
+(`MessageSumRaces`); after five such rounds the invocation fails and the event
+is retried. The record expires with the ledger rows, about 15 months after
+the message's last debit.
+
+Because the record is per model, a reply continued under another model, or
+under the same model with another routing prefix, is charged for the whole
+sum at that model's rate, the earlier calls included.
+
+A turn with tool calls passes admission once per model call, so it holds one
+estimate per call. Its one usage event closes the oldest of them; the sweeper
+closes the others (refunded, or in `settle` mode debited in addition to the
+usage, as for [any estimate with no usage event](#orphaned-estimates-and-direct-callers)).
+
+Nothing is recomputed for requests settled earlier. A reply that was settled
+without a record and is continued once events are `message` sums is charged
+whole, so its earlier calls are charged once more. That is a reply settled
+before filter 1.2.0 was installed on Open WebUI 0.12.5 or later, or settled
+on a release before 0.12.5 and continued after the upgrade to it. On a
+release before 0.12.5 installing filter 1.2.0 changes no continued reply's
+charge.
 
 Estimate matching uses the oldest OPEN estimate for the same subject and
 canonical model. All OPEN estimates share one index partition, so the lookup
@@ -592,7 +674,8 @@ done
 An event that fails again comes back to the queue after the function's
 retries, so the redrive is finished when the queue stays empty: the DLQ alarm
 returns to OK, the users' counters show the usage of the period, and
-`DuplicateSettles` counts the events that had settled already. Such an event (a
+`DuplicateSettles` counts the events that had settled already, and the
+`message` sums that a later event of their message had covered. Such an event (a
 message sent twice, or an invocation that failed after its transaction was
 written) changes nothing when it is redriven: no ledger row, counter or
 estimate is written. The queue keeps a message for 14 days.
@@ -650,7 +733,11 @@ REPLAY
 Running it twice, or for a line whose event had arrived after all, changes
 nothing: the debit function settles one event once (`DuplicateSettles` counts
 the rest), and the event time in `detail` is the one the first send carried,
-so the ledger row lands on that day. As with a redrive, in the default
+so the ledger row lands on that day. A line of filter 1.2.0 carries its
+`usage_scope` and is settled as the event would have been: a `message` sum
+whose message has since been continued and settled is already inside that
+later charge, and adds nothing. A line of filter 1.1.0 has no `usage_scope`
+and is settled whole. As with a redrive, in the default
 `refund` mode the sweeper has refunded the reservation and the replayed usage
 is the only debit; in `settle` mode the sweeper has already debited the
 estimate, so compare the swept rows of the period first.
@@ -724,7 +811,26 @@ stack does not delete the metering table (above).
   of index pages.
 - Two usage events with one response ID are one debit, the first, even when
   their token counts differ (`DuplicateSettleMismatch`). Without a response ID,
-  two events with the same key and the same token counts are one debit.
+  two events with the same key and the same token counts are one debit. Neither
+  holds for a `message` sum, which is charged for what it adds to its record.
+- What a usage event holds depends on the Open WebUI release
+  ([What the usage of a message holds](#what-the-usage-of-a-message-holds)):
+  before 0.10.0 a turn with tool calls is charged for its last model call
+  only; before 0.12.5 a continued reply is a debit of its own and two
+  continuations with equal counts are one debit.
+- A reply continued under another model than it began with is charged for its
+  earlier calls again, at the new model's rate.
+- A reply the user stops sends no usage event; its estimate is closed by the
+  sweeper. From Open WebUI 0.12.5 its finished calls are charged if the reply
+  is continued.
+- A turn with tool calls leaves all but one of its estimates to the sweeper.
+- A signed-in user can add usage events under their own identity: Open WebUI's
+  `POST /api/chat/completed` runs the outlet on a body the client wrote. Such
+  an event is a charge to that user. It cannot lower a charge: the record of
+  a message sum is per subject and model, and no event reduces what a counter
+  says was used. Like any usage event of that user and model it closes their
+  oldest open estimate. Usage that finds no estimate is charged all the same,
+  and in `settle` mode the sweeper does not debit an estimate closed this way.
 - Missing rates settle at $0 and do not block.
 - Group rollup can double-add when a counter write is applied but answered
   with an error, or when an invocation ends without an answer (a timeout); a

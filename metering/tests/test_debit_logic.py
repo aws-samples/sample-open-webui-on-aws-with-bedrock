@@ -150,6 +150,7 @@ class _FakeTable:
         self.catalog_error = None
         self.unprocessed = False
         self.conflicts = 0  # transactions to cancel for a concurrent write
+        self.between = []  # each is called once, after a settle's reads and before its write
         for r in pricing:
             self.put(r)
 
@@ -206,6 +207,11 @@ class _FakeTable:
             return row is None
         if cond == "#s = :open":
             return bool(row) and row.get("state") == op["ExpressionAttributeValues"][":open"]
+        if cond == "tokens_in = :s0 AND tokens_out = :s1 AND tokens_cached = :s2":
+            v = op["ExpressionAttributeValues"]
+            return bool(row) and all(
+                int(row[a]["N"]) == int(v[f":s{i}"]["N"])
+                for i, a in enumerate(("tokens_in", "tokens_out", "tokens_cached")))
         assert cond is None, cond
         return True
 
@@ -236,6 +242,8 @@ class _FakeTable:
                            "CancellationReasons": [{"Code": c} for c in codes]}, "TransactWriteItems")
 
     def transact_write_items(self, TransactItems):
+        if self.between:
+            self.between.pop(0)()
         ops = []
         for t in TransactItems:
             (kind, op), = t.items()
@@ -490,3 +498,254 @@ def test_redrive_after_settlement_changes_nothing(table):
     assert table.rows == before
     assert table.metrics.count("DuplicateSettles") == 1 and table.metrics.count("SettledCalls") == 1
     assert "DuplicateSettleMismatch" not in table.metrics
+
+
+# ── Message sums: Open WebUI 0.12.5 and later ────────────────────────────────
+# The event holds the sum of every model call made under its message id. The
+# charge is that sum less what the record of the message says is charged.
+SUM = {"chat_id": "c1", "message_id": "m1", "response_id": "", "usage_scope": "message"}
+FIRST = {"input_tokens": 1000, "output_tokens": 400}
+BOTH = {"input_tokens": 2450, "output_tokens": 650}
+
+
+def _usd(tin, tout):
+    return tin * 2.2e-06 + tout * 1.1e-05
+
+
+def _records(table):
+    return {k[0]: {a: int(r[a]["N"]) for a in ("tokens_in", "tokens_out", "tokens_cached")}
+            for k, r in table.rows.items() if k[1] == "DEBITED"}
+
+
+def _charged(table):
+    """(tokens_in, tokens_out) of each ledger row, in the order of their keys."""
+    return [(int(table.rows[k]["tokens_in"]["N"]), int(table.rows[k]["tokens_out"]["N"])) for k in table.ledger()]
+
+
+def test_continued_reply_is_charged_for_what_its_sum_adds(table):
+    """1000/400, then the same message continued by a call of 1450/250: the
+    second event says 2450/650 and is charged 1450/250, with its own estimate."""
+    table.open_estimate("first", "alice", created_at=TS - 10, usd="0.02")
+    table.rows[COUNTER] = {"pk": {"S": COUNTER[0]}, "sk": {"S": "COUNTER"}, "est_usd": {"N": "0.05"}}
+    debit.handler(_usage(**SUM, **FIRST), None)
+    table.open_estimate("continuation", "alice", created_at=TS + 50, usd="0.03")
+
+    debit.handler(_usage(ts=TS + 60, **SUM, **BOTH, cached_tokens=700), None)
+
+    assert _charged(table) == [(1000, 400), (1450, 250)]
+    c = table.counter()
+    assert (c["used_in"], c["used_out"], c["req_count"]) == (2450, 650, 2)
+    assert c["used_usd"] == pytest.approx(_usd(2450, 650)) and c["est_usd"] == pytest.approx(0.0)
+    assert table.rows[("EST#continuation", "EST")]["state"] == {"S": "SETTLED"}
+    assert list(_records(table).values()) == [{"tokens_in": 2450, "tokens_out": 650, "tokens_cached": 700}]
+    second = table.rows[table.ledger()[1]]
+    assert second["usd"] == {"N": str(round(_usd(1450, 250), 8))} and second["tokens_cached"] == {"N": "700"}
+    assert (second["sum_in"], second["sum_out"]) == ({"N": "2450"}, {"N": "650"})
+    assert "chat_id" not in second and "message_id" not in second  # they are on the record
+    (record,) = [r for k, r in table.rows.items() if k[1] == "DEBITED"]
+    assert (record["chat_id"], record["message_id"]) == ({"S": "c1"}, {"S": "m1"})
+    assert record["ttl"] == second["ttl"] and not {"sub", "state", "w"} & set(record)
+    assert not [k for k in table.rows if k[0].startswith("IDEM#")]
+    assert "DuplicateSettles" not in table.metrics
+
+
+def test_redelivery_of_either_event_of_a_message_sum_changes_nothing(table):
+    debit.handler(_usage(**SUM, **FIRST), None)
+    after_first = copy.deepcopy(table.rows)
+    debit.handler(_usage(ts=TS + 90000, **SUM, **FIRST), None)  # before the continuation
+    assert table.rows == after_first
+
+    debit.handler(_usage(ts=TS + 60, **SUM, **BOTH), None)
+    before = copy.deepcopy(table.rows)
+    table.open_estimate("of another call", "alice", created_at=TS + 100)
+    for again in (FIRST, BOTH):
+        debit.handler(_usage(ts=TS + 90000, **SUM, **again), None)
+
+    # nothing to charge looks for no estimate and consumes none
+    assert table.rows.pop(("EST#of another call", "EST"))["state"] == {"S": "OPEN"}
+    assert table.rows == before and table.queries == 2
+    assert table.metrics.count("DuplicateSettles") == 3 and "DuplicateSettleMismatch" not in table.metrics
+
+
+def test_message_sums_out_of_order_charge_the_larger_sum_once(table):
+    debit.handler(_usage(ts=TS + 60, **SUM, **BOTH), None)
+    before = copy.deepcopy(table.rows)
+
+    debit.handler(_usage(**SUM, **FIRST), None)
+
+    assert table.rows == before and _charged(table) == [(2450, 650)]
+    assert table.counter()["used_usd"] == pytest.approx(_usd(2450, 650))
+
+
+def test_a_count_below_its_record_is_charged_nothing_and_the_record_keeps_the_larger(table):
+    debit.handler(_usage(**SUM, input_tokens=1000, output_tokens=400, cached_tokens=300), None)
+
+    debit.handler(_usage(ts=TS + 60, **SUM, input_tokens=900, output_tokens=650, cached_tokens=0), None)
+
+    assert _charged(table) == [(1000, 400), (0, 250)]
+    assert list(_records(table).values()) == [{"tokens_in": 1000, "tokens_out": 650, "tokens_cached": 300}]
+    assert table.counter()["used_usd"] == pytest.approx(_usd(1000, 650))
+
+
+def test_two_events_of_a_message_settled_at_once_charge_the_larger_sum_once(table):
+    """The second event's settle reads the record, then the first's lands
+    before its write: it is refused, reads again and charges what is left.
+    Not a duplicate, and its estimate is consumed once."""
+    debit.handler(_usage(**SUM, **FIRST), None)
+    table.open_estimate("continuation", "alice", created_at=TS + 50)
+    table.between.append(lambda: debit.handler(_usage(ts=TS + 60, **SUM, input_tokens=2000, output_tokens=500), None))
+
+    debit.handler(_usage(ts=TS + 60, **SUM, **BOTH), None)
+
+    assert sorted(_charged(table)) == [(450, 150), (1000, 100), (1000, 400)]
+    c = table.counter()
+    assert (c["used_in"], c["used_out"]) == (2450, 650) and c["used_usd"] == pytest.approx(_usd(2450, 650))
+    assert list(_records(table).values()) == [{"tokens_in": 2450, "tokens_out": 650, "tokens_cached": 0}]
+    assert table.metrics.count("MessageSumRaces") == 1 and "DuplicateSettles" not in table.metrics
+    assert table.rows[("EST#continuation", "EST")]["state"] == {"S": "SETTLED"}
+    assert c["est_usd"] == pytest.approx(-0.01) and c["req_count"] == 3  # one estimate, taken once
+
+
+def test_an_older_event_sent_again_does_not_bring_the_records_expiry_forward(table):
+    debit.handler(_usage(**SUM, **FIRST), None)
+    (record,) = [k for k in table.rows if k[1] == "DEBITED"]
+    expiry = table.rows[record]["ttl"]
+
+    debit.handler(_usage(ts=TS - 90000, **SUM, input_tokens=900, output_tokens=650), None)
+
+    assert _charged(table) == [(0, 250), (1000, 400)] and table.rows[record]["ttl"] == expiry
+
+
+def test_first_events_of_a_message_settled_at_once_are_one_charge(table):
+    """No record yet when both read: the same event twice at once."""
+    table.between.append(lambda: debit.handler(_usage(**SUM, **FIRST), None))
+
+    debit.handler(_usage(**SUM, **FIRST), None)
+
+    assert _charged(table) == [(1000, 400)] and table.counter()["req_count"] == 1
+    assert table.metrics.count("MessageSumRaces") == 1 and table.metrics.count("DuplicateSettles") == 1
+
+
+def test_a_record_that_moves_under_every_round_fails_the_invocation(table):
+    debit.handler(_usage(**SUM, input_tokens=1, output_tokens=1), None)
+    (record,) = [k for k in table.rows if k[1] == "DEBITED"]
+
+    def moved():  # as another event of the message, settled since the read
+        table.rows[record]["tokens_in"] = {"N": str(int(table.rows[record]["tokens_in"]["N"]) + 1)}
+    table.between.extend([moved] * 5)
+    before = table.ledger()
+
+    with pytest.raises(RuntimeError, match="retried"):
+        debit.handler(_usage(**SUM, **BOTH), None)
+
+    assert table.ledger() == before and table.metrics.count("MessageSumRaces") == 5
+
+
+def test_estimate_of_a_message_sum_settled_by_another_writer_still_lands_the_charge(table):
+    table.open_estimate("e", "alice", created_at=TS - 10, usd="0.02")
+    table.between.append(lambda: table.rows[("EST#e", "EST")].update(state={"S": "SWEPT"}))
+
+    debit.handler(_usage(**SUM, **FIRST), None)
+
+    assert _charged(table) == [(1000, 400)]
+    c = table.counter()
+    assert c["used_usd"] == pytest.approx(_usd(1000, 400)) and "est_usd" not in c
+    assert table.rows[("EST#e", "EST")]["state"] == {"S": "SWEPT"}
+
+
+def test_estimate_and_record_of_a_message_sum_both_taken_by_other_writers(table):
+    """The estimate is swept before the write; the record moves before the
+    write without the estimate. The settle reads again and charges the rest."""
+    debit.handler(_usage(**SUM, input_tokens=1, output_tokens=1), None)
+    (record,) = [k for k in table.rows if k[1] == "DEBITED"]
+    table.open_estimate("e", "alice", created_at=TS - 10, usd="0.02")
+    table.between.append(lambda: table.rows[("EST#e", "EST")].update(state={"S": "SWEPT"}))
+    table.between.append(lambda: table.rows[record].update(tokens_in={"N": "1000"}, tokens_out={"N": "400"}))
+
+    debit.handler(_usage(ts=TS + 60, **SUM, **BOTH), None)
+
+    assert _charged(table) == [(1, 1), (1450, 250)]
+    assert table.metrics.count("MessageSumRaces") == 1 and table.rows[("EST#e", "EST")]["state"] == {"S": "SWEPT"}
+
+
+def test_a_ledger_row_without_its_record_fails_the_invocation_and_charges_nothing(table):
+    """Not a state the debit leaves: the record and its ledger rows are written
+    together. The event fails to the queue instead of being charged twice."""
+    debit.handler(_usage(**SUM, **FIRST), None)
+    (record,) = [k for k in table.rows if k[1] == "DEBITED"]
+    del table.rows[record]
+    before = copy.deepcopy(table.rows)
+
+    for estimate in (False, True):
+        if estimate:
+            table.open_estimate("e", "alice", created_at=TS - 10)
+            before = copy.deepcopy(table.rows)
+        with pytest.raises(ClientError):
+            debit.handler(_usage(**SUM, **FIRST), None)
+        assert table.rows == before
+
+
+def test_message_sum_cancelled_by_a_concurrent_write_raises_and_the_retry_settles_whole(table):
+    table.conflicts = 1
+    with pytest.raises(ClientError):
+        debit.handler(_usage(**SUM, **FIRST), None)
+    assert not table.ledger() and not _records(table)
+
+    debit.handler(_usage(**SUM, **FIRST), None)
+
+    assert _charged(table) == [(1000, 400)]
+
+
+@pytest.mark.parametrize("other", [
+    {"sub": "mallory"},
+    {"model": "bedrock/cheap.model-v1"},
+    {"model": f"bedrock/global.{MODEL}"},
+])
+def test_an_event_of_another_subject_or_model_does_not_stand_in_for_a_message_sum(table, other):
+    """`POST /api/chat/completed` runs the filter on a body the client wrote,
+    and the client can know its next message id: an event sent first with
+    large counts, under an unpriced model or by another user, is a record of
+    its own. The real reply is charged in full."""
+    debit.handler(_usage(**{**SUM, "input_tokens": 10 ** 9, "output_tokens": 10 ** 9, **other}), None)
+    mine_before = table.counter().get("used_usd", 0.0) if "sub" not in other else 0.0
+
+    debit.handler(_usage(ts=TS + 60, **SUM, **BOTH), None)
+
+    assert len(_records(table)) == 2 and len(table.ledger()) == 2
+    assert (2450, 650) in _charged(table)
+    assert table.counter()["used_usd"] - mine_before == pytest.approx(_usd(2450, 650))
+
+
+def test_two_messages_with_the_same_sums_in_the_same_second_are_two_ledger_rows(table):
+    debit.handler(_usage(**SUM, **FIRST), None)
+    debit.handler(_usage(**{**SUM, "message_id": "m2"}, **FIRST), None)
+    debit.handler(_usage(**{**SUM, "sub": "bob"}, **FIRST), None)
+
+    assert len(table.ledger()) == 3 and len({table.rows[k]["idem"]["S"] for k in table.ledger()}) == 3
+
+
+def test_message_sum_keys_hold_no_text_of_the_client(table):
+    """Chat and message ids are the client's to choose; the keys are a digest."""
+    debit.handler(_usage(**{**SUM, "chat_id": "c#1" * 400, "message_id": "m#" * 900}, **FIRST), None)
+
+    (record,), (ledger,) = _records(table), table.ledger()
+    assert re.fullmatch(r"DEBITED#[0-9a-f]{64}", record)
+    assert re.fullmatch(rf"{TS}#sum#[0-9a-f]{{64}}#1000#400", ledger[1])
+
+
+@pytest.mark.parametrize("event", [
+    {"chat_id": "c1", "message_id": "m1", "response_id": ""},                              # an older filter
+    {"chat_id": "c1", "message_id": "m1", "response_id": "", "usage_scope": "turn"},      # before 0.12.5
+    {"chat_id": "c1", "message_id": "", "response_id": "", "usage_scope": "message", "estimate_key": "k"},  # no message
+    {"chat_id": "", "message_id": "m1", "response_id": "", "usage_scope": "message", "estimate_key": "k"},  # no chat
+])
+def test_an_event_that_is_not_a_message_sum_settles_whole_and_once(table, event):
+    """The canary's event, a dropped event of an older filter sent again, a
+    turn of an Open WebUI that sums per turn: the counts are the charge."""
+    debit.handler(_usage(**event, **FIRST), None)
+    debit.handler(_usage(ts=TS + 60, **event, **BOTH), None)
+    debit.handler(_usage(ts=TS + 90, **event, **BOTH), None)
+
+    assert _charged(table) == [(1000, 400), (2450, 650)] and not _records(table)
+    assert table.counter()["used_usd"] == pytest.approx(_usd(3450, 1050))
+    assert table.metrics.count("DuplicateSettles") == 1

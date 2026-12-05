@@ -23,12 +23,18 @@ from this table's DynamoDB Stream.
 Idempotency key preference (design §4.1): provider response id →
 (chat_id, message_id) → caller-supplied estimate key.
 
+An event whose `usage_scope` is "message" carries the sum of every model call
+made under its message id, not one call's counts. It is settled against a
+record of what was already charged (DEBITED#<digest> / DEBITED) instead of an
+idempotency row: the charge is the sum less the record (_settle_message_sum).
+
 Environment: TABLE (single-table name), SNS_TOPIC (threshold alerts),
 SOFT_DEFAULT/HARD_DEFAULT. Rates come from the DynamoDB pricing catalog
 through the shared resolver — no bundled snapshot (Requirement 8.2).
 """
 
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -178,7 +184,88 @@ def _metric(name: str, value: float = 1, unit: str = "Count", dims: dict | None 
         log.warning(f"metric {name} failed: {e}")
 
 
+SCOPE_MESSAGE = "message"
+# Rounds of read-record, write-if-unchanged before the invocation fails and the
+# event is retried: each lost round means another event of the same message
+# was settled in between.
+_RECORD_MAX_ROUNDS = 5
+_RECORD_COUNTS = ("tokens_in", "tokens_out", "tokens_cached")
+
+
 def _settle(detail: dict):
+    """One usage event. The filter's event of Open WebUI 0.12.5 and later
+    (`usage_scope` "message", with chat and message ids) is a running sum; any
+    other event (an older filter, an older Open WebUI, the canary, a logged
+    drop sent again) holds counts of its own and is settled whole, once."""
+    if detail.get("usage_scope") == SCOPE_MESSAGE and detail.get("chat_id") and detail.get("message_id"):
+        _settle_message_sum(detail)
+        return
+    _charge(
+        detail,
+        int(detail.get("input_tokens", 0)),
+        int(detail.get("output_tokens", 0)),
+        int(detail.get("cached_tokens", 0)),
+    )
+
+
+def _settle_message_sum(detail: dict):
+    """Charge what the event's sums hold beyond what is already charged.
+
+    The record is per subject, chat, message, canonical model and its routing
+    (the two things the event's model id says): it stands for tokens this
+    subject was charged for this model, so no event under another identity or
+    model can stand in for them. `POST /api/chat/completed` runs the filter on a
+    body the client wrote, and the client chooses its next message id: a
+    record per chat and message alone would let an event sent first, with
+    large counts on a cheap or unpriced model, make the real reply free.
+    The key is a digest: the ids are the client's, of any length and content.
+
+    Per count the charge is max(0, sum - record) and the record becomes the
+    larger of the two. Nothing to charge writes nothing and consumes no
+    estimate: a redelivery, a redrive, or an event that arrives after a later
+    one of the same message. The record is written in the debit's transaction
+    on the condition that it is still what was read, so of two events settled
+    at once one is refused, reads again and charges only what is left.
+    """
+    ref = parse_model_ref(detail.get("model", "unknown"))
+    identity = [
+        str(detail.get("sub", "unknown")), str(detail["chat_id"]), str(detail["message_id"]),
+        ref.key, ref.routing,
+    ]
+    digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    record_key = {"pk": {"S": f"DEBITED#{digest}"}, "sk": {"S": "DEBITED"}}
+    sums = {
+        "tokens_in": int(detail.get("input_tokens", 0)),
+        "tokens_out": int(detail.get("output_tokens", 0)),
+        "tokens_cached": int(detail.get("cached_tokens", 0)),
+    }
+    for _ in range(_RECORD_MAX_ROUNDS):
+        seen = ddb.get_item(TableName=TABLE, Key=record_key, ConsistentRead=True).get("Item")
+        charged = {a: int((seen or {}).get(a, {}).get("N", "0")) for a in _RECORD_COUNTS}
+        due = {a: max(0, sums[a] - charged[a]) for a in _RECORD_COUNTS}
+        if due["tokens_in"] == 0 and due["tokens_out"] == 0:
+            log.info(f"nothing left to charge for message sum {digest[:16]}")
+            _metric("DuplicateSettles")
+            return
+        record = {
+            "key": record_key,
+            "digest": digest,
+            "seen": charged if seen else None,
+            "now": {a: max(sums[a], charged[a]) for a in _RECORD_COUNTS},
+            "chat_id": str(detail["chat_id"]),
+            "message_id": str(detail["message_id"]),
+            "ttl": int((seen or {}).get("ttl", {}).get("N", "0")),
+        }
+        if _charge(detail, due["tokens_in"], due["tokens_out"], due["tokens_cached"], record):
+            return
+        _metric("MessageSumRaces")
+    raise RuntimeError(f"message sum {digest[:16]} changed under {_RECORD_MAX_ROUNDS} settles; the event is retried")
+
+
+def _charge(detail: dict, tin: int, tout: int, tcached: int, record: dict | None = None) -> bool:
+    """Price the counts and write the debit in one transaction. With `record`
+    (a message sum) returns False, having written nothing, when the record is
+    no longer what the caller read; otherwise True."""
     sub = detail.get("sub", "unknown")
     ts = int(detail.get("ts", time.time()))
     window = _month_window(ts)
@@ -190,9 +277,6 @@ def _settle(detail: dict):
     model, routing = ref.key, ref.routing
     tier = detail.get("tier", "standard")
     context = detail.get("context", "default")
-    tin = int(detail.get("input_tokens", 0))
-    tout = int(detail.get("output_tokens", 0))
-    tcached = int(detail.get("cached_tokens", 0))
 
     entry = _catalog_entry(model)
     res_in = resolve_rate(entry, "input", tier=tier, routing=routing, context=context)
@@ -215,7 +299,12 @@ def _settle(detail: dict):
         if res_in.tier_fallback or res_out.tier_fallback:
             _metric("PricingTierFallback", dims={"Model": model[:64]})
 
-    key = _idempotency_key(detail)
+    # A message sum's ledger row is named by its record and the sums after
+    # this debit: each debit of a record raises one of them.
+    key = (
+        f"sum#{record['digest']}#{record['now']['tokens_in']}#{record['now']['tokens_out']}"
+        if record else _idempotency_key(detail)
+    )
     day = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%d")
     billing_group = _billing_group(detail.get("groups") or [])
     counter_key = {"pk": {"S": f"USE#{sub}#{window}"}, "sk": {"S": "COUNTER"}}
@@ -284,6 +373,12 @@ def _settle(detail: dict):
         matched = res_in.matched_routing or res_out.matched_routing
         if matched and matched != routing:
             ledger_item["matched_routing"] = {"S": matched}
+    if record:
+        # the row's counts are what this debit charged; these are the message's
+        # sums after it. The ids of the message are on the record, not here.
+        ledger_item["usage_scope"] = {"S": SCOPE_MESSAGE}
+        ledger_item["sum_in"] = {"N": str(record["now"]["tokens_in"])}
+        ledger_item["sum_out"] = {"N": str(record["now"]["tokens_out"])}
     if unpriced and est_used and est_usd > 0:
         # non-authoritative gateway estimate, for display only (never summed into used_usd)
         ledger_item["usd_estimate"] = {"N": str(round(est_usd, 8))}
@@ -348,6 +443,37 @@ def _settle(detail: dict):
             }
         }
 
+    if record:
+        # In place of the idempotency row: the record moves to the sums after
+        # this debit, if it is still what the charge was computed from. Like
+        # that row it has no sub, state or w attribute, and it expires with
+        # the last ledger row written under it (an older event sent again
+        # does not bring that forward).
+        seen = record["seen"]
+        record_values = {f":n{i}": {"N": str(record["now"][a])} for i, a in enumerate(_RECORD_COUNTS)}
+        if seen:
+            record_values.update({f":s{i}": {"N": str(seen[a])} for i, a in enumerate(_RECORD_COUNTS)})
+        idem_put = {
+            "Update": {
+                "TableName": TABLE,
+                "Key": record["key"],
+                "UpdateExpression": "SET tokens_in = :n0, tokens_out = :n1, tokens_cached = :n2, "
+                                    "chat_id = :chat, message_id = :message, updated_at = :now, #ttl = :ttl",
+                "ConditionExpression": (
+                    "tokens_in = :s0 AND tokens_out = :s1 AND tokens_cached = :s2" if seen
+                    else "attribute_not_exists(pk)"
+                ),
+                "ExpressionAttributeNames": {"#ttl": "ttl"},
+                "ExpressionAttributeValues": {
+                    **record_values,
+                    ":chat": {"S": record["chat_id"]},
+                    ":message": {"S": record["message_id"]},
+                    ":now": {"N": str(ts)},
+                    ":ttl": {"N": str(max(record["ttl"], int(ledger_item["ttl"]["N"])))},
+                },
+            }
+        }
+
     tx = [idem_put, ledger_put, _counter_update(est_used)]
     if est_used and est_pk:
         tx.append(
@@ -375,35 +501,58 @@ def _settle(detail: dict):
             # cancelled by a concurrent write or throttling, not by one of our
             # conditions: nothing was read wrong, so let the retry settle it whole
             raise
-        # Two distinct condition failures:
-        #  (a) the idempotency row (or, for a debit older than that row, the
-        #      ledger row) exists → duplicate event (EventBridge at-least-once,
-        #      or a redrive of the queue) — done, nothing is written;
-        #  (b) the matched estimate was concurrently swept/settled → retry once
-        #      WITHOUT the estimate branch (the actual still must land).
-        idem = ddb.get_item(TableName=TABLE, Key=idem_key, ConsistentRead=True).get("Item")
-        settled_key = (
-            {"pk": idem["ledger_pk"], "sk": idem["ledger_sk"]} if idem
-            else {"pk": ledger_item["pk"], "sk": ledger_item["sk"]}
-        )
-        settled = ddb.get_item(TableName=TABLE, Key=settled_key, ConsistentRead=True).get("Item")
-        if idem or settled:
-            log.info(f"duplicate settle skipped for {key}")
-            _metric("DuplicateSettles")
-            if settled and any(settled.get(a) != ledger_item[a] for a in ("tokens_in", "tokens_out")):
-                # same response id (or same key in the same second), other
-                # usage: not a redelivery of what was settled. Still one debit
-                # (the first), but visible to the operator.
-                log.warning(f"duplicate settle for {key} carries different token counts; first debit kept")
-                _metric("DuplicateSettleMismatch")
-            return
-        log.info(f"estimate raced for {key}; settling without estimate consumption")
-        ddb.transact_write_items(TransactItems=[idem_put, ledger_put, _counter_update(False)])
+        if record:
+            # Either the record moved (another event of the message was settled
+            # since the read: the caller reads again) or the matched estimate
+            # was swept or settled (the charge still lands, without it).
+            def _record_moved() -> bool:
+                item = ddb.get_item(TableName=TABLE, Key=record["key"], ConsistentRead=True).get("Item")
+                now = {a: int(item[a]["N"]) for a in _RECORD_COUNTS} if item else None
+                return now != record["seen"]
+
+            if _record_moved():
+                return False
+            if not est_used:
+                raise  # the record stands and there is no estimate: not a condition this code set
+            log.info(f"estimate raced for {key}; settling without estimate consumption")
+            try:
+                ddb.transact_write_items(TransactItems=[idem_put, ledger_put, _counter_update(False)])
+            except ClientError as e2:
+                reasons = [r.get("Code") for r in e2.response.get("CancellationReasons") or []]
+                if "ConditionalCheckFailed" in reasons and _record_moved():
+                    return False
+                raise
+        else:
+            # Two distinct condition failures:
+            #  (a) the idempotency row (or, for a debit older than that row, the
+            #      ledger row) exists → duplicate event (EventBridge at-least-once,
+            #      or a redrive of the queue) — done, nothing is written;
+            #  (b) the matched estimate was concurrently swept/settled → retry once
+            #      WITHOUT the estimate branch (the actual still must land).
+            idem = ddb.get_item(TableName=TABLE, Key=idem_key, ConsistentRead=True).get("Item")
+            settled_key = (
+                {"pk": idem["ledger_pk"], "sk": idem["ledger_sk"]} if idem
+                else {"pk": ledger_item["pk"], "sk": ledger_item["sk"]}
+            )
+            settled = ddb.get_item(TableName=TABLE, Key=settled_key, ConsistentRead=True).get("Item")
+            if idem or settled:
+                log.info(f"duplicate settle skipped for {key}")
+                _metric("DuplicateSettles")
+                if settled and any(settled.get(a) != ledger_item[a] for a in ("tokens_in", "tokens_out")):
+                    # same response id (or same key in the same second), other
+                    # usage: not a redelivery of what was settled. Still one debit
+                    # (the first), but visible to the operator.
+                    log.warning(f"duplicate settle for {key} carries different token counts; first debit kept")
+                    _metric("DuplicateSettleMismatch")
+                return True
+            log.info(f"estimate raced for {key}; settling without estimate consumption")
+            ddb.transact_write_items(TransactItems=[idem_put, ledger_put, _counter_update(False)])
 
     if sub not in CANARY_SUBS:
         _metric("SettledUSD", usd, "None")
         _metric("SettledCalls")
     _threshold_check(sub, window)
+    return True
 
 
 def _resolve_limits(sub: str) -> tuple[float, float]:
