@@ -245,6 +245,9 @@ export class MeteringStack extends cdk.Stack {
         maxBatchingWindow: cdk.Duration.seconds(10),
         retryAttempts: 3,
         bisectBatchOnError: true,
+        // The handler returns the first record whose write failed; Lambda
+        // retries from that record, so the ones before it are not added again.
+        reportBatchItemFailures: true,
         filters: [
           lambda.FilterCriteria.filter({
             eventName: lambda.FilterRule.isEqual('INSERT'),
@@ -380,7 +383,12 @@ export class MeteringStack extends cdk.Stack {
       code: lambda.Code.fromAsset(path.join(__dirname, '..', '..', 'metering', 'reconciler')),
       timeout: cdk.Duration.minutes(5),
       memorySize: 512,
-      environment: { TABLE: this.table.tableName, FLOOR_TOKENS: '100000' },
+      environment: {
+        TABLE: this.table.tableName,
+        FLOOR_TOKENS: '100000',
+        // The Region whose usage the comparison reads: the one the gateway calls.
+        MANTLE_REGION: cdk.Aws.REGION,
+      },
       logRetention: logs.RetentionDays.ONE_MONTH,
     });
     this.table.grantReadData(reconcilerFn);

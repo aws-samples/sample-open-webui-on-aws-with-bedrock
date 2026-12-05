@@ -12,6 +12,10 @@
 //     an alarm on "neither OK nor Failure reported" that treats missing data
 //     as breaching and notifies the alerts topic.
 //
+//  3. A group counter does not get a ledger row twice when a stream batch
+//     fails part-way: the rollup's mapping reports batch item failures.
+//  4. The reconciler is told which Region's billed usage it compares.
+//
 // Credential-free, the same way as `npm run synth:offline`.
 
 import { execFileSync } from 'child_process';
@@ -144,5 +148,33 @@ describe('what the metering stack must not lose', () => {
       .map(([, r]) => r.Properties)
       .filter((rule) => (rule.Targets ?? []).some((t: any) => t.Arn?.['Fn::GetAtt']?.[0] === functions[0][0]));
     expect(schedules.map((rule) => [rule.ScheduleExpression, rule.State])).toEqual([['rate(1 hour)', 'ENABLED']]);
+  });
+
+  // 3. A ledger row is added to its group counter once when a batch fails
+  //    part-way: the mapping takes the handler's first failed record and
+  //    retries from it (metering/rollup/index.py returns batchItemFailures).
+  test('the rollup mapping retries from the first failed record, not the whole batch', () => {
+    const rollup = ofType('AWS::Lambda::Function').filter(
+      ([, r]) => r.Properties.FunctionName === 'open-webui-metering-rollup',
+    );
+    expect(rollup).toHaveLength(1);
+    const mappings = ofType('AWS::Lambda::EventSourceMapping').filter(
+      ([, r]) => r.Properties.FunctionName?.Ref === rollup[0][0],
+    );
+    expect(mappings).toHaveLength(1);
+    const mapping = mappings[0][1].Properties;
+    expect(mapping.FunctionResponseTypes).toEqual(['ReportBatchItemFailures']);
+    // A batch whose invocation ends without an answer is still halved.
+    expect(mapping.BisectBatchOnFunctionError).toBe(true);
+    expect(mapping.MaximumRetryAttempts).toBe(3);
+  });
+
+  // 4. The reconciler is told the Region whose usage it compares.
+  test('the reconciler compares the usage of the stack Region', () => {
+    const reconciler = ofType('AWS::Lambda::Function').filter(
+      ([, r]) => r.Properties.FunctionName === 'open-webui-metering-reconciler',
+    );
+    expect(reconciler).toHaveLength(1);
+    expect(reconciler[0][1].Properties.Environment.Variables.MANTLE_REGION).toEqual({ Ref: 'AWS::Region' });
   });
 });

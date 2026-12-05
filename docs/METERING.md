@@ -456,8 +456,8 @@ until its manifest is cleaned up.
 | Block canary | Real Cognito auth (the canary client's `ADMIN_USER_PASSWORD_AUTH`, signed with the function's role) + real gateway Chat Completions path returns the expected quota 429 | Browser rendering or Responses/Messages blocking UX |
 | Capture canary | Synthetic EventBridge event reaches debit/counter settlement | Open WebUI filter health, real model usage, or estimate matching |
 | Disable seeded filter | Stops new Open WebUI usage events while chat continues | Capture canary failure—the canary bypasses the filter |
-| Nightly reconciliation | Compares D-2 ledger token totals with matching account Cost Explorer usage types above a volume floor | Deployment/project-isolated invoice accuracy |
-| Group stream rollup | Provides a low-cost advisory aggregate | Exactly-once team accounting under stream redelivery |
+| Nightly reconciliation | Compares D-2 ledger token totals with the Cost Explorer usage types the stack's own account was billed in the stack's Region, above a volume floor ([what it compares](#what-the-reconciliation-compares)) | Deployment/project-isolated invoice accuracy: two deployments in one account and Region share the comparison |
+| Group stream rollup | Provides a low-cost advisory aggregate; a batch whose counter write fails part-way is retried from its first failed record, so the rows before it are added once | Exactly-once team accounting under stream redelivery: a write applied but answered with an error, or an invocation that ends without an answer, is added again; a row the function cannot read is logged and left out of the counter |
 
 The CloudWatch dashboard includes degraded checks, but the stack does not create
 a dedicated `DegradedChecks` alarm, and none on `DenyDecisions`. To tell
@@ -482,6 +482,42 @@ A silent alarm goes to
 `ALARM` soon after it is created and stays there until the first runs have
 reported (the canaries run hourly), so expect one notification per canary
 after the deployment that adds it.
+
+### What the reconciliation compares
+
+`ReconciliationDriftPct` is, for day D-2, the difference between the tokens of
+the settled ledger rows and the tokens Cost Explorer reports, as a percentage
+of the billed tokens and without its sign, for each model and for all of them
+(`Model` `ALL`), where at least the volume floor was billed. The
+billed side is every page of one Cost Explorer query, limited to:
+
+- the account the reconciler runs in (the linked account). In an account that
+  pays for others, the usage of the other accounts is left out;
+- the Region of the metering stack, which is the Region the gateway calls
+  as the stacks are wired (a gateway stack given another `mantleRegion` would
+  need the reconciler's `MANTLE_REGION` set to it). Cost Explorer reports a
+  Region for these usage types, so the query filters on it. Usage of the
+  same models in another Region is left out; and
+- the on-demand input and output usage types of the gateway's endpoint that
+  end in `-standard` (`…-mantle-input-tokens-standard`,
+  `…-mantle-output-tokens-standard`). Left out of the billed side: usage
+  routed across Regions globally (`…-tokens-global-standard`) and every
+  other tier suffix with a hyphen, and the cache read and cache write usage
+  types. A model billed only under those has no billed side: its drift is not
+  published, and in the `ALL` figure its ledger tokens count as metered with
+  nothing billed against them.
+
+The comparison is not limited to this deployment. Anything else in the same
+account and Region that calls the same endpoint is billed under the same usage
+types and shows as drift, a second deployment of this sample included. A
+cost-allocation tag would separate them, but it has to be activated in the
+payer account, which a stack cannot do, so the reconciler uses none. Not
+measured: the linked-account filter in an account that belongs to no
+organization.
+
+Before this scope, the query had no account or Region limit and read one page:
+drift recorded then, in a payer account or with the models used in several
+Regions, was measured against more usage than this deployment's.
 
 ## Enable and validate
 
@@ -690,8 +726,14 @@ stack does not delete the metering table (above).
   their token counts differ (`DuplicateSettleMismatch`). Without a response ID,
   two events with the same key and the same token counts are one debit.
 - Missing rates settle at $0 and do not block.
-- Group rollup can double-add after partial stream redelivery.
-- Reconciliation is account-wide and D-2, not an invoice subsystem.
+- Group rollup can double-add when a counter write is applied but answered
+  with an error, or when an invocation ends without an answer (a timeout); a
+  batch whose write fails part-way is retried from its first failed record.
+  A ledger row it cannot read is logged and left out of the group counter.
+- Reconciliation is D-2 and covers the stack's account and Region, not the
+  deployment: it is not an invoice subsystem, and its billed side holds only the
+  `-standard` input and output usage types
+  ([what it compares](#what-the-reconciliation-compares)).
 - Policy expiry is manual.
 - No browser test in this repository proves all-lane quota-error presentation.
 - The base sample's metering-off isolation is implemented through conditional
