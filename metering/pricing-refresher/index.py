@@ -53,10 +53,11 @@ from botocore.auth import SigV4Auth  # noqa: E402
 from botocore.awsrequest import AWSRequest  # noqa: E402
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-for _p in (_HERE, os.path.join(_HERE, "..")):  # Lambda task root / repo tree
+for _p in (_HERE, os.path.join(_HERE, ".."), os.path.join(_HERE, "..", "..", "gateway")):  # Lambda task root / repo tree
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import served_caps  # noqa: E402
 from pricing import identity, offers  # noqa: E402
 from pricing.resolver import UNIT_PER_1M, resolve_rate, unwrap_item  # noqa: E402
 
@@ -68,11 +69,12 @@ REGION = os.environ.get("REGION", "us-east-1")
 # Region whose bedrock-mantle catalog the gateway fronts (may differ from the
 # offer-file/table region). Defaults to REGION when unset.
 MANTLE_REGION = os.environ.get("MANTLE_REGION") or REGION
-# Interceptor Lambda whose MODEL_CAPS env var carries the SERVED lane lists
-# (wired by CDK). Absent ⇒ metering deployed without the model refresher; the
-# coverage join then falls back to the packaged capability matrix (§8).
-INTERCEPTOR_FUNCTION_NAME = os.environ.get("INTERCEPTOR_FUNCTION_NAME", "").strip()
-# Lanes, mirroring gateway/refresher/index.py::LANES and the interceptor's CAPS.
+# "on" where the scheduled model refresher is deployed (wired by CDK, the same
+# value the metering interceptor gets): the SERVED lane lists are then the
+# refresher's row of this table. Anything else ⇒ the coverage join uses the
+# packaged capability matrix (§8), as the interceptor does.
+CAPS_ROW = os.environ.get("MODEL_CAPS_ROW", "off")
+# Lanes, mirroring gateway/served_caps.py::LANES.
 LANES = ("chat_completions", "responses", "messages")
 # Precedence order for first-wins leaf merges: the marketplace file publishes
 # per-1M natively and carries the modern Anthropic grid; the mantle/legacy and
@@ -89,7 +91,6 @@ CLASS_AMBIGUOUS = "ambiguous"
 
 ddb = boto3.client("dynamodb")
 cw = boto3.client("cloudwatch")
-_lambda = boto3.client("lambda")
 # The bedrock client resolves auth at construction (bearer-token support), so
 # build it lazily to keep module import free of credential lookups (tests).
 _bedrock = None
@@ -516,9 +517,8 @@ def _mantle_catalog() -> list:
 def _bundled_caps() -> dict:
     """Capability matrix packaged beside the handler (config/model-capabilities.json).
 
-    This is the SAME source of truth the interceptor falls back to when its
-    MODEL_CAPS env var is unset (gateway/metering-interceptor reads
-    os.environ["MODEL_CAPS"] else _bundled("model-capabilities.json")). Staged
+    This is the SAME file the metering interceptor packages and serves when
+    the model refresher's row does not apply (gateway/served_caps.py). Staged
     into this Lambda's asset by CDK; resolvable in the task root or repo tree.
     """
     for cand in (
@@ -534,25 +534,24 @@ def _bundled_caps() -> dict:
 
 
 def _served_caps() -> dict:
-    """The SERVED lane→[model ids] map (contract §8).
+    """The SERVED lane→[model ids] map (contract §8), by the one rule of
+    gateway/served_caps.py that the interceptor's listing follows.
 
-    Primary: read the interceptor Lambda's MODEL_CAPS env var via
-    lambda:GetFunctionConfiguration (same parse as
-    gateway/refresher/index.py::_current_caps). Fallback (env var unset ⇒
-    metering deployed without the model refresher): the packaged capability
-    matrix the interceptor itself falls back to. Coverage must work in BOTH
-    enableModelRefresh states, so any failure degrades to the bundled file.
+    MODEL_CAPS_ROW=on (the scheduled model refresher is deployed): the
+    refresher's row of the metering table when it holds a valid list,
+    otherwise the packaged capability matrix. Anything else: the packaged
+    matrix, and no read. Coverage must work in BOTH enableModelRefresh states
+    and must not fail the refresh, so a failed read degrades to the packaged
+    matrix.
     """
-    if INTERCEPTOR_FUNCTION_NAME:
+    item = None
+    if CAPS_ROW == served_caps.SWITCH_ON:
         try:
-            cfg = _lambda.get_function_configuration(FunctionName=INTERCEPTOR_FUNCTION_NAME)
-            raw = (cfg.get("Environment", {}).get("Variables", {}) or {}).get("MODEL_CAPS")
-            if raw:
-                return json.loads(raw)
-            log.info("interceptor MODEL_CAPS env unset; using packaged capability matrix")
+            item = ddb.get_item(TableName=TABLE, Key=served_caps.ROW_KEY).get("Item")
         except Exception as e:  # noqa: BLE001 — coverage must not fail the refresh
-            log.warning(f"served MODEL_CAPS read failed ({e}); using packaged matrix")
-    return _bundled_caps()
+            log.warning(f"served capability row read failed ({e}); using packaged matrix")
+    caps, _source = served_caps.served(CAPS_ROW, item, _bundled_caps())
+    return caps
 
 
 def _lanes_by_model(caps: dict) -> dict:
@@ -637,7 +636,7 @@ def _build_coverage(resolved: dict, keys_by_canonical: dict, caps: dict,
                     cp_models: list | None = None) -> dict:
     """Coverage item (contract §2): per-model listed/available/priced + counts.
 
-    Universe = union(served MODEL_CAPS models, catalog-available models). The
+    Universe = union(served capability-list models, catalog-available models). The
     resolver prices each via its exact catalog key (parse_model_ref strips any
     routing scope). reason: ok | no-pricing-row | null-rates | stale-caps.
 

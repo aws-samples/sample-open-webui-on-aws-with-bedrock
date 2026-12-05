@@ -440,7 +440,7 @@ Rate precedence is:
 
 The scheduled/on-demand refresher reads three regional AWS Price List offer
 files, Bedrock control-plane model metadata, the Mantle catalog, the served
-capability snapshot, and operator aliases. It writes model-keyed rates,
+capability list, and operator aliases. It writes model-keyed rates,
 unmatched-review rows, refresh metadata, and `PRICING#_COVERAGE`.
 
 A new deployment does not synchronously seed the pricing catalog. After the
@@ -471,6 +471,150 @@ The coverage item joins:
 
 It does not invoke every model. A Mantle-catalog fetch failure writes partial
 coverage with an error; inspect refresh health as well as the unpriced gauge.
+
+"Lane membership served by the interceptor" is the same list the interceptor
+answers `GET /v1/models` from, found by the same rule (next section). If the
+row cannot be read during a pricing refresh, that refresh joins against the
+packaged snapshot and logs a warning.
+
+## The model list with the scheduled refresher
+
+This section applies when the module is deployed together with the scheduled
+model refresher (`ENABLE_MODEL_REFRESH=true`, see the
+[gateway guide](GATEWAY_INTEGRATION_GUIDE.md#scheduled-refresh)). Without that
+refresher the interceptor serves the snapshot in its package
+(`config/model-capabilities.json` as of the deployment) and reads nothing else.
+
+### Where the list is
+
+The refresher writes one row of the metering table:
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `pk`, `sk` | S | `CONFIG#MODEL_CAPS`, `CURRENT` |
+| `caps` | S | JSON: `{"chat_completions": [...], "responses": [...], "messages": [...]}` |
+| `rev` | N | 1 on the first write, one more on each later write |
+| `updated_at` | N | Epoch seconds of the write |
+| `previous` | S | JSON of the list that write replaced; on the first write, the packaged snapshot |
+| `hold` | BOOL | Set by an operator: the refresher writes nothing while it is there with any value but `false` |
+
+One rule decides what is served, and the interceptor's listing, the refresher's
+comparison and the pricing coverage join all use it
+([`gateway/served_caps.py`](../gateway/served_caps.py)):
+
+- the row's `caps`, when the refresher is deployed and `caps` is valid: three
+  lanes, each a list of model ids, with at least one chat model;
+- otherwise the packaged snapshot. That covers no row, a row without `caps`,
+  and a `caps` that is not valid.
+
+The refresher has no permission on the interceptor function. Of the table it
+may read and write the `CONFIG#MODEL_CAPS` partition, which holds this row and
+nothing else, so the interceptor's code and
+configuration change only by a deployment, behind the canary. The list is not
+in the interceptor's environment; a `MODEL_CAPS` variable there is not read.
+
+Each interceptor container reads the row at most once a minute, so a write, a
+hold or a deletion is served everywhere about a minute later. A read that fails
+is not retried within that minute and never fails the listing: the container
+keeps the last list it read, or the packaged snapshot if it has read none, and
+counts `ModelCapsFallback` (namespace `Metering`, dimension `Reason` =
+`read_failed`). A `caps` that is not valid counts the same metric with
+`Reason` = `malformed`. Neither has an alarm; add one if the list matters to
+you more than the snapshot's age.
+
+### A list change has no canary
+
+The CodeDeploy canary covers interceptor code and configuration. A new list is
+data, and is served by every container within about a minute of the write.
+What stands in for a canary:
+
+- the refresher writes only a list the rule above serves;
+- the collapse guard refuses a run in which a populated lane loses more than
+  half its models, compared with what is served (the packaged snapshot when
+  there is no valid row);
+- the write is conditional on the row having the `rev` the run read and no
+  `hold`, so it never overwrites a hold, a deletion or another run's write
+  made during the run (a `caps` edited by hand without `hold` is not seen:
+  set `hold` with it); and
+- every write keeps the list it replaced in `previous`.
+
+Every refusal is published to the `ModelRefreshTopicArn` topic. Subscribe to
+it: it is also where a held row is reported, on every run.
+
+The guard has one case with no automatic way out: the packaged snapshot was
+probed in another Region or account, or a lane has lost more than half its
+models for good, and there is no valid row. Every run is then refused and the
+snapshot stays served. Probe again
+(`scripts/probe-model-capabilities.py`, see the
+[gateway guide](GATEWAY_INTEGRATION_GUIDE.md#manual-snapshot-refresh)), commit
+`config/model-capabilities.json` and deploy; the notification says the same.
+
+### Read, put back, hold, release
+
+`TABLE` is the metering table (`open-webui-metering`, with the environment
+prefix if the deployment has one). `hold` is a reserved word in DynamoDB
+expressions, hence `#h`.
+
+```bash
+KEY='{"pk":{"S":"CONFIG#MODEL_CAPS"},"sk":{"S":"CURRENT"}}'
+
+# What is in the row (nothing printed: no row, the packaged snapshot is served).
+aws dynamodb get-item --table-name "$TABLE" --key "$KEY" --consistent-read
+
+# Serve the list from before the last write again, and keep it.
+aws dynamodb update-item --table-name "$TABLE" --key "$KEY" \
+  --update-expression 'SET caps = previous, #h = :t' \
+  --condition-expression 'attribute_exists(previous)' \
+  --expression-attribute-names '{"#h":"hold"}' \
+  --expression-attribute-values '{":t":{"BOOL":true}}'
+
+# Serve the packaged snapshot again, and keep it.
+aws dynamodb update-item --table-name "$TABLE" --key "$KEY" \
+  --update-expression 'SET #h = :t REMOVE caps' \
+  --expression-attribute-names '{"#h":"hold"}' \
+  --expression-attribute-values '{":t":{"BOOL":true}}'
+
+# Release: the next run compares with what is served and may write.
+aws dynamodb update-item --table-name "$TABLE" --key "$KEY" \
+  --update-expression 'REMOVE #h' --expression-attribute-names '{"#h":"hold"}'
+
+# Start over from the packaged snapshot: no row, no hold.
+aws dynamodb delete-item --table-name "$TABLE" --key "$KEY"
+```
+
+`previous` holds one list. After `SET caps = previous` the row's `caps` and
+`previous` are equal until the next write; to go further back, use the table's
+point-in-time recovery or write `caps` by hand (and set `hold`, or the next run
+replaces it). While `hold` is set the refresher still probes, still refreshes
+the connector target, and publishes "list HELD by an operator" with the diff it
+did not apply on every run, so a hold is not forgotten.
+
+### After an upgrade, and when the refresher is turned off and on
+
+- **Upgrading a deployment that had both the module and the refresher.** Until
+  the refresher's next run the served list is the packaged snapshot, not the
+  list the earlier refresher had last written to the function. Invoke the
+  refresher once after the deployment (the function of the gateway stack
+  whose name contains `ModelRefresher`, with an empty event; find it with
+  `aws lambda list-functions --query "Functions[?contains(FunctionName, 'ModelRefresher')].FunctionName"`)
+  instead of waiting for the schedule, or accept the snapshot for that time. The interceptor's new version goes
+  through the canary like any deployment; during it, the new version serves
+  the snapshot and then the row, and the old version serves what it served.
+- **The gateway stack is updated before the metering stack.** A run of the
+  refresher before the table exists publishes "LIST READ FAILED" and writes
+  nothing; the next run after the metering stack is deployed writes the row.
+- **Turning the refresher off** (a deployment without `ENABLE_MODEL_REFRESH`)
+  makes the interceptor and the coverage join stop reading the row: the
+  packaged snapshot is served. The row stays in the table.
+- **Turning it on again** serves that row again until the next run. If the row
+  is old and you do not want it served for that time, delete it before the
+  deployment. If the next run's collapse guard trips against it (the old list
+  has more than twice the models the Region now answers for a lane), the row
+  stays and the notification says so: delete the row, and the following run
+  compares with the packaged snapshot.
+- **Rolling back to a version from before this row** leaves the row unread.
+  That version's interceptor serves the list of its own environment or
+  package, as it did.
 
 ## Team attribution
 

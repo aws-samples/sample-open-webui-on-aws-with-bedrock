@@ -25,7 +25,7 @@ def _load_refresher():
         "AWS_DEFAULT_REGION": "us-east-1",
     })
     os.environ.pop("AWS_PROFILE", None)
-    os.environ.pop("INTERCEPTOR_FUNCTION_NAME", None)
+    os.environ.pop("MODEL_CAPS_ROW", None)
     spec = importlib.util.spec_from_file_location(
         "pricing_refresher_um", HERE.parent / "pricing-refresher" / "index.py")
     mod = importlib.util.module_from_spec(spec)

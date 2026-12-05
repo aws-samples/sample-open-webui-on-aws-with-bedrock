@@ -7,7 +7,9 @@ Superset of gateway/interceptor/index.py (the base sample's models filter),
 installed on the gateway ONLY when the metering module is enabled. Behavior
 per request (docs/METERING.md, "Enforcement contract"):
 
-  GET …/models            → capability-filtered synthetic list (unchanged)
+  GET …/models            → capability-filtered synthetic list (the same
+                            answer as the base filter; the list is the
+                            packaged file or the model refresher's row)
   POST inference paths    → 1. verify the caller's JWT (JWKS, refresh-on-kid)
                             2. read the user's counter and policy (one
                                consistent BatchGetItem)
@@ -62,18 +64,24 @@ log = logging.getLogger()
 log.setLevel(logging.INFO)
 
 import boto3
+from botocore.config import Config
 
 # ── Config ──────────────────────────────────────────────────────────────────
-# Large config (capability matrix) ships as a JSON file bundled into this
-# Lambda's asset by the CDK gateway stack — the 4 KB env-var ceiling can't
-# hold it. Env vars override for tests. Pricing comes from the DynamoDB
-# catalog through the shared resolver staged in ./pricing/ (design D6), so
-# the admission estimate and the settle path price identically (Req 8.4).
+# The capability matrix ships as a JSON file bundled into this Lambda's asset
+# by the CDK gateway stack, and is never read from the environment: a
+# MODEL_CAPS variable that an earlier model refresher left on the function
+# does nothing here. Where the model refresher is deployed
+# (MODEL_CAPS_ROW=on) the served list is a row of the metering table, by the
+# one rule of served_caps.py (staged beside this file). Pricing comes from the
+# DynamoDB catalog through the shared resolver staged in ./pricing/ (design
+# D6), so the admission estimate and the settle path price identically
+# (Req 8.4).
 _HERE = os.path.dirname(os.path.abspath(__file__))
-for _p in (_HERE, os.path.join(_HERE, "..", "..", "metering")):  # task root / repo tree
+for _p in (_HERE, os.path.join(_HERE, "..", "..", "metering"), os.path.join(_HERE, "..")):  # task root / repo tree
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import served_caps  # noqa: E402
 from pricing.identity import parse_model_ref  # noqa: E402
 from pricing.resolver import resolve_rate, unwrap_item  # noqa: E402
 
@@ -88,14 +96,25 @@ except ImportError:  # pragma: no cover — pre-D10 pricing package
 
 
 def _bundled(name: str) -> dict:
-    try:
-        with open(os.path.join(_HERE, name)) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    """A JSON file packaged beside the handler (task root), or the repo's
+    config/ directory when the module runs from the source tree."""
+    for cand in (os.path.join(_HERE, name), os.path.join(_HERE, "..", "..", "config", name)):
+        try:
+            with open(cand) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            continue
+    return {}
 
 
-CAPS = json.loads(os.environ["MODEL_CAPS"]) if os.environ.get("MODEL_CAPS") else _bundled("model-capabilities.json")
+BUNDLED_CAPS = _bundled("model-capabilities.json")
+# "on" where the scheduled model refresher is deployed: the listing then reads
+# the refresher's row. Anything else: the packaged file, and no read.
+CAPS_ROW = os.environ.get("MODEL_CAPS_ROW", "off")
+# One answer of the row read, a failed one included, is kept this long per
+# container: a slow or failing store costs one listing call per period its
+# timeout, not every call.
+CAPS_CACHE_TTL = 60
 TARGET_PREFIX = os.environ.get("TARGET_PREFIX", "bedrock/")
 DEFAULT_FLAVOR = "chat_completions"
 
@@ -132,6 +151,15 @@ ADMIT_BACKOFF_S = 0.02
 ADMIT_BACKOFF_MAX_S = 0.25
 
 ddb = boto3.client("dynamodb") if TABLE else None
+# The row read of the models listing has its own client: one try, a second to
+# connect and a second to answer, so that a slow store cannot use up the
+# function's 10 seconds on a path that has the packaged file to fall back on.
+caps_ddb = boto3.client("dynamodb", config=Config(
+    connect_timeout=1, read_timeout=1, retries={"total_max_attempts": 1},
+)) if TABLE and CAPS_ROW == served_caps.SWITCH_ON else None
+# {"at": time of the last read, "caps": what it settled on, "good": the list
+# of the last read that succeeded}
+_caps_cache: dict = {"at": 0.0, "caps": None, "good": None}
 cw = boto3.client("cloudwatch")
 
 # ── JWKS cache (refresh on unknown kid) ─────────────────────────────────────
@@ -347,11 +375,46 @@ def _quota_error(reset_hint: str):
     }
 
 
-# ── models listing (unchanged behavior from the base interceptor) ───────────
+# ── models listing (the base interceptor's answer; the list by served_caps) ──
+
+def _served_caps() -> dict:
+    """The capability list this request is answered from (served_caps.py).
+
+    Switch off: the packaged file, no read. Switch on: the refresher's row
+    when it holds a valid list, otherwise the packaged file; read at most once
+    per CAPS_CACHE_TTL per container. A row that is absent, or that an
+    operator left without `caps`, is the packaged file and is not an error.
+    A row whose `caps` is not valid is the packaged file too, counted
+    (ModelCapsFallback, Reason=malformed). A read that fails keeps the list of
+    the last read that succeeded in this container, or the packaged file when
+    there was none, counted (Reason=read_failed) and cached like a good read.
+    Never an empty answer because of the store, and never a refusal."""
+    if caps_ddb is None:
+        return served_caps.bundled_lanes(BUNDLED_CAPS)
+    now = time.time()
+    if _caps_cache["caps"] is not None and now - _caps_cache["at"] < CAPS_CACHE_TTL:
+        return _caps_cache["caps"]
+    try:
+        item = caps_ddb.get_item(TableName=TABLE, Key=served_caps.ROW_KEY).get("Item")
+    except Exception as e:  # noqa: BLE001 — the listing never fails on the store
+        log.warning(f"model capability row read failed ({e}); serving the last list read or the packaged file")
+        _metric("ModelCapsFallback", dims={"Reason": "read_failed"})
+        caps = _caps_cache["good"] or served_caps.bundled_lanes(BUNDLED_CAPS)
+    else:
+        caps, _source = served_caps.served(CAPS_ROW, item, BUNDLED_CAPS)
+        if served_caps.row_state(item) == served_caps.MALFORMED:
+            log.warning("model capability row holds no valid list; serving the packaged file")
+            _metric("ModelCapsFallback", dims={"Reason": "malformed"})
+        _caps_cache["good"] = caps
+    _caps_cache["at"] = now
+    _caps_cache["caps"] = caps
+    return caps
+
 
 def _models_response(headers: dict):
     flavor = headers.get("x-models-flavor", DEFAULT_FLAVOR)
-    allow = CAPS.get(flavor, CAPS.get(DEFAULT_FLAVOR, []))
+    caps = _served_caps()
+    allow = caps.get(flavor, caps.get(DEFAULT_FLAVOR, []))
     body = {
         "object": "list",
         "data": [

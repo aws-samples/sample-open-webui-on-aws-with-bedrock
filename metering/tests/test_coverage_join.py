@@ -3,8 +3,8 @@
 """Coverage-join tests (contract §2, §3, §8; design D1/D2/D3).
 
 The refresher's gateway↔pricing coverage join: universe = union(served
-MODEL_CAPS, live catalog); per-model listed/available/priced + counts; the
-UnpricedGatewayModels metric; and the MODEL_CAPS fallback when the model
+capability list, live catalog); per-model listed/available/priced + counts;
+the UnpricedGatewayModels metric; and the packaged matrix when the model
 refresher is disabled. Offline — every AWS seam is stubbed.
 
 Run: uv run --no-project --with pytest --with boto3 pytest metering/tests/ -q
@@ -27,7 +27,7 @@ def _load_refresher():
         "AWS_DEFAULT_REGION": "us-east-1",
     })
     os.environ.pop("AWS_PROFILE", None)
-    os.environ.pop("INTERCEPTOR_FUNCTION_NAME", None)
+    os.environ.pop("MODEL_CAPS_ROW", None)
     spec = importlib.util.spec_from_file_location(
         "pricing_refresher_cov", HERE.parent / "pricing-refresher" / "index.py")
     mod = importlib.util.module_from_spec(spec)
@@ -141,57 +141,31 @@ def test_gpt56_publishing_gap_regression_drives_unpriced_gateway_models():
     assert emitted["UnpricedGatewayModels"] >= 1
 
 
-# ── MODEL_CAPS fallback (contract §8): works in BOTH enableModelRefresh states ─
+# ── served list (contract §8): works in BOTH enableModelRefresh states ───────
+# What _served_caps answers for each row of the metering table is held in
+# test_served_caps.py, beside the interceptor and the model refresher.
 
-def test_served_caps_reads_interceptor_env_when_present():
+def test_served_caps_is_the_packaged_matrix_and_no_read_when_the_switch_is_off():
     mod = _load_refresher()
-    mod.INTERCEPTOR_FUNCTION_NAME = "interceptor-fn"
-    served = {"chat_completions": ["a.m1"], "responses": [], "messages": []}
+    assert mod.CAPS_ROW == "off"
+    mod._bundled_caps = lambda: {"_comment": "x", "chat_completions": ["a.bundled"]}
 
-    class FakeLambda:
-        def get_function_configuration(self, FunctionName=None):
-            assert FunctionName == "interceptor-fn"
-            return {"Environment": {"Variables": {"MODEL_CAPS": json.dumps(served)}}}
+    reads = []
 
-    mod._lambda = FakeLambda()
-    assert mod._served_caps() == served
+    class Counted:
+        def get_item(self, **kwargs):
+            reads.append(kwargs)
+            return {}
+
+    mod.ddb = Counted()
+    assert mod._served_caps() == {"chat_completions": ["a.bundled"], "responses": [], "messages": []}
+    # The row is not read where the model refresher is not deployed.
+    assert reads == []
 
 
-def test_served_caps_falls_back_to_bundled_when_env_unset():
-    """Model refresher disabled ⇒ interceptor MODEL_CAPS env is unset; the join
-    falls back to the packaged capability matrix the interceptor itself uses."""
+def test_the_refresher_has_no_lambda_client_and_no_interceptor_setting():
     mod = _load_refresher()
-    mod.INTERCEPTOR_FUNCTION_NAME = "interceptor-fn"
-    bundled = {"chat_completions": ["a.bundled"], "responses": [], "messages": []}
-    mod._bundled_caps = lambda: bundled
-
-    class FakeLambda:
-        def get_function_configuration(self, FunctionName=None):
-            return {"Environment": {"Variables": {}}}  # MODEL_CAPS absent
-
-    mod._lambda = FakeLambda()
-    assert mod._served_caps() == bundled
-
-
-def test_served_caps_falls_back_to_bundled_when_no_interceptor_configured():
-    mod = _load_refresher()
-    mod.INTERCEPTOR_FUNCTION_NAME = ""
-    bundled = {"chat_completions": ["a.bundled"]}
-    mod._bundled_caps = lambda: bundled
-    assert mod._served_caps() == bundled
-
-
-def test_served_caps_degrades_to_bundled_on_lambda_error():
-    mod = _load_refresher()
-    mod.INTERCEPTOR_FUNCTION_NAME = "interceptor-fn"
-    mod._bundled_caps = lambda: {"messages": ["a.bundled"]}
-
-    class BoomLambda:
-        def get_function_configuration(self, FunctionName=None):
-            raise RuntimeError("access denied")
-
-    mod._lambda = BoomLambda()
-    assert mod._served_caps() == {"messages": ["a.bundled"]}
+    assert not hasattr(mod, "_lambda") and not hasattr(mod, "INTERCEPTOR_FUNCTION_NAME")
 
 
 # ── catalog fetch failure → partial coverage with error, metrics still emit ───

@@ -38,12 +38,6 @@ export interface MeteringStackProps extends cdk.StackProps {
   gatewayId: string;
   /** Gateway inference base URL (…/inference), for the canaries. */
   gatewayInferenceUrl: string;
-  /**
-   * The gateway's metering interceptor Lambda (only present when metering is
-   * on). The pricing refresher reads its MODEL_CAPS env var
-   * (lambda:GetFunctionConfiguration) for the gateway↔pricing coverage join.
-   */
-  interceptorFunction?: lambda.Function;
   /** Managed Login domain host (…amazoncognito.com), for the console's OIDC flow. */
   userPoolDomainName: string;
   /** Resource-name prefix (e.g. "dev", "prod"). Empty for the default single-env deploy. */
@@ -423,14 +417,25 @@ export class MeteringStack extends cdk.Stack {
     //    touched by a refresh.
     const refresherStagingDir = stageWithPricing(
       'metering-pricing-refresher-', path.join(__dirname, '..', '..', 'metering', 'pricing-refresher'));
-    // The coverage join falls back to the packaged capability matrix when the
-    // interceptor's MODEL_CAPS env var is unset (model refresher disabled) —
-    // the SAME file the interceptor itself falls back to (contract §8). Stage
-    // it beside the handler so the fallback resolves in the Lambda task root.
+    // The coverage join reads the capability list the gateway serves by the
+    // rule the interceptor itself follows (gateway/served_caps.py, contract
+    // §8): the model refresher's row of this table where that refresher is
+    // deployed and the row holds a valid list, otherwise the packaged
+    // capability matrix. Stage the rule and the matrix beside the handler so
+    // both resolve in the Lambda task root.
     fs.copyFileSync(
       path.join(__dirname, '..', '..', 'config', 'model-capabilities.json'),
       path.join(refresherStagingDir, 'model-capabilities.json'),
     );
+    fs.copyFileSync(
+      path.join(__dirname, '..', '..', 'gateway', 'served_caps.py'),
+      path.join(refresherStagingDir, 'served_caps.py'),
+    );
+    // The same context flag, and so the same value, as the interceptor's
+    // MODEL_CAPS_ROW in the gateway stack (infra/test/model-caps-row.test.ts).
+    const modelRefreshEnabled =
+      this.node.tryGetContext('enableModelRefresh') === true ||
+      this.node.tryGetContext('enableModelRefresh') === 'true';
     const pricingRefresherFn = new lambda.Function(this, 'PricingRefresherFn', {
       functionName: `${envPrefix}open-webui-metering-pricing-refresher`,
       runtime: lambda.Runtime.PYTHON_3_12,
@@ -441,14 +446,13 @@ export class MeteringStack extends cdk.Stack {
       environment: {
         TABLE: this.table.tableName,
         REGION: cdk.Aws.REGION,
-        // Coverage join (D1/D2): the mantle catalog region and the interceptor
-        // whose served MODEL_CAPS the join reads. INTERCEPTOR_FUNCTION_NAME is
-        // set only when the gateway created the metering interceptor; absent ⇒
-        // the join uses the packaged capability matrix (contract §8).
+        // Coverage join (D1/D2): the mantle catalog region, and whether the
+        // served capability list is the model refresher's row of this table
+        // ('on') or the packaged matrix alone ('off', no read of the row).
+        // The row is read under the table grant below; the join needs nothing
+        // of the interceptor function.
         MANTLE_REGION: cdk.Aws.REGION,
-        ...(props.interceptorFunction
-          ? { INTERCEPTOR_FUNCTION_NAME: props.interceptorFunction.functionName }
-          : {}),
+        MODEL_CAPS_ROW: modelRefreshEnabled ? 'on' : 'off',
       },
       logRetention: logs.RetentionDays.ONE_MONTH,
     });
@@ -468,17 +472,6 @@ export class MeteringStack extends cdk.Stack {
       actions: ['bedrock-mantle:*'],
       resources: ['*'],
     }));
-    // Coverage join: read the served MODEL_CAPS off the interceptor Lambda's
-    // configuration (only when the interceptor exists — metering on).
-    if (props.interceptorFunction) {
-      pricingRefresherFn.addToRolePolicy(new iam.PolicyStatement({
-        actions: ['lambda:GetFunctionConfiguration'],
-        resources: [
-          props.interceptorFunction.functionArn,
-          `${props.interceptorFunction.functionArn}:*`,
-        ],
-      }));
-    }
     // The admin API starts a refresh asynchronously (POST /pricing/refresh
     // answers 202), and the schedule below invokes the same way. Lambda would
     // run a failed asynchronous invocation twice more; a refresh is one run

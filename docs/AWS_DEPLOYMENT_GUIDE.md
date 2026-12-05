@@ -152,7 +152,9 @@ itself. A custom registry has different provenance. Read the
 - **Consumption governance:** add `--metering` to every deploy that should
   wire the module.
 - **Scheduled model refresh:** set `ENABLE_MODEL_REFRESH=true` in `.env` and,
-  optionally, `MODEL_REFRESH_RATE_HOURS=24`.
+  optionally, `MODEL_REFRESH_RATE_HOURS=24`. With `--metering`, read
+  [the model list with the scheduled refresher](METERING.md#the-model-list-with-the-scheduled-refresher)
+  before the first deployment that has both, and after an upgrade.
 - **Custom domain:** pass `--domain` and an ACM certificate ARN from
   `us-east-1` with `--cert-arn`. DNS remains your responsibility.
 - **Task sizing:** use `--cpu` and `--memory` or their `.env` values.
