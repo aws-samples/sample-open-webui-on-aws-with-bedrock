@@ -7,7 +7,7 @@
 // - local image existence, alt text, ignore status, type, and size
 // - quoted repository paths in inline code
 // - canonical diagram ownership and source-hash stamps
-// - accidental deployment identifiers in current public guidance/assets
+// - accidental deployment identifiers in every tracked file (identifier-scan.mjs)
 
 import { createHash } from 'node:crypto';
 import {
@@ -20,6 +20,7 @@ import {
 import { dirname, extname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { scanTrackedFiles } from './identifier-scan.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const errors = [];
@@ -328,28 +329,15 @@ for (const asset of ['metering-flow-light.svg', 'metering-flow-dark.svg']) {
   }
 }
 
-const tracked = spawnSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' });
-if (tracked.status !== 0) {
-  errors.push('unable to enumerate tracked files for public-identifier scan');
-}
-const publicTextPaths = (tracked.stdout ?? '')
-  .split('\0')
-  .filter(Boolean)
-  .filter((path) => path === '.env.example' || /(?:\.md|\.mmd|\.svg)$/i.test(path));
-const publicTrackedText = publicTextPaths
-  .map((path) => `${path}\n${readFileSync(resolve(root, path), 'utf8')}`)
-  .join('\n');
-const identifierPatterns = [
-  ['AWS account ID in an ARN/account field', /(?:arn:aws[^:\s]*:[^:\s]*:[^:\s]*:|account(?:\s+id)?\s*[:=]?\s*)(?!000000000000)\d{12}\b/gi],
-  ['CloudFront deployment hostname', /\b[a-z0-9]{10,}\.cloudfront\.net\b/gi],
-  ['API Gateway deployment hostname', /\b[a-z0-9]{8,}\.execute-api\.[a-z0-9-]+\.amazonaws\.com\b/gi],
-  ['Cognito user-pool ID', /\b(?:af|ap|ca|eu|il|me|mx|sa|us)-[a-z]+-\d_[A-Za-z0-9]+\b/g],
-];
-for (const [label, regex] of identifierPatterns) {
-  const matches = [...publicTrackedText.matchAll(regex)]
-    .map((match) => match[0])
-    .filter((match) => !/(?:X{4,}|REDACTED|TEST_ACCOUNT_ID)/i.test(match));
-  if (matches.length) errors.push(`tracked public docs/assets contain ${label}: ${[...new Set(matches)].join(', ')}`);
+let scannedFiles = 0;
+try {
+  const scan = scanTrackedFiles(root);
+  scannedFiles = scan.files;
+  for (const { path, line, label, match } of scan.findings) {
+    errors.push(`${path}:${line}: tracked file contains ${label}: ${match}`);
+  }
+} catch (error) {
+  errors.push(`public-identifier scan did not run: ${error.message}`);
 }
 
 if (errors.length) {
@@ -359,5 +347,5 @@ if (errors.length) {
 }
 
 console.log(
-  `docs-integrity: OK (${markdownFiles().length} Markdown files, ${checkedLinks.size} local references, ${checkedImages.size} local assets)`,
+  `docs-integrity: OK (${markdownFiles().length} Markdown files, ${checkedLinks.size} local references, ${checkedImages.size} local assets, ${scannedFiles} tracked files scanned for identifiers)`,
 );
