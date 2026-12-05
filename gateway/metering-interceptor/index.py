@@ -9,23 +9,32 @@ per request (docs/METERING.md, "Enforcement contract"):
 
   GET …/models            → capability-filtered synthetic list (unchanged)
   POST inference paths    → 1. verify the caller's JWT (JWKS, refresh-on-kid)
-                            2. read quota + RPM state (DynamoDB, ~3-5 ms)
-                            3. over hard limit / RPM exhausted → 429 short-circuit
-                            4. else: clamp per-lane max tokens, force
+                            2. read the user's counter and policy (one
+                               consistent BatchGetItem)
+                            3. admit and reserve in one transaction: the
+                               estimate row, the counter (only while it is
+                               under the hard limit) and the RPM bucket (only
+                               while it is under the rate) are written
+                               together or not at all
+                            4. not admitted → 429 short-circuit
+                            5. else: clamp per-lane max tokens, force
                                stream_options.include_usage (chat lane), inject
-                               the per-team attribution header, write the
-                               admission floor-debit estimate, forward
+                               the per-team attribution header, forward
   anything else           → passthrough
+
+The lane (chat completions, responses, messages) is read from the path once,
+by _lane; every later choice uses that lane, never the path.
 
 Failure posture, by mode (docs/METERING.md, "Assurance and failure posture"):
 
   ENFORCE   An inference request is forwarded only once it has been metered:
             a locally verified subject, a table, a JSON-object body and a
-            quota read. One that cannot be metered is refused, each cause with
-            its own `Reason` on Metering/DenyDecisions (REFUSALS below). The
-            one exception is a quota-store read that fails: it is forwarded
-            within a bounded grace budget (GRACE_REQUESTS per subject, per
-            container, per 5 minutes) and refused after it. Anything unhandled
+            written estimate. One that cannot be metered is refused, each
+            cause with its own `Reason` on Metering/DenyDecisions (REFUSALS
+            below). The one exception is a quota store that fails, on the read
+            or on the admission write: the request is forwarded within a
+            bounded grace budget (GRACE_REQUESTS per subject, per container,
+            per 5 minutes) and refused after it. Anything unhandled
             is refused with one fixed opaque body: the platform's own answer
             to an exception carries a stack trace (spike S7), so nothing is
             allowed to reach it.
@@ -37,10 +46,13 @@ The models listing and non-inference paths are the same in both modes.
 """
 
 import base64
+import decimal
 import hashlib
 import json
 import logging
 import os
+import random
+import string
 import sys
 import time
 import urllib.parse
@@ -109,7 +121,15 @@ EST_INPUT_DIVISOR = 4
 # The default is the shared pricing-package TTL (D10); env var overrides it.
 PRICING_CACHE_TTL = int(os.environ.get("PRICING_CACHE_TTL", str(_SHARED_PRICING_TTL)))
 
-INFERENCE_SUFFIXES = ("/chat/completions", "/responses", "/messages")
+# The three metered lanes, as the EST row's `lane` names them.
+LANES = ("chat/completions", "responses", "messages")
+# Tries of the admission transaction for one request: the first, and one more
+# each time another write to the same counter got in between. Before a try
+# that follows a transaction conflict it waits a random time up to
+# ADMIT_BACKOFF_S, doubled each time, never more than ADMIT_BACKOFF_MAX_S.
+ADMIT_ATTEMPTS = 8
+ADMIT_BACKOFF_S = 0.02
+ADMIT_BACKOFF_MAX_S = 0.25
 
 ddb = boto3.client("dynamodb") if TABLE else None
 cw = boto3.client("cloudwatch")
@@ -117,8 +137,9 @@ cw = boto3.client("cloudwatch")
 # ── JWKS cache (refresh on unknown kid) ─────────────────────────────────────
 _jwks: dict = {"keys": {}, "fetched": 0.0}
 # per-container degradation grace tally {sub: count}, reset every 5 minutes —
-# while quota reads fail, each subject is forwarded GRACE_REQUESTS times per
-# window by each container, then refused until the window turns (0 = no grace)
+# while the quota store fails (read or admission write), each subject is
+# forwarded GRACE_REQUESTS times per window by each container, then refused
+# until the window turns (0 = no grace)
 _grace: dict = {}
 _grace_window: list = [0]
 
@@ -257,10 +278,18 @@ REFUSALS = {
     "no_key_url": _NOT_AVAILABLE,       # JWKS_URL is not set
     "key_fetch": _NOT_AVAILABLE,        # the signing keys could not be read
     "no_table": _NOT_AVAILABLE,         # TABLE is not set
-    "store": _NOT_AVAILABLE,            # quota read failed and the grace budget is spent
+    "store": _NOT_AVAILABLE,            # quota read or admission write failed and the grace budget is spent
     "body": (
         400, "invalid_request_error", "invalid_request_body",
         "The request body must be a JSON object.", None,
+    ),
+    "contention": (
+        429, "rate_limit_exceeded", "too_many_concurrent_requests",
+        "Too many requests at once for this user. Retry shortly.", {"Retry-After": "1"},
+    ),
+    "output_tokens": (
+        400, "invalid_request_error", "invalid_output_tokens",
+        "The output-token limit (max_tokens or max_output_tokens) must be a positive integer.", None,
     ),
     "internal": (
         500, "internal_error", "internal_error",
@@ -290,8 +319,19 @@ def _is_models(path: str) -> bool:
     return path.rstrip("/").endswith("/models")
 
 
-def _is_inference(path: str) -> bool:
-    return any(path.rstrip("/").endswith(s) for s in INFERENCE_SUFFIXES)
+def _lane(path) -> str | None:
+    """The metered lane a path names, or None. Decided once per request.
+
+    The query string, a fragment, white space around the path, trailing
+    slashes and letter case do not change the lane."""
+    if not isinstance(path, str):
+        return None
+    p = path.strip().split("#", 1)[0].split("?", 1)[0]
+    p = p.rstrip("/" + string.whitespace).lower()
+    for lane in LANES:
+        if p.endswith("/" + lane):
+            return lane
+    return None
 
 
 def _quota_error(reset_hint: str):
@@ -402,66 +442,212 @@ def _est_rates(model_raw: str) -> tuple[str, float, float]:
     return ref.key, rin, rout
 
 
-def _read_state(sub: str, window: str, minute: str):
-    """One BatchGetItem: user counter + policy rows + rpm bucket."""
+def _read_state(sub: str, window: str):
+    """One consistent BatchGetItem: user counter + policy rows."""
     keys = [
         {"pk": {"S": f"USE#{sub}#{window}"}, "sk": {"S": "COUNTER"}},
         {"pk": {"S": f"POLICY#USER#{sub}"}, "sk": {"S": "POLICY"}},
         {"pk": {"S": "POLICY#DEFAULT"}, "sk": {"S": "POLICY"}},
-        {"pk": {"S": f"RPM#{sub}#{minute}"}, "sk": {"S": "RPM"}},
     ]
-    resp = ddb.batch_get_item(RequestItems={TABLE: {"Keys": keys, "ConsistentRead": False}})
+    resp = ddb.batch_get_item(RequestItems={TABLE: {"Keys": keys, "ConsistentRead": True}})
     items = {i["pk"]["S"]: i for i in resp.get("Responses", {}).get(TABLE, [])}
     return items
 
 
-class StoreReadError(Exception):
-    """The quota state could not be read."""
+class StoreError(Exception):
+    """The quota state could not be read, or the admission could not be written."""
 
 
-def _admit(sub: str, groups: list, body_bytes: int, parsed: dict, path: str) -> tuple[bool, dict | None, float]:
-    """Returns (allowed, deny_body_or_None, est_usd).
+class Contended(Exception):
+    """The admission was still contended after its last try."""
 
-    StoreReadError is the one failure the grace budget answers: the read of
-    the quota state. Anything else raised here is not a store failure."""
-    now = int(time.time())
-    window = time.strftime("%Y-%m", time.gmtime(now))
-    minute = time.strftime("%Y%m%d%H%M", time.gmtime(now))
-    try:
-        items = _read_state(sub, window, minute)
-    except Exception as e:  # noqa: BLE001
-        raise StoreReadError(e.__class__.__name__) from None
 
-    counter = items.get(f"USE#{sub}#{window}", {})
-    used = float(counter.get("used_usd", {}).get("N", "0")) + max(
-        0.0, float(counter.get("est_usd", {}).get("N", "0"))
-    )
-    policy = items.get(f"POLICY#USER#{sub}") or items.get("POLICY#DEFAULT") or {}
-    hard = float(policy.get("hard_limit_usd", {}).get("N", str(HARD_DEFAULT_USD)))
-    rpm_limit = int(policy.get("rpm_limit", {}).get("N", str(RPM_LIMIT_DEFAULT)))
-    rpm_used = int(items.get(f"RPM#{sub}#{minute}", {}).get("n", {}).get("N", "0"))
+class BadOutputTokens(Exception):
+    """The lane's output-token field is not a positive integer."""
 
-    # estimate: bytes/4 input + per-lane clamped output, priced (worst-case bound)
+
+def _out_field(lane: str) -> str:
+    return "max_output_tokens" if lane == "responses" else "max_tokens"
+
+
+def _out_tokens(parsed: dict, lane: str) -> int:
+    """The output-token limit this request is estimated at and forwarded with.
+
+    Absent (or null) is the clamp; a positive integer is itself, up to the
+    clamp. Anything else (negative, zero, a fraction, a boolean, text, a list)
+    is the caller's error: BadOutputTokens."""
+    value = parsed.get(_out_field(lane))
+    if value is None:
+        return MAX_TOKENS_CLAMP
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)  # 256.0 is the integer 256
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise BadOutputTokens()
+    return min(value, MAX_TOKENS_CLAMP)
+
+
+def _estimate(parsed: dict, body_bytes: int, out_tokens: int) -> float:
+    """bytes/4 input + the output-token limit, priced (worst-case bound)."""
     _, rate_in, rate_out = _est_rates(str(parsed.get("model", "")))
     est_in_tokens = max(1, body_bytes // EST_INPUT_DIVISOR)
-    if path.endswith("/responses"):
-        out_field = "max_output_tokens"
-    else:
-        out_field = "max_tokens"
-    est_out_tokens = min(int(parsed.get(out_field) or MAX_TOKENS_CLAMP), MAX_TOKENS_CLAMP)
-    est_usd = round(est_in_tokens * rate_in + est_out_tokens * rate_out, 8)
+    return round(est_in_tokens * rate_in + out_tokens * rate_out, 8)
 
-    if hard > 0 and used >= hard:
-        return False, _quota_error("resets on the 1st"), est_usd
-    if rpm_limit > 0 and rpm_used >= rpm_limit:
-        return False, {
-            "error": {
-                "message": f"Rate limit: {rpm_limit} requests/minute. Retry shortly.",
-                "type": "rate_limit_exceeded",
-                "code": "rate_limit_exceeded",
-            }
-        }, est_usd
-    return True, None, est_usd
+
+def _dec(attr: dict | None) -> decimal.Decimal:
+    return decimal.Decimal((attr or {}).get("N", "0"))
+
+
+def _n(value: decimal.Decimal) -> dict:
+    return {"N": format(value, "f")}
+
+
+def _policy(items: dict, sub: str) -> tuple[decimal.Decimal, int]:
+    """(hard limit in USD, requests per minute) in force for the subject."""
+    policy = items.get(f"POLICY#USER#{sub}") or items.get("POLICY#DEFAULT") or {}
+    hard = decimal.Decimal(policy.get("hard_limit_usd", {}).get("N", str(HARD_DEFAULT_USD)))
+    rpm_limit = int(policy.get("rpm_limit", {}).get("N", str(RPM_LIMIT_DEFAULT)))
+    return hard, rpm_limit
+
+
+def _over(counter: dict, hard: decimal.Decimal) -> bool:
+    """What is already recorded is at or above the hard limit (0 or less: no limit)."""
+    return hard > 0 and _dec(counter.get("used_usd")) + max(_dec(None), _dec(counter.get("est_usd"))) >= hard
+
+
+def _rpm_tick(sub: str, minute: str, now: int, rpm_limit: int, limits: bool) -> dict:
+    """The RPM bucket's increment; with limits, only while it is under the rate."""
+    update = {
+        "TableName": TABLE,
+        "Key": {"pk": {"S": f"RPM#{sub}#{minute}"}, "sk": {"S": "RPM"}},
+        "UpdateExpression": "ADD n :one SET #t = :ttl",
+        "ExpressionAttributeNames": {"#t": "ttl"},
+        "ExpressionAttributeValues": {":one": {"N": "1"}, ":ttl": {"N": str(now + 120)}},
+    }
+    if limits and rpm_limit > 0:
+        update["ConditionExpression"] = "attribute_not_exists(n) OR n < :lim"
+        update["ExpressionAttributeValues"][":lim"] = {"N": str(rpm_limit)}
+    return update
+
+
+def _admission_tx(est_item: dict, counter: dict, hard: decimal.Decimal, rpm_limit: int,
+                  now: int, limits: bool) -> list:
+    """The admission as one transaction, in this order: the estimate row (new
+    only), the counter (plus the estimate) and the RPM bucket (plus one).
+
+    With limits, the counter is written only if it is still what `counter`
+    shows for recorded spend and its open estimates are below the room that
+    spend leaves under the hard limit, so `used_usd + max(est_usd, 0) < hard`
+    holds at the write; the bucket only while it is under the rate. Without
+    (OBSERVE recording a request it would have refused), nothing is checked
+    but the estimate row's key."""
+    sub, window = est_item["sub"]["S"], est_item["window"]["S"]
+    minute = time.strftime("%Y%m%d%H%M", time.gmtime(now))
+    counter_update = {
+        "TableName": TABLE,
+        "Key": {"pk": {"S": f"USE#{sub}#{window}"}, "sk": {"S": "COUNTER"}},
+        "UpdateExpression": "ADD est_usd :e SET updated_at = :now",
+        "ExpressionAttributeValues": {":e": est_item["usd"], ":now": {"N": str(now)}},
+    }
+    if limits and hard > 0:
+        used = counter.get("used_usd")
+        with decimal.localcontext() as ctx:
+            ctx.prec = 60  # exact: the store holds at most 38 digits
+            room = hard - _dec(used)
+        if used:
+            condition = "used_usd = :used"
+            counter_update["ExpressionAttributeValues"][":used"] = used
+        else:
+            condition = "attribute_not_exists(used_usd)"
+        counter_update["ConditionExpression"] = condition + " AND (attribute_not_exists(est_usd) OR est_usd < :room)"
+        counter_update["ExpressionAttributeValues"][":room"] = _n(room)
+        counter_update["ReturnValuesOnConditionCheckFailure"] = "ALL_OLD"
+    return [
+        {"Put": {"TableName": TABLE, "Item": est_item, "ConditionExpression": "attribute_not_exists(pk)"}},
+        {"Update": counter_update},
+        {"Update": _rpm_tick(sub, minute, now, rpm_limit, limits)},
+    ]
+
+
+def _rate_error(rpm_limit: int) -> dict:
+    return {
+        "error": {
+            "message": f"Rate limit: {rpm_limit} requests/minute. Retry shortly.",
+            "type": "rate_limit_exceeded",
+            "code": "rate_limit_exceeded",
+        }
+    }
+
+
+def _error_code(e: Exception) -> str:
+    resp = getattr(e, "response", None)
+    err = resp.get("Error") if isinstance(resp, dict) else None
+    return str(err.get("Code", "")) if isinstance(err, dict) else ""
+
+
+def _backoff(attempt: int) -> None:
+    """The wait after a conflict; none after the last try."""
+    if attempt + 1 < ADMIT_ATTEMPTS:
+        ceiling = min(ADMIT_BACKOFF_MAX_S, ADMIT_BACKOFF_S * 2 ** attempt)
+        time.sleep(random.uniform(0, ceiling))  # nosec B311 — jitter, not a secret
+
+
+def _reserve(est_item: dict, counter: dict, hard: decimal.Decimal, rpm_limit: int,
+             now: int, limits: bool = True) -> dict | None:
+    """Admit the request and record its estimate, as one write. Returns None
+    when it is admitted, else the body of the 429.
+
+    Of requests that arrive together only those that fit are admitted: each
+    one's write holds only if the counter is still under the hard limit and
+    the bucket under the rate. A write that another write to the counter got
+    ahead of is tried again on the counter as it now is, ADMIT_ATTEMPTS times
+    in all. A gateway retry of an admitted request (its estimate row exists)
+    is admitted on that estimate: nothing is added to the counter, and the
+    bucket is counted in a step of its own.
+
+    StoreError: the write failed for a cause that is not one of its own
+    conditions. Contended: other writes to the same counter got ahead of
+    every try; nothing was written."""
+    sub = est_item["sub"]["S"]
+    minute = time.strftime("%Y%m%d%H%M", time.gmtime(now))
+    for attempt in range(ADMIT_ATTEMPTS):
+        if limits and _over(counter, hard):
+            return _quota_error("resets on the 1st")
+        tx = _admission_tx(est_item, counter, hard, rpm_limit, now, limits)
+        try:
+            ddb.transact_write_items(TransactItems=tx)
+            return None
+        except ddb.exceptions.TransactionCanceledException as e:
+            reasons = getattr(e, "response", {}).get("CancellationReasons") or []
+            codes = [r.get("Code") or "None" for r in reasons]
+        except Exception as e:  # noqa: BLE001
+            raise StoreError(e.__class__.__name__) from None
+        if len(codes) != len(tx) or set(codes) - {"None", "ConditionalCheckFailed", "TransactionConflict"}:
+            raise StoreError("TransactionCanceled:" + ",".join(sorted(set(codes))))
+        if "TransactionConflict" in codes:
+            # another transaction holds one of the three items: wait, try again
+            _backoff(attempt)
+            continue
+        if codes[1] == "ConditionalCheckFailed":
+            # the counter moved, or has no room: decide again on what it holds now
+            counter = reasons[1].get("Item") or {}
+            continue
+        if codes[2] == "ConditionalCheckFailed":
+            return _rate_error(rpm_limit)
+        if codes[0] != "ConditionalCheckFailed":
+            raise StoreError("TransactionCanceled:" + ",".join(codes))
+        # only the estimate row's key failed: a gateway retry, estimate in force
+        try:
+            ddb.update_item(**_rpm_tick(sub, minute, now, rpm_limit, limits))
+        except ddb.exceptions.ConditionalCheckFailedException:
+            return _rate_error(rpm_limit)
+        except Exception as e:  # noqa: BLE001
+            if _error_code(e) == "TransactionConflictException":
+                # another request's admission holds the bucket: wait, try again
+                _backoff(attempt)
+                continue
+            raise StoreError(e.__class__.__name__) from None
+        return None
+    raise Contended()
 
 
 def _billing_group(groups: list) -> str:
@@ -473,72 +659,39 @@ def _billing_group(groups: list) -> str:
     return "unassigned"
 
 
-def _floor_debit(sub: str, groups: list, est_usd: float, model_raw: str, path: str, body_hash: str):
-    """Idempotent admission estimate + RPM tick. Hash key survives gateway retries."""
-    now = int(time.time())
-    window = time.strftime("%Y-%m", time.gmtime(now))
+def _est_item(sub: str, groups: list, est_usd: float, model_raw: str, lane: str, body_hash: str, now: int) -> dict:
+    """The OPEN estimate row. Its key is the subject, the body and the minute,
+    so a gateway retry of the same request names the same row."""
     minute = time.strftime("%Y%m%d%H%M", time.gmtime(now))
     est_key = hashlib.sha256(f"{sub}#{body_hash}#{minute}".encode()).hexdigest()[:32]
-    # EST rows carry the PARSED catalog key so the debit Lambda's estimate
-    # match (same sub + model) finds them regardless of gateway/profile prefixes
-    model = parse_model_ref(model_raw).key
-    lane = next((s.strip("/") for s in INFERENCE_SUFFIXES if path.endswith(s)), "unknown")
-    billing_group = _billing_group(groups)
-    # RPM tick FIRST — every admitted request counts against the rate bucket,
-    # including gateway retries and identical resends (else repeat traffic is
-    # invisible to rate limiting).
-    ddb.update_item(
-        TableName=TABLE,
-        Key={"pk": {"S": f"RPM#{sub}#{minute}"}, "sk": {"S": "RPM"}},
-        UpdateExpression="ADD n :one SET #t = :ttl",
-        ExpressionAttributeNames={"#t": "ttl"},
-        ExpressionAttributeValues={":one": {"N": "1"}, ":ttl": {"N": str(now + 120)}},
-    )
-    try:
-        ddb.put_item(
-            TableName=TABLE,
-            Item={
-                "pk": {"S": f"EST#est#{est_key}"},
-                "sk": {"S": "EST"},
-                "state": {"S": "OPEN"},
-                "created_at": {"N": str(now)},
-                "sub": {"S": sub},
-                "window": {"S": window},
-                "billing_group": {"S": billing_group},
-                "model": {"S": model},
-                "lane": {"S": lane},
-                "usd": {"N": str(est_usd)},
-                "ttl": {"N": str(now + 7 * 24 * 3600)},
-            },
-            ConditionExpression="attribute_not_exists(pk)",
-        )
-    except ddb.exceptions.ConditionalCheckFailedException:
-        return  # duplicate admission (gateway retry) — estimate already in force
-    ddb.update_item(
-        TableName=TABLE,
-        Key={"pk": {"S": f"USE#{sub}#{window}"}, "sk": {"S": "COUNTER"}},
-        UpdateExpression="ADD est_usd :e SET updated_at = :now",
-        ExpressionAttributeValues={":e": {"N": str(est_usd)}, ":now": {"N": str(now)}},
-    )
+    return {
+        "pk": {"S": f"EST#est#{est_key}"},
+        "sk": {"S": "EST"},
+        "state": {"S": "OPEN"},
+        "created_at": {"N": str(now)},
+        "sub": {"S": sub},
+        "window": {"S": time.strftime("%Y-%m", time.gmtime(now))},
+        "billing_group": {"S": _billing_group(groups)},
+        # the PARSED catalog key, so the debit Lambda's estimate match (same
+        # sub + model) finds it regardless of gateway/profile prefixes
+        "model": {"S": parse_model_ref(model_raw).key},
+        "lane": {"S": lane},
+        "usd": _n(decimal.Decimal(repr(est_usd))),
+        "ttl": {"N": str(now + 7 * 24 * 3600)},
+    }
 
 
-def _mutate_request(parsed: dict, path: str, claims: dict) -> dict:
-    """Clamp per-lane output tokens, force include_usage, inject project header."""
-    if path.endswith("/responses"):
-        field = "max_output_tokens"
-    else:
-        field = "max_tokens"
-    current = parsed.get(field)
-    if current is None or int(current) > MAX_TOKENS_CLAMP:
-        parsed[field] = MAX_TOKENS_CLAMP
-    if path.endswith("/chat/completions") and parsed.get("stream"):
+def _mutate_request(parsed: dict, lane: str, out_tokens: int) -> dict:
+    """Set the lane's output-token field to the estimated limit, force include_usage."""
+    parsed[_out_field(lane)] = out_tokens
+    if lane == "chat/completions" and parsed.get("stream"):
         so = parsed.get("stream_options") or {}
         so["include_usage"] = True
         parsed["stream_options"] = so
     return parsed
 
 
-def _project_header(path: str, claims: dict) -> dict:
+def _project_header(lane: str, claims: dict) -> dict:
     if not PROJECT_MAP:
         return {}
     groups = claims.get("cognito:groups") or []
@@ -548,7 +701,7 @@ def _project_header(path: str, claims: dict) -> dict:
     if not proj:
         return {}
     # Lane-specific attribution header (spike S6: Messages rejects OpenAI-Project)
-    header = "anthropic-workspace-id" if path.endswith("/messages") else "OpenAI-Project"
+    header = "anthropic-workspace-id" if lane == "messages" else "OpenAI-Project"
     return {header: proj}
 
 
@@ -562,12 +715,16 @@ def _handle(event):
     path = req.get("path", "")
     headers = {k.lower(): v for k, v in (req.get("headers") or {}).items()}
 
-    # 1. models listing: capability filter (NEVER quota-blocked — discovery stays up)
-    if _is_models(path):
+    # 1. the lane is decided once, here; a path that names one is never
+    # answered as anything else
+    lane = _lane(path)
+
+    # 2. models listing: capability filter (NEVER quota-blocked — discovery stays up)
+    if lane is None and _is_models(path):
         return _models_response(headers)
 
-    # 2. non-inference paths: passthrough untouched
-    if not _is_inference(path):
+    # other paths: passthrough untouched
+    if lane is None:
         return _passthrough(req)
 
     # 3. inference: identity → table → body → quota → mutate-and-forward.
@@ -606,12 +763,45 @@ def _handle(event):
     if not isinstance(parsed, dict):
         return _refuse("body", req, path, sub)
 
+    try:
+        out_tokens = _out_tokens(parsed, lane)
+    except BadOutputTokens:
+        return _refuse("output_tokens", req, path, sub)
+
     body_bytes = len(json.dumps(parsed).encode())
     body_hash = hashlib.sha256(json.dumps(parsed, sort_keys=True).encode()).hexdigest()[:16]
+    now = int(time.time())
+    window = time.strftime("%Y-%m", time.gmtime(now))
 
+    forward = None  # the rewritten request, once it is built
     try:
-        allowed, deny_body, est_usd = _admit(sub, groups, body_bytes, parsed, path)
-    except StoreReadError as e:  # quota-store degradation: forwarded within the grace budget
+        try:
+            items = _read_state(sub, window)
+        except Exception as e:  # noqa: BLE001
+            raise StoreError(e.__class__.__name__) from None
+        counter = items.get(f"USE#{sub}#{window}", {})
+        hard, rpm_limit = _policy(items, sub)
+        est_usd = _estimate(parsed, body_bytes, out_tokens)
+        est_item = _est_item(sub, groups, est_usd, str(parsed.get("model", "")), lane, body_hash, now)
+        # Build what is forwarded before anything is written: a request that
+        # cannot be rewritten is refused (outermost handler) and leaves no
+        # estimate behind.
+        parsed = _mutate_request(parsed, lane, out_tokens)
+        out_headers = _project_header(lane, claims)
+        forward = {"body": _encode_body(parsed, was_b64)}
+        if out_headers:
+            forward["headers"] = out_headers
+
+        deny_body = _reserve(est_item, counter, hard, rpm_limit, now)
+        if deny_body and ENFORCE_MODE != "ENFORCE":
+            # OBSERVE refuses nothing: the estimate of a request over a limit
+            # is recorded too
+            _reserve(est_item, counter, hard, rpm_limit, now, limits=False)
+    except Contended:
+        # the caller's own requests (or their settlements) kept the counter
+        # busy: not a store failure, so no grace. Refused, nothing written.
+        return _refuse("contention", req, path, sub)
+    except StoreError as e:  # quota-store degradation: forwarded within the grace budget
         win = int(time.time() // 300)
         if _grace_window[0] != win:
             _grace_window[0] = win
@@ -622,12 +812,16 @@ def _handle(event):
         log.warning(f"quota check degraded for {sub} ({e}); grace {n}/{GRACE_REQUESTS}")
         if n > GRACE_REQUESTS:
             return _refuse("store", req, path, sub)
-        return _passthrough(req)
+        if forward is None:  # the read failed: forwarded as it came
+            return _passthrough(req)
+        # the write failed: forwarded as an admitted request is (clamp, usage
+        # option, attribution header), without its estimate
+        return {"interceptorOutputVersion": "1.0", "http": {"transformedGatewayRequest": forward}}
 
-    decision = "allow" if allowed else "deny"
+    allowed = deny_body is None
     rate = not allowed and deny_body["error"]["code"] == "rate_limit_exceeded"
     entry = {
-        "decision": decision, "mode": ENFORCE_MODE, "sub": sub, "path": path,
+        "decision": "allow" if allowed else "deny", "mode": ENFORCE_MODE, "sub": sub, "path": path,
         "est_usd": est_usd, "groups": groups[:5],
     }
     if not allowed:
@@ -641,22 +835,7 @@ def _handle(event):
             return _short_circuit(429, deny_body, hdrs)
         # OBSERVE mode: log-only, forward
 
-    # Build what is forwarded before anything is written: a request that cannot
-    # be rewritten is refused (outermost handler) and leaves no estimate behind.
-    model_raw = str(parsed.get("model", ""))
-    parsed = _mutate_request(parsed, path, claims)
-    out_headers = _project_header(path, claims)
-
-    try:
-        _floor_debit(sub, groups, est_usd, model_raw, path, body_hash)
-    except Exception as e:  # noqa: BLE001 — estimate write failure never blocks
-        _metric("DegradedChecks", dims={"Reason": "estimate"})
-        log.warning(f"floor debit failed for {sub}: {e.__class__.__name__}")
-
-    out = {"body": _encode_body(parsed, was_b64)}
-    if out_headers:
-        out["headers"] = out_headers
-    return {"interceptorOutputVersion": "1.0", "http": {"transformedGatewayRequest": out}}
+    return {"interceptorOutputVersion": "1.0", "http": {"transformedGatewayRequest": forward}}
 
 
 def _unhandled(event):
@@ -669,7 +848,7 @@ def _unhandled(event):
     req = req if isinstance(req, dict) else {}
     path = req.get("path")
     known = isinstance(path, str) and path != ""
-    if http.get("gatewayResponse") or (known and not _is_inference(path)):
+    if http.get("gatewayResponse") or (known and _lane(path) is None):
         return _passthrough(req)
     return _refuse("internal", req, path if known else "")
 
