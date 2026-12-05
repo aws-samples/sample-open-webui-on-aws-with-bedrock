@@ -637,10 +637,65 @@ Check:
 
 - ECS service deployments, task health, and desired/running counts;
 - ALB target health and the no-healthy-host alarm;
-- Aurora and Redis state;
+- Aurora and Redis state, and the alarms below;
 - CloudFront distribution status;
 - AgentCore gateway and target state; and
 - metering DLQ, canaries, pricing freshness, and alarms when enabled.
+
+### Alarms and notification
+
+Every deployment has these CloudWatch alarms. The names of a deployment made
+with `--environment` start with `dev-` or `prod-` instead of `owui-`. None is
+in `ALARM` while its metric has no data, so an idle or paused deployment is
+quiet.
+
+| Alarm | In `ALARM` when | What to do |
+|---|---|---|
+| `owui-open-webui-5xx` | The internal load balancer counted 10 or more HTTP 5xx answers in each of two consecutive 5-minute periods: errors from the tasks, plus the 502, 503 and 504 the load balancer returns itself when a task fails to answer or none is healthy. | Read the task log and the target group's health. |
+| `owui-open-webui-database-capacity` | The Aurora cluster ran at 90 % or more of its maximum capacity (`ACUUtilization`) for 15 minutes. | Raise the maximum capacity, or reduce the load. |
+| `owui-open-webui-database-connections` | The Aurora writer held 80 % or more of an estimate of its connection limit for 15 minutes: 200 connections for each ACU of the maximum capacity (1,280 at 8 ACU, 640 at 4). | Look for tasks that hold connections. A higher maximum capacity raises the limit once the writer has restarted. |
+| `owui-open-webui-cache-memory` | The Redis node used 80 % or more of its memory for 15 minutes. | Move to a larger node type. |
+| `owui-open-webui-cache-cpu` | The Redis node used 45 % or more of its CPU for 15 minutes: 90 % of the one core Redis runs commands on, of the two a `cache.t3.micro` has. | Move to a larger node type. |
+| `owui-open-webui-no-healthy-hosts` | No healthy task behind the load balancer for 15 minutes. | It rolls an ECS deployment back and never notifies ([below](#compute-stack-fails-with-ecs-deployment-alarm-detected)). |
+
+With `redisFailover=on` each Redis node has its own pair, named
+`…-cache-memory-node-1`, `…-cache-cpu-node-2` and so on. The thresholds are
+defaults; the reasoning for each is beside it in `infra/lib/data-stack.ts`
+and `infra/lib/compute-stack.ts`. The metering module adds alarms of its own
+([METERING.md](METERING.md#assurance-and-failure-posture)).
+
+Without the setting `alarmNotification` these alarms notify nobody: their
+state is in CloudWatch, and only the metering module's alarms go to its own
+topic. Set it to an e-mail address, or to the ARN of an Amazon SNS topic you
+already have, and every alarm of the deployment notifies it when it goes to
+`ALARM`: the ones above, the metering module's (beside their own topic) and
+the gateway's (errors of the metering interceptor, which exists with
+metering on, also watches the interceptor's canary deployment and notified
+nobody before). The one exception is `…-no-healthy-hosts`, which
+only gates deployments.
+
+Like the data layer's settings it has no `deploy.sh` flag: give it as a key
+of `infra/deploy.config.json` (`devAlarmNotification`, `prodAlarmNotification`
+for a deployment made with `--environment`) or, with bare CDK, as context
+(`-c alarmNotification=…`). A value that is neither stops the synthesis.
+After setting, changing or removing it, deploy every stack, as `deploy.sh`
+does: the action is written on the alarms of each stack, and a stack left
+out keeps the old target.
+
+- **An e-mail address.** The Data stack makes one topic, `owui-open-webui-alarms`
+  (`dev-…` or `prod-…` with `--environment`; output `AlarmTopicArn`), with the
+  address subscribed. Amazon SNS sends the
+  address a confirmation message; nothing is delivered until the link in it
+  is opened. A changed address gets a new confirmation.
+- **A topic's ARN.** A standard topic (not FIFO) in the deployment's Region.
+  Its access policy must let CloudWatch alarms of the deployment's account
+  publish to it; the policy a new topic gets by default does, for the
+  account that owns it. A topic encrypted with a KMS key needs a key policy
+  that lets `cloudwatch.amazonaws.com` use the key. The stacks neither read
+  nor change your topic.
+- What the functions publish themselves stays where it was: the model
+  refresher's report on its own topic (`ModelRefreshTopicArn`) and the
+  metering module's quota warnings on the metering alerts topic.
 
 ### Update
 

@@ -1,11 +1,15 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 import * as cdk from 'aws-cdk-lib';
+import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as rds from 'aws-cdk-lib/aws-rds';
 import * as elasticache from 'aws-cdk-lib/aws-elasticache';
 import * as s3 from 'aws-cdk-lib/aws-s3';
+import * as sns from 'aws-cdk-lib/aws-sns';
+import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
 import { Construct } from 'constructs';
+import { alarmNamePrefix, alarmTopicName } from './alarm-notification';
 import { DATA_SETTING_DEFAULTS } from './data-settings';
 
 export interface DataStackProps extends cdk.StackProps {
@@ -20,6 +24,14 @@ export interface DataStackProps extends cdk.StackProps {
   redisSnapshotRetentionDays?: number;
   /** Context `redisFailover`: a second node and automatic failover. Default off. */
   redisFailover?: boolean;
+  /** Environment name the alarms' and the topic's names start with ("dev", "prod"). */
+  environmentPrefix?: string;
+  /**
+   * Context `alarmNotification`, when it is an e-mail address
+   * (lib/alarm-notification.ts): this stack makes the topic every alarm of
+   * the deployment notifies, with the address subscribed.
+   */
+  alarmEmail?: string;
 }
 
 export class DataStack extends cdk.Stack {
@@ -39,6 +51,9 @@ export class DataStack extends cdk.Stack {
     const redisSnapshotRetentionDays = props.redisSnapshotRetentionDays
       ?? DATA_SETTING_DEFAULTS.redisSnapshotRetentionDays;
     const redisFailover = props.redisFailover ?? DATA_SETTING_DEFAULTS.redisFailover;
+    const auroraMaxCapacity = props.auroraMaxCapacity ?? 8;
+    const auroraMinCapacity = props.auroraMinCapacity ?? 0.5;
+    const alarmPrefix = alarmNamePrefix(props.environmentPrefix);
 
     // =====================
     // Aurora PostgreSQL Serverless v2
@@ -74,8 +89,8 @@ export class DataStack extends cdk.Stack {
         subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS,
       },
       securityGroups: [this.dbSecurityGroup],
-      serverlessV2MinCapacity: props.auroraMinCapacity ?? 0.5,
-      serverlessV2MaxCapacity: props.auroraMaxCapacity ?? 8,
+      serverlessV2MinCapacity: auroraMinCapacity,
+      serverlessV2MaxCapacity: auroraMaxCapacity,
       writer: rds.ClusterInstance.serverlessV2('Writer', {
         publiclyAccessible: false,
       }),
@@ -147,6 +162,145 @@ export class DataStack extends cdk.Stack {
     });
 
     this.redisEndpoint = this.redisReplicationGroup.attrPrimaryEndPointAddress;
+
+    // =====================
+    // Alarms: the database and the cache
+    // =====================
+    //
+    // What an operator of the default deployment needs to be told, and no
+    // more: the database cannot grow further, the database is running out of
+    // connections, the cache is running out of memory, the cache is out of
+    // CPU. Each threshold is a default; the reasoning is beside it.
+    //
+    // Missing data does not breach, in all of them: a database that is
+    // paused or a stack that is still being created publishes nothing, and
+    // that is not a fault. No alarm here has an action of its own: the
+    // deployment's notification target, when there is one, is added to every
+    // alarm at once (lib/alarm-notification.ts).
+    const fiveMinutes = cdk.Duration.minutes(5);
+
+    // Aurora Serverless v2 publishes ACUUtilization: current capacity as a
+    // percentage of the cluster's maximum. At 90 % for 15 minutes the
+    // cluster has nowhere left to scale to, for whatever reason (CPU,
+    // memory, connections), and the next step is the operator's: a higher
+    // maximum or less load. A burst that scales up and back within the
+    // window does not notify. Idle, a cluster of 0.5 to 8 ACU reads about
+    // 6 %. If the minimum is ever set equal to the maximum this reads 100 %
+    // always: watch CPUUtilization instead.
+    new cloudwatch.Alarm(this, 'DatabaseCapacityAlarm', {
+      alarmName: `${alarmPrefix}-database-capacity`,
+      alarmDescription:
+        `The Aurora cluster has run at 90 percent or more of its maximum capacity (${auroraMaxCapacity} ACU) `
+        + 'for 15 minutes: it cannot scale further. Raise the maximum capacity or reduce the load.',
+      metric: this.auroraCluster.metricACUUtilization({ statistic: 'Average', period: fiveMinutes }),
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      threshold: 90,
+      evaluationPeriods: 3,
+      datapointsToAlarm: 3,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+
+    // Connections fail in a way capacity does not show: the application
+    // holds a pool for each task, and when the pools together reach
+    // max_connections every new session is refused while CPU and memory look
+    // fine. Aurora derives max_connections from the memory of the MAXIMUM
+    // capacity (LEAST(DBInstanceClassMemory/9531392, 5000)), about 200 for
+    // each ACU, and holds it at 2,000 when the minimum is under 1 ACU. The
+    // threshold is 80 % of that estimate, which is about three quarters of
+    // the real limit (8 ACU: 1,280 of about 1,670). Read on the writer, the
+    // instance the application connects to; the highest value in each of
+    // three 5-minute periods, so a moment's peak does not notify.
+    const maxConnectionsEstimate = Math.min(auroraMaxCapacity * 200, auroraMinCapacity < 1 ? 2000 : 5000);
+    const connectionsThreshold = Math.floor(maxConnectionsEstimate * 0.8);
+    new cloudwatch.Alarm(this, 'DatabaseConnectionsAlarm', {
+      alarmName: `${alarmPrefix}-database-connections`,
+      alarmDescription:
+        `The Aurora writer has had ${connectionsThreshold} or more connections for 15 minutes, about three quarters of `
+        + 'what it accepts at this maximum capacity. Past the limit new sessions are refused. '
+        + 'Look for tasks that hold connections, or raise the maximum capacity (and restart the writer).',
+      metric: new cloudwatch.Metric({
+        namespace: 'AWS/RDS',
+        metricName: 'DatabaseConnections',
+        dimensionsMap: { DBClusterIdentifier: this.auroraCluster.clusterIdentifier, Role: 'WRITER' },
+        statistic: 'Maximum',
+        period: fiveMinutes,
+      }),
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      threshold: connectionsThreshold,
+      evaluationPeriods: 3,
+      datapointsToAlarm: 3,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+
+    // The cache: one pair of alarms for each node (one node, or two with
+    // redisFailover). A replication group with cluster mode off names its
+    // nodes <group>-001, <group>-002.
+    for (let node = 1; node <= (redisFailover ? 2 : 1); node += 1) {
+      const suffix = redisFailover ? `-node-${node}` : '';
+      const cacheClusterId = `${this.redisReplicationGroup.ref}-00${node}`;
+      const cacheMetric = (metricName: string) => new cloudwatch.Metric({
+        namespace: 'AWS/ElastiCache',
+        metricName,
+        dimensionsMap: { CacheClusterId: cacheClusterId },
+        statistic: 'Average',
+        period: fiveMinutes,
+      });
+
+      // Memory, not evictions: Redis here holds what the tasks share
+      // (sessions, WebSocket state), and with the default policy only keys
+      // that expire can be evicted. A full node whose keys do not expire
+      // refuses writes and evicts nothing, so an evictions alarm would stay
+      // silent. DatabaseMemoryUsagePercentage is used memory over the
+      // node's limit; 80 % for 15 minutes leaves room to act (a larger
+      // node type) before writes fail.
+      new cloudwatch.Alarm(this, `CacheMemoryAlarm${node}`, {
+        alarmName: `${alarmPrefix}-cache-memory${suffix}`,
+        alarmDescription:
+          'The Redis node has used 80 percent or more of its memory for 15 minutes. '
+          + 'A full node evicts keys or refuses writes: move to a larger node type.',
+        metric: cacheMetric('DatabaseMemoryUsagePercentage'),
+        comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        threshold: 80,
+        evaluationPeriods: 3,
+        datapointsToAlarm: 3,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      });
+
+      // CPU of the host, not EngineCPUUtilization: for a node of two vCPUs
+      // or fewer, as cache.t3.micro is, the ElastiCache guide says to watch
+      // CPUUtilization, and to set the threshold at 90 % of ONE core because
+      // Redis runs its commands on one thread: 90 / 2 = 45 %. Fifteen
+      // minutes, so that the daily snapshot's copy does not notify. A node
+      // type with more vCPUs wants EngineCPUUtilization at 90 instead.
+      new cloudwatch.Alarm(this, `CacheCpuAlarm${node}`, {
+        alarmName: `${alarmPrefix}-cache-cpu${suffix}`,
+        alarmDescription:
+          'The Redis node has used 45 percent or more of its CPU for 15 minutes: 90 percent of the one core '
+          + 'Redis runs commands on, of the two a cache.t3.micro has. Move to a larger node type.',
+        metric: cacheMetric('CPUUtilization'),
+        comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        threshold: 45,
+        evaluationPeriods: 3,
+        datapointsToAlarm: 3,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      });
+    }
+
+    // The topic for `alarmNotification=<e-mail address>`. No topic policy
+    // and no key: an alarm of the same account publishes to a topic under
+    // the policy Amazon SNS gives it by default. The address gets a
+    // confirmation message and receives nothing until it is accepted.
+    if (props.alarmEmail) {
+      const alarmTopic = new sns.Topic(this, 'AlarmNotifications', {
+        topicName: alarmTopicName(props.environmentPrefix),
+        displayName: `${props.environmentPrefix ? `${props.environmentPrefix}-` : ''}open-webui alarms`,
+      });
+      alarmTopic.addSubscription(new subscriptions.EmailSubscription(props.alarmEmail));
+      new cdk.CfnOutput(this, 'AlarmTopicArn', {
+        value: alarmTopic.topicArn,
+        description: 'Topic every alarm of the deployment notifies',
+      });
+    }
 
     // =====================
     // S3 Bucket for file uploads

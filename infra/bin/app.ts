@@ -12,6 +12,7 @@ import { GatewayStack } from '../lib/gateway-stack';
 import { ComputeStack } from '../lib/compute-stack';
 import { MeteringStack } from '../lib/metering-stack';
 import { absent, checkedDataSettings } from '../lib/data-settings';
+import { NotifyAlarms, alarmTopicArn, checkedAlarmNotification } from '../lib/alarm-notification';
 import { EnvironmentConfig, getDevConfig, getProdConfig } from '../lib/environment-config';
 
 const app = new cdk.App();
@@ -139,8 +140,9 @@ const cognitoDomainPrefix = envConfig
   ? `open-webui-${envConfig.environment}-${account}`
   : `open-webui-${account}`;
 
-// The data layer's settings (lib/data-settings.ts), each one this
-// deployment's own: context, or deploy.config.json under the same key
+// The data layer's settings (lib/data-settings.ts) and `alarmNotification`
+// (lib/alarm-notification.ts), each one this deployment's own: context, or
+// deploy.config.json under the same key
 // (`devRedisFailover`, … for a named environment). Read with ?? and not ||:
 // 0 is a value of redisSnapshotRetentionDays.
 function getDataSetting(key: string): unknown {
@@ -158,6 +160,11 @@ const dataSettings = checkedDataSettings({
   redisFailover: getDataSetting('redisFailover'),
 });
 
+// Where every alarm of this deployment notifies (lib/alarm-notification.ts):
+// an e-mail address, or the ARN of a topic the operator has. Not given, the
+// alarms exist and notify nobody new.
+const alarmNotification = checkedAlarmNotification(getDataSetting('alarmNotification'), env.region);
+
 // Network Stack
 const networkStack = new NetworkStack(app, `${prefix}Network`, { env });
 
@@ -172,6 +179,8 @@ const dataStack = new DataStack(app, `${prefix}Data`, {
   auroraBackupRetentionDays: dataSettings.auroraBackupRetentionDays,
   redisSnapshotRetentionDays: dataSettings.redisSnapshotRetentionDays,
   redisFailover: dataSettings.redisFailover,
+  environmentPrefix: envConfig?.environment,
+  alarmEmail: alarmNotification.kind === 'email' ? alarmNotification.address : undefined,
 });
 dataStack.addDependency(networkStack);
 
@@ -268,6 +277,13 @@ computeStack.addDependency(authStack);
 computeStack.addDependency(gatewayStack);
 if (meteringStack) {
   computeStack.addDependency(meteringStack);
+}
+
+// The notification target, on every alarm of every stack but the one that
+// gates ECS deployments, which stays as it was: no action.
+const notifyArn = alarmTopicArn(alarmNotification, envConfig?.environment);
+if (notifyArn) {
+  cdk.Aspects.of(app).add(new NotifyAlarms(notifyArn, [computeStack.deploymentGateAlarm]));
 }
 
 app.synth();

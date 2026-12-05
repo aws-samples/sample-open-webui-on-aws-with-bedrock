@@ -19,6 +19,7 @@ import { Construct } from 'constructs';
 import { Asset } from 'aws-cdk-lib/aws-s3-assets';
 import { IMAGE_BY_DIGEST, checkedAppEnv } from './app-settings';
 import { appEdge } from './app-edge';
+import { alarmNamePrefix } from './alarm-notification';
 
 export interface ComputeStackProps extends cdk.StackProps {
   vpc: ec2.Vpc;
@@ -89,6 +90,11 @@ export class ComputeStack extends cdk.Stack {
   public readonly fargateService: ecs.FargateService;
   public readonly alb: elbv2.ApplicationLoadBalancer;
   public readonly distribution: cloudfront.Distribution;
+  /**
+   * Gates ECS deployments and is not a page: the one alarm the deployment's
+   * notification target is not added to (bin/app.ts).
+   */
+  public readonly deploymentGateAlarm: cloudwatch.Alarm;
 
   constructor(scope: Construct, id: string, props: ComputeStackProps) {
     super(scope, id, props);
@@ -482,7 +488,7 @@ export class ComputeStack extends cdk.Stack {
     //
     // (Must come after the listener attaches the target group to the ALB, or
     // metricHealthyHostCount() throws TargetGroupNeedsAttachedLoad at synth.)
-    const healthyHostAlarm = targetGroup
+    this.deploymentGateAlarm = targetGroup
       .metricHealthyHostCount({ period: cdk.Duration.minutes(1), statistic: 'Minimum' })
       .createAlarm(this, 'HealthyHostAlarm', {
         alarmName: `${props.environmentPrefix ?? 'owui'}-open-webui-no-healthy-hosts`,
@@ -499,8 +505,56 @@ export class ComputeStack extends cdk.Stack {
         // what broke create.
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
       });
-    this.fargateService.enableDeploymentAlarms([healthyHostAlarm.alarmName], {
+    this.fargateService.enableDeploymentAlarms([this.deploymentGateAlarm.alarmName], {
       behavior: ecs.AlarmBehavior.ROLLBACK_ON_ALARM,
+    });
+
+    // The page the comment above asks for: HTTP 5xx at the load balancer.
+    // Two counts added up, because they are the two halves of "the
+    // application is failing requests": the 5xx a task answered
+    // (HTTPCode_Target_5XX_Count) and the 502, 503 and 504 the load balancer
+    // answers itself when a task closes the connection, times out or none is
+    // healthy (HTTPCode_ELB_5XX_Count). Without the second, an application
+    // that is down altogether would notify nobody.
+    //
+    // A starting task cannot breach it: both metrics count answers to
+    // requests, and the deployment gate above is what watches a start.
+    //
+    // Threshold: 10 or more in each of two consecutive 5-minute periods. One
+    // failed request, or the few a task replacement cuts off, is not news;
+    // ten in five minutes, twice running, is a fault that has lasted ten
+    // minutes at any size of deployment. A busy deployment that answers a
+    // steady trickle of 5xx should raise the number rather than widen the
+    // window. Each count is filled with 0 where it has no datapoint, so the
+    // sum exists when only one of the two was published. With no requests
+    // at all there is nothing to count, and missing data does not breach: an
+    // idle deployment is not in ALARM.
+    const fiveMinutes = cdk.Duration.minutes(5);
+    new cloudwatch.Alarm(this, 'Http5xxAlarm', {
+      alarmName: `${alarmNamePrefix(props.environmentPrefix)}-5xx`,
+      alarmDescription:
+        'Open WebUI answered 10 or more requests with HTTP 5xx in each of two consecutive 5-minute periods, '
+        + 'counted at the internal load balancer: errors from the tasks, and the 502, 503 and 504 the load '
+        + 'balancer returns when a task fails to answer or none is healthy. '
+        + `Read the task log (/ecs/${envPrefix}open-webui) and the target group's health.`,
+      metric: new cloudwatch.MathExpression({
+        expression: 'FILL(target5xx, 0) + FILL(elb5xx, 0)',
+        label: 'HTTP 5xx at the load balancer',
+        period: fiveMinutes,
+        usingMetrics: {
+          target5xx: this.alb.metrics.httpCodeTarget(elbv2.HttpCodeTarget.TARGET_5XX_COUNT, {
+            statistic: 'Sum', period: fiveMinutes,
+          }),
+          elb5xx: this.alb.metrics.httpCodeElb(elbv2.HttpCodeElb.ELB_5XX_COUNT, {
+            statistic: 'Sum', period: fiveMinutes,
+          }),
+        },
+      }),
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      threshold: 10,
+      evaluationPeriods: 2,
+      datapointsToAlarm: 2,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
 
     // =====================
