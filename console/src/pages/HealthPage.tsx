@@ -35,7 +35,16 @@ export default function HealthPage() {
   const [flash, setFlash] = useState<{ type: 'success' | 'error'; content: string } | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const degraded = useMemo(() => toSeries(metrics.data, 'degraded_checks'), [metrics.data]);
+  const degraded = useMemo(
+    () =>
+      (metrics.data?.breakdowns?.degraded_checks ?? []).map((d) => ({
+        title: d.reason,
+        type: 'line' as const,
+        data: d.points.map(([t, v]) => ({ x: new Date(t * 1000), y: v })),
+        valueFormatter: (v: number) => `${v}`,
+      })),
+    [metrics.data],
+  );
   const swept = useMemo(() => toSeries(metrics.data, 'swept_usd'), [metrics.data]);
 
   const subscribe = async () => {
@@ -71,7 +80,7 @@ export default function HealthPage() {
       header={
         <Header
           variant="h1"
-          description="Is the metering plane itself healthy? Canaries prove both failure directions hourly; degraded checks mean fail-open grace is being spent."
+          description="Is the metering plane itself healthy? Canaries prove both failure directions hourly; degraded checks are requests the interceptor could not check in full."
           actions={
             <Button iconName="refresh" onClick={() => { alarms.refresh(); metrics.refresh(); estimates.refresh(); subs.refresh(); }}>
               Refresh
@@ -118,17 +127,16 @@ export default function HealthPage() {
         </Container>
 
         <ColumnLayout columns={2}>
-          <Container header={<Header variant="h2" description="Fail-open grace being spent — sustained values mean the quota store is unreachable">Degraded checks (24h)</Header>}>
+          <Container header={<Header variant="h2" description="By reason. store: the quota store failed (forwarded within the grace budget, then refused in ENFORCE). jwt: a request carried a token and no verified subject came from it (the token, the signing keys or their address). outer: an error the interceptor did not expect.">Degraded checks (24h)</Header>}>
             <LineChart
-              series={degraded.length ? [{ title: 'Degraded checks', type: 'line', data: degraded, valueFormatter: (v) => `${v}` }] : []}
+              series={degraded}
               xScaleType="time"
               height={180}
               hideFilter
-              hideLegend
               xTitle=""
               yTitle="count"
               statusType={metrics.loading ? 'loading' : 'finished'}
-              empty={<Box textAlign="center" padding="l" color="inherit">None in 24h — the enforcement path is healthy</Box>}
+              empty={<Box textAlign="center" padding="l" color="inherit">None in 24h: every request was checked in full</Box>}
             />
           </Container>
           <Container header={<Header variant="h2" description="USD refunded from admission estimates that never settled (aborts, direct callers)">Sweeper refunds (24h)</Header>}>

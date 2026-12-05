@@ -800,7 +800,9 @@ at $0.
 In ENFORCE mode an inference request that could not be metered is refused with
 401, 503, 400, or 500 rather than 429. The `Reason` dimension of the
 `Metering/DenyDecisions` metric and the interceptor's log name the cause; see
-[A request that cannot be metered](METERING.md#a-request-that-cannot-be-metered).
+[A request that cannot be metered](METERING.md#a-request-that-cannot-be-metered);
+the `…-fault-refusals` alarm notifies when the cause is metering's own (503 or
+500).
 
 ## Cleanup
 

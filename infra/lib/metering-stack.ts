@@ -24,6 +24,15 @@ import * as path from 'path';
 import { Construct } from 'constructs';
 import { MeteringConsole } from './metering-console';
 
+/**
+ * The `Reason` values with which the interceptor, in ENFORCE, answers 503 or
+ * 500: metering's own fault, not the caller's. An alarm names its metrics one
+ * by one, so this list is written out; test/metering-observability.test.ts
+ * holds it equal to the reasons of that status in the interceptor's own table
+ * (REFUSALS in gateway/metering-interceptor/index.py).
+ */
+export const METERING_FAULT_REASONS = ['no_key_url', 'key_fetch', 'no_table', 'store', 'internal'];
+
 export interface MeteringStackProps extends cdk.StackProps {
   userPool: cognito.UserPool;
   userPoolClient: cognito.UserPoolClient;
@@ -273,6 +282,48 @@ export class MeteringStack extends cdk.Stack {
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
     unpricedAlarm.addAlarmAction(new cwactions.SnsAction(this.alertsTopic));
+
+    // In ENFORCE the interceptor answers 503 or 500, and sends nothing to a
+    // model, when metering itself is at fault (METERING_FAULT_REASONS). The
+    // caller did nothing wrong and cannot fix it, so the operator is told.
+    // An alarm cannot read a search expression, so each reason is a metric of
+    // its own, summed. FILL makes a reason with no datapoint count as 0, a
+    // reason that never reported included (measured: the expression then
+    // reads 0, not "no data"), so the sum is 0 where nothing was refused and
+    // in OBSERVE, which refuses nothing and publishes under Mode=OBSERVE.
+    // Threshold, a default: 3 in one 15-minute period. One stray answer (a
+    // key read that failed once, one request that met a defect) does not
+    // notify. A missing setting or signing keys out of reach refuse every
+    // inference request, so one person using chat reaches 3 in a period.
+    // `store` is refused only after a user has spent a container's grace
+    // (GRACE_REQUESTS in 5 minutes): below that the requests are forwarded
+    // unmetered, DegradedChecks counts them and this alarm stays quiet.
+    const faultRefusals = Object.fromEntries(METERING_FAULT_REASONS.map((reason, i) => [
+      `r${i}`,
+      new cloudwatch.Metric({
+        namespace: 'Metering', metricName: 'DenyDecisions',
+        dimensionsMap: { Mode: 'ENFORCE', Reason: reason },
+        statistic: 'Sum', period: cdk.Duration.minutes(15),
+      }),
+    ]));
+    const faultRefusalAlarm = new cloudwatch.Alarm(this, 'FaultRefusalAlarm', {
+      alarmName: `${envPrefix}open-webui-metering-fault-refusals`,
+      alarmDescription:
+        'ENFORCE refused inference requests with 503 or 500 because metering itself is at fault '
+        + `(Reason ${METERING_FAULT_REASONS.join(', ')}). The reason is on the Metering/DenyDecisions `
+        + 'metric and in the interceptor\'s log; docs/METERING.md, "A request that cannot be metered".',
+      metric: new cloudwatch.MathExpression({
+        expression: Object.keys(faultRefusals).map((id) => `FILL(${id}, 0)`).join(' + '),
+        label: 'ENFORCE refusals for metering\'s own fault',
+        period: cdk.Duration.minutes(15),
+        usingMetrics: faultRefusals,
+      }),
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      threshold: 3,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    faultRefusalAlarm.addAlarmAction(new cwactions.SnsAction(this.alertsTopic));
 
     // ── Canaries: prove BOTH failure directions hourly (design §4.2/§4.8) ──
     // Block canary: over-quota synthetic user must get 429. Capture canary:
@@ -680,15 +731,36 @@ export class MeteringStack extends cdk.Stack {
     // ── Ops dashboard ───────────────────────────────────────────────────────
     const m = (name: string, stat = 'Sum', dims?: Record<string, string>) =>
       new cloudwatch.Metric({ namespace: 'Metering', metricName: name, statistic: stat, period: cdk.Duration.minutes(15), dimensionsMap: dims });
+    // DenyDecisions and DegradedChecks are published only with dimensions,
+    // and CloudWatch gives such a metric to no query without them. A search
+    // over the dimension names draws one line per combination of values that
+    // has reported, so a `Reason` the interceptor gains later appears by
+    // itself. Each line is labelled with its values: "ENFORCE quota".
+    const byDimension = (name: string, dims: string[]) => new cloudwatch.MathExpression({
+      expression: `SEARCH('{Metering,${dims.join(',')}} MetricName="${name}"', 'Sum', 900)`,
+      label: dims.map((d) => `\${PROP('Dim.${d}')}`).join(' '),
+      period: cdk.Duration.minutes(15),
+      usingMetrics: {},
+    });
     new cloudwatch.Dashboard(this, 'Dashboard', {
       dashboardName: `${envPrefix}open-webui-metering`,
       widgets: [[
         new cloudwatch.GraphWidget({ title: 'Spend (settled USD / 15 min)', left: [m('SettledUSD')], width: 8 }),
-        new cloudwatch.GraphWidget({ title: 'Calls settled / denies', left: [m('SettledCalls'), m('DenyDecisions')], width: 8 }),
-        new cloudwatch.GraphWidget({ title: 'Degraded checks (fail-open)', left: [m('DegradedChecks')], width: 8 }),
+        new cloudwatch.GraphWidget({ title: 'Calls settled', left: [m('SettledCalls')], width: 8 }),
+        new cloudwatch.GraphWidget({
+          title: 'Refused (ENFORCE) or would have been (OBSERVE), by reason',
+          left: [byDimension('DenyDecisions', ['Mode', 'Reason'])],
+          width: 8,
+        }),
       ], [
+        new cloudwatch.GraphWidget({
+          title: 'Degraded checks, by reason',
+          left: [byDimension('DegradedChecks', ['Reason'])],
+          width: 8,
+        }),
         new cloudwatch.GraphWidget({ title: 'Sweeper (orphaned estimates)', left: [m('SweptEstimates'), m('SweptEstimateUSD')], width: 8 }),
         new cloudwatch.GraphWidget({ title: 'Canaries (failures)', left: [m('BlockCanaryFailure'), m('CaptureCanaryFailure')], width: 8 }),
+      ], [
         new cloudwatch.GraphWidget({ title: 'Reconciliation drift % (ALL)', left: [m('ReconciliationDriftPct', 'Maximum', { Model: 'ALL' })], width: 8 }),
       ]],
     });

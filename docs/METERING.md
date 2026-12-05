@@ -767,10 +767,37 @@ until its manifest is cleaned up.
 | Nightly reconciliation | Compares D-2 ledger token totals with the Cost Explorer usage types the stack's own account was billed in the stack's Region, above a volume floor ([what it compares](#what-the-reconciliation-compares)) | Deployment/project-isolated invoice accuracy: two deployments in one account and Region share the comparison |
 | Group stream rollup | Provides a low-cost advisory aggregate; a batch whose counter write fails part-way is retried from its first failed record, so the rows before it are added once | Exactly-once team accounting under stream redelivery: a write applied but answered with an error, or an invocation that ends without an answer, is added again; a row the function cannot read is logged and left out of the counter |
 
-The CloudWatch dashboard includes degraded checks, but the stack does not create
-a dedicated `DegradedChecks` alarm, and none on `DenyDecisions`. To tell
-requests that were not metered from requests over a limit, read `DenyDecisions`
-by its `Mode` and `Reason` dimensions.
+The alarm `…-fault-refusals` notifies the alerts topic when ENFORCE refuses
+inference for metering's own fault: 3 or more `DenyDecisions` in one 15-minute
+period with `Mode` = `ENFORCE` and a `Reason` answered 503 or 500
+(`no_key_url`, `key_fetch`, `no_table`, `store`, `internal`). The alarm's state
+reason gives the count; the dashboard and the interceptor's log give the
+reason. The threshold is the stack's default (`infra/lib/metering-stack.ts`):
+one stray answer does not notify, and a missing setting or signing keys out of
+reach refuse every request, so a single person using chat reaches it. What it
+does not see: a store failure while each user stays within the grace budget
+(those requests are forwarded unmetered and counted on `DegradedChecks` with
+`Reason` = `store`, and are refused only past the budget), and the 500 of the
+last resort, when the interceptor's own error handling fails (counted on
+`DegradedChecks` with `Reason` = `outer`). A period with no such refusal does
+not breach, and OBSERVE, which refuses nothing, never raises it. The refusals
+that are the caller's (`quota`, `rate`, `contention`, the 401 reasons, `body`,
+`output_tokens`) have no alarm, and neither has `DegradedChecks`.
+
+`DenyDecisions` (dimensions `Mode` and `Reason`) and `DegradedChecks`
+(dimension `Reason`: `store`, a quota read or admission write that failed;
+`jwt`, a request that carried a token from which no verified subject came;
+`outer`, an error the interceptor did not expect) are published only with their
+dimensions, so CloudWatch returns them only to a query that names those
+dimensions. The CloudWatch dashboard and the console read both with a search
+over the dimension names, one line per value that has reported: a reason the
+interceptor gains later appears without a change. The console's dashboard
+shows requests refused (ENFORCE) or that would have been (OBSERVE) by reason,
+with the limit decisions (`quota`, `rate`, `contention`) marked apart from the
+requests that were not metered; **Module health** shows degraded checks by
+reason. Where `contention` is frequent, one user sends more requests at once
+than the admission's retries absorb. A search finds a series only if it
+reported in the last two weeks.
 
 Each canary owns the policy row of its synthetic user, and the block canary
 that user's counter for the month: every run sets the policy's limits again

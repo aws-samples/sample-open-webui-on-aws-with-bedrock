@@ -739,14 +739,35 @@ _RANGES = {"3h": (3 * 3600, 300), "24h": (24 * 3600, 900), "7d": (7 * 86400, 360
 _SERIES = [
     ("spend_usd", "SettledUSD", "Sum", None),
     ("settled_calls", "SettledCalls", "Sum", None),
-    ("denies", "DenyDecisions", "Sum", None),
-    ("degraded_checks", "DegradedChecks", "Sum", None),
     ("swept_estimates", "SweptEstimates", "Sum", None),
     ("swept_usd", "SweptEstimateUSD", "Sum", None),
     ("block_canary_failures", "BlockCanaryFailure", "Sum", None),
     ("capture_canary_failures", "CaptureCanaryFailure", "Sum", None),
     ("drift_pct", "ReconciliationDriftPct", "Maximum", {"Model": "ALL"}),
 ]
+
+
+# Metrics the interceptor publishes only with dimensions. CloudWatch answers a
+# query without dimensions with nothing for these, and a query that names
+# values would miss a `Reason` added later, so each is asked with a search
+# over its dimension names: one series per combination of values that has
+# reported. (A search finds a series only if it reported in the last two
+# weeks, and at most 500 of them.)
+_BREAKDOWNS = [
+    ("denies", "DenyDecisions", ("Mode", "Reason")),
+    ("degraded_checks", "DegradedChecks", ("Reason",)),
+]
+_LABEL_SEP = "|"
+
+
+def _breakdown_query(i: int, name: str, dims: tuple, period: int) -> dict:
+    return {
+        "Id": f"b{i}",
+        "Expression": f"SEARCH('{{Metering,{','.join(dims)}}} MetricName=\"{name}\"', 'Sum', {period})",
+        # the label of each series found is its dimension values, in order
+        "Label": _LABEL_SEP.join(f"${{PROP('Dim.{d}')}}" for d in dims),
+        "Period": period,
+    }
 
 
 def _metrics(range_key: str) -> dict:
@@ -762,18 +783,44 @@ def _metrics(range_key: str) -> dict:
             "Label": key,
             "MetricStat": {"Metric": metric, "Period": period, "Stat": stat},
         })
-    res = _client("cloudwatch").get_metric_data(
-        MetricDataQueries=queries,
-        StartTime=now - datetime.timedelta(seconds=seconds),
-        EndTime=now,
-        ScanBy="TimestampAscending",
-    )
+    by_id = {}
+    for i, (key, name, dims) in enumerate(_BREAKDOWNS):
+        queries.append(_breakdown_query(i, name, dims, period))
+        by_id[f"b{i}"] = (key, dims)
+
     series = {}
-    for r in res.get("MetricDataResults", []):
-        series[r["Label"]] = [
-            [int(t.timestamp()), v] for t, v in zip(r.get("Timestamps", []), r.get("Values", []))
+    found = {key: {} for key, _name, _dims in _BREAKDOWNS}  # key → dimension values → points
+    kwargs = {}
+    cw = _client("cloudwatch")
+    while True:
+        res = cw.get_metric_data(
+            MetricDataQueries=queries,
+            StartTime=now - datetime.timedelta(seconds=seconds),
+            EndTime=now,
+            ScanBy="TimestampAscending",
+            **kwargs,
+        )
+        for r in res.get("MetricDataResults", []):
+            points = [[int(t.timestamp()), v] for t, v in zip(r.get("Timestamps", []), r.get("Values", []))]
+            if r.get("Id") in by_id:
+                key, dims = by_id[r["Id"]]
+                values = tuple(str(r.get("Label", "")).split(_LABEL_SEP))
+                if len(values) == len(dims):
+                    found[key].setdefault(values, []).extend(points)
+            else:
+                # a long range comes in pages: a series continues on the next
+                series.setdefault(r["Label"], []).extend(points)
+        if not res.get("NextToken"):
+            break
+        kwargs = {"NextToken": res["NextToken"]}
+
+    breakdowns = {}
+    for key, _name, dims in _BREAKDOWNS:
+        breakdowns[key] = [
+            {**{d.lower(): v for d, v in zip(dims, values)}, "points": points}
+            for values, points in sorted(found[key].items()) if points
         ]
-    return {"range": range_key, "period_seconds": period, "series": series}
+    return {"range": range_key, "period_seconds": period, "series": series, "breakdowns": breakdowns}
 
 
 def _expression_label(alarm: dict) -> str:
