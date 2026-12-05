@@ -64,6 +64,7 @@ export interface MeteringStackProps extends cdk.StackProps {
  *   RPM#<sub>#<minute> / RPM       per-minute rate buckets (TTL)
  *   EST#<key> / EST                open admission estimates (sweeper-resolved)
  *   LEDGER#<yyyy-mm-dd> / ts#key   append-only usage ledger (TTL ~15 months)
+ *   IDEM#<key>[#in#out] / IDEM     one per settled usage event (same TTL as its ledger row)
  *   AUDIT#<yyyy-mm-dd> / ts#actor  admin-action audit records
  */
 export class MeteringStack extends cdk.Stack {
@@ -186,7 +187,7 @@ export class MeteringStack extends cdk.Stack {
       logRetention: logs.RetentionDays.ONE_MONTH,
       deadLetterQueue: debitDlq,
     });
-    // Debit writes ledger/EST/counters + reads estimates — table-scoped only.
+    // Debit writes ledger/IDEM/EST/counters + reads estimates — table-scoped only.
     this.table.grantReadWriteData(debitFn);
     this.alertsTopic.grantPublish(debitFn);
     debitFn.addToRolePolicy(metricsPolicy);

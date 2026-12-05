@@ -198,16 +198,39 @@ normalization. If no nonzero usage is persisted, the outlet emits nothing.
 
 The debit Lambda prices the event and attempts one DynamoDB transaction that:
 
+- inserts the idempotency row `IDEM#<idempotency key>`;
 - inserts a unique `LEDGER#<day>` row;
 - adds actual USD/input/output/request counts to the monthly user counter;
 - subtracts the matched reservation; and
 - changes the matched estimate from OPEN to SETTLED.
 
-Provider response ID is the preferred idempotency input. Duplicate ledger puts
-are counted and skipped. Estimate matching uses the oldest OPEN estimate for the
-same subject and canonical model from a bounded query; concurrent requests can
+Provider response ID is the preferred idempotency input. The idempotency row
+does not hold the event time, so a second delivery of the same usage is one
+debit even when it carries another time; it expires with its ledger row. A
+response ID is the whole key. Any other key (chat and message ID, estimate key,
+or subject and event time) is extended with the event's input and output token
+counts, because two model calls can share it: a reply continued on the same
+message is a second call under the same message ID, and it is a debit of its
+own that consumes its own estimate. Duplicates are counted (`DuplicateSettles`)
+and write nothing; a duplicate response ID whose token counts differ from the
+settled row is also counted in `DuplicateSettleMismatch`, and the first debit
+stands. A debit settled before the idempotency row existed is recognised only
+when its redelivery carries the same event time.
+
+Estimate matching uses the oldest OPEN estimate for the same subject and
+canonical model. All OPEN estimates share one index partition, so the lookup
+reads it page by page until it finds a match or the partition ends, for at most
+`ESTIMATE_LOOKUP_MAX_PAGES` pages (default 10, about 1 MB each). When that
+bound stops a lookup, `EstimateLookupTruncated` is emitted, the usage still
+lands, and the reservation waits for the sweeper (which refunds it, or in
+`settle` mode debits it in addition to the usage). Concurrent requests can
 associate an event with the wrong same-model estimate even though the actual
 usage still lands once.
+
+A model with no price row settles at $0 and is flagged unpriced. A price read
+that fails is different: it is not cached, the invocation fails, and after the
+retries the event is kept in the debit DLQ, whose alarm fires. Nothing is
+settled at $0 because the catalog could not be read.
 
 Ledger rows expire after roughly 15 months. User counters and policies do not
 use the same TTL. Resetting a counter does not delete ledger history or close
@@ -407,9 +430,48 @@ Also inspect:
 
 ### Redrive debit failures
 
-Failed events land in the metering debit DLQ. Settlement ledger puts are
-idempotent, but redrive only after fixing the failure and reviewing the event
-shape. Verify `DuplicateSettles` and user counters after replay.
+Failed events land in the metering debit DLQ. Settlement is idempotent per
+usage event, but redrive only after fixing the failure and reviewing the
+event shape. Verify `DuplicateSettles` and user counters after replay.
+
+After a pricing outage (the catalog rows could not be read), the queue holds
+the usage events of that period, none of them settled. Nothing consumes the
+queue, and each message's body is the usage event itself, so a redrive hands
+each body back to the debit function. Once a read of the table succeeds again,
+run this with the deployment's resource prefix; it takes one message at a
+time, invokes the function with it, and deletes the message only after the
+invocation was accepted (202):
+
+```bash
+QUEUE_URL=$(aws sqs get-queue-url --queue-name <prefix>open-webui-metering-debit-dlq \
+  --query QueueUrl --output text)
+while :; do
+  MSG=$(aws sqs receive-message --queue-url "$QUEUE_URL" --visibility-timeout 120 \
+    --wait-time-seconds 5 --query 'Messages[0].[ReceiptHandle,Body]' --output text)
+  if [ -z "$MSG" ] || [ "$MSG" = "None" ]; then break; fi
+  HANDLE=${MSG%%$'\t'*}
+  BODY=${MSG#*$'\t'}
+  STATUS=$(aws lambda invoke --function-name <prefix>open-webui-metering-debit \
+    --invocation-type Event --cli-binary-format raw-in-base64-out \
+    --payload "$BODY" --query StatusCode --output text /dev/null)
+  if [ "$STATUS" != 202 ]; then echo "invoke answered $STATUS; message kept"; break; fi
+  aws sqs delete-message --queue-url "$QUEUE_URL" --receipt-handle "$HANDLE"
+done
+```
+
+An event that fails again comes back to the queue after the function's
+retries, so the redrive is finished when the queue stays empty: the DLQ alarm
+returns to OK, the users' counters show the usage of the period, and
+`DuplicateSettles` counts the events that had settled already. Such an event (a
+message sent twice, or an invocation that failed after its transaction was
+written) changes nothing when it is redriven: no ledger row, counter or
+estimate is written. The queue keeps a message for 14 days.
+
+By then the sweeper has usually closed the reservations of those requests. In
+the default `refund` mode the redriven usage is the only debit. In `settle`
+mode the sweeper has already debited the estimate, so compare the swept ledger
+rows of the period (`source` `SWEEPER`) with the queue before replaying, or the
+same request is charged twice.
 
 ### Roll back enforcement
 
@@ -474,7 +536,11 @@ stack does not delete the metering table (above).
 - Input estimate uses serialized bytes rather than provider tokenization.
 - All-lane persisted usage is not guaranteed by the interceptor.
 - Direct gateway traffic normally refunds after 15 minutes.
-- Estimate matching is oldest same-subject/same-model within a bounded query.
+- Estimate matching is oldest same-subject/same-model, within a bounded number
+  of index pages.
+- Two usage events with one response ID are one debit, the first, even when
+  their token counts differ (`DuplicateSettleMismatch`). Without a response ID,
+  two events with the same key and the same token counts are one debit.
 - Missing rates settle at $0 and do not block.
 - Group rollup can double-add after partial stream redelivery.
 - Reconciliation is account-wide and D-2, not an invoice subsystem.
