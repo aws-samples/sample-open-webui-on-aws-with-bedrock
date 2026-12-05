@@ -233,6 +233,18 @@ if (meteringEnabled) {
   meteringStack.addDependency(gatewayStack);
 }
 
+// A function of the operator's on the distribution's viewer requests
+// (lib/app-edge.ts). Everywhere else an empty value is a setting left out;
+// here that would take the function off a distribution that has one, so an
+// empty value is refused wherever this deployment would read it.
+for (const key of ['edgeViewerRequestArn', ...(envKey ? [`${envKey}EdgeViewerRequestArn`] : [])]) {
+  const scopedInFile = envKey ? key !== 'edgeViewerRequestArn' : true;
+  if (app.node.tryGetContext(key) === '' || (scopedInFile && fileConfig[key] === '')) {
+    throw new Error(`${key} is empty: give a function version ARN, or leave the setting out for no function.`);
+  }
+}
+const edgeViewerRequestArn = getDeploymentConfig('edgeViewerRequestArn');
+
 // Open WebUI container image, pinned by digest: -c openWebuiImage=…@sha256:…
 // or `openWebuiImage` in deploy.config.json. Required; there is no default.
 const openWebuiImage: string | undefined = getDeploymentConfig('openWebuiImage');
@@ -258,6 +270,7 @@ const computeStack = new ComputeStack(app, `${prefix}Compute`, {
   certificateArn,
   waf: getDeploymentConfig('waf'),
   webAclArn: getDeploymentConfig('webAclArn'),
+  edgeViewerRequestArn,
   openWebuiImage,
   appEnv: getAppEnv(),
   cpu: fargateCpu ? Number(fargateCpu) : undefined,

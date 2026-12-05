@@ -19,6 +19,9 @@ const PREFIX_LIST = 'pl-3b927c52'; // test/offline.ts
 const MANAGED_SECURITY_HEADERS = '67f7725c-6f97-4210-82d7-5512b31e9d03';
 const CERTIFICATE = 'arn:aws:acm:us-east-1:111111111111:certificate/00000000-0000-0000-0000-000000000000';
 const WEB_ACL = 'arn:aws:wafv2:us-east-1:111111111111:global/webacl/example/00000000-0000-0000-0000-000000000000';
+// An invented function of the operator's: the sample makes none.
+const EDGE_FUNCTION = 'arn:aws:lambda:us-east-1:111111111111:function:example-viewer-request';
+const EDGE_FUNCTION_VERSION = `${EDGE_FUNCTION}:7`;
 const TIMEOUT = 240_000;
 
 function distribution(compute: Template): Record<string, any> {
@@ -49,6 +52,33 @@ describe('the application\'s distribution, as deployed by default', () => {
     // One behavior: nothing is served past the policy.
     expect(config.CacheBehaviors ?? []).toEqual([]);
   });
+
+  test('no function runs at the edge: the default behavior has no LambdaFunctionAssociations key', () => {
+    expect(config.DefaultCacheBehavior).not.toHaveProperty('LambdaFunctionAssociations');
+    expect(JSON.stringify(s.templates)).not.toContain('LambdaFunctionAssociations');
+  });
+
+  test('-c edgeViewerRequestArn puts exactly that version on viewer requests, and changes nothing else in any stack', () => {
+    const withFunction = synthesize([...ARGS, '-c', `edgeViewerRequestArn=${EDGE_FUNCTION_VERSION}`]);
+    if (withFunction.status !== 0) throw new Error(withFunction.output);
+    const behavior = distribution(withFunction.templates['OpenWebUI-Compute']).DefaultCacheBehavior;
+    // The whole association: no IncludeBody, so the function is not handed request bodies.
+    expect(behavior.LambdaFunctionAssociations).toEqual([
+      { EventType: 'viewer-request', LambdaFunctionARN: EDGE_FUNCTION_VERSION },
+    ]);
+    // No function, role or statement comes with it: without that one key
+    // the templates are the default deployment's, resource for resource.
+    // (CDKMetadata is CDK's own list of the construct types in use, which
+    // the imported version adds to; it is no resource of the deployment.)
+    delete behavior.LambdaFunctionAssociations;
+    const resources = (synthesis: Synthesis) => Object.fromEntries(
+      Object.entries(synthesis.templates).map(([name, template]) => {
+        const { CDKMetadata: _metadata, ...rest } = template.Resources;
+        return [name, { ...template, Resources: rest }];
+      }),
+    );
+    expect(resources(withFunction)).toEqual(resources(s));
+  }, TIMEOUT);
 
   test('requests are logged to a bucket of the stack that is private, TLS only, and expires what it holds', () => {
     expect(config.Logging.Prefix).toBe('cloudfront/');
@@ -253,6 +283,49 @@ describe('the web ACL option', () => {
     ['a web ACL of another region', ['-c', `webAclArn=${WEB_ACL.replace('us-east-1', 'eu-west-1')}`], 'webAclArn must be a CloudFront web ACL'],
   ])('%s is refused', (_what, extra, message) => {
     expect(refused([...ARGS, ...extra])).toContain(message);
+  }, TIMEOUT);
+
+  test.each([
+    ['$LATEST', `${EDGE_FUNCTION}:$LATEST`],
+    ['an alias', `${EDGE_FUNCTION}:live`],
+    ['a function with no version', EDGE_FUNCTION],
+    ['a version of another region', EDGE_FUNCTION_VERSION.replace('us-east-1', 'eu-west-1')],
+    ['a version number with something after it', `${EDGE_FUNCTION_VERSION}:live`],
+    ['version 0', `${EDGE_FUNCTION}:0`],
+    ['something that is not a function', WEB_ACL],
+  ])('edgeViewerRequestArn: %s is refused, and the message says what CloudFront takes', (_what, arn) => {
+    const output = refused([...ARGS, '-c', `edgeViewerRequestArn=${arn}`]);
+    expect(output).toContain('edgeViewerRequestArn must be a numbered version of a Lambda function in us-east-1');
+    expect(output).toContain(`Got ${JSON.stringify(arn)}.`);
+  }, TIMEOUT);
+
+  test('edgeViewerRequestArn given empty is refused: an empty value must not take the function off', () => {
+    expect(refused([...ARGS, '-c', 'edgeViewerRequestArn='])).toContain('edgeViewerRequestArn is empty');
+  }, TIMEOUT);
+
+  test('edgeViewerRequestArn in the config file: a named environment reads its own key, and only a string is taken', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-edge-test-'));
+    try {
+      const file = path.join(dir, 'deploy.config.json');
+      const args = [...CREDENTIAL_FREE_ARGS, ...IMAGE_ARGS, ...ADDRESS_ARGS,
+        '-c', `deployConfig=${file}`, '-c', 'metering=off', '-c', 'environment=dev'];
+      // The plain key is the default deployment's: the dev deployment does not take it.
+      fs.writeFileSync(file, JSON.stringify({
+        edgeViewerRequestArn: `${EDGE_FUNCTION}:1`, devEdgeViewerRequestArn: EDGE_FUNCTION_VERSION,
+      }));
+      const s = synthesize(args);
+      if (s.status !== 0) throw new Error(s.output);
+      expect(distribution(s.templates['OpenWebUI-Dev-Compute']).DefaultCacheBehavior.LambdaFunctionAssociations).toEqual([
+        { EventType: 'viewer-request', LambdaFunctionARN: EDGE_FUNCTION_VERSION },
+      ]);
+
+      fs.writeFileSync(file, JSON.stringify({ devEdgeViewerRequestArn: [EDGE_FUNCTION_VERSION] }));
+      expect(refused(args)).toContain('edgeViewerRequestArn must be a numbered version');
+      fs.writeFileSync(file, JSON.stringify({ devEdgeViewerRequestArn: '' }));
+      expect(refused(args)).toContain('devEdgeViewerRequestArn is empty');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   }, TIMEOUT);
 
   test('waf=on outside us-east-1 is refused and says what to do instead', () => {

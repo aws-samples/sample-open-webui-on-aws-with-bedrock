@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT-0
 import * as cdk from 'aws-cdk-lib';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
+import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as wafv2 from 'aws-cdk-lib/aws-wafv2';
 
@@ -10,6 +11,13 @@ export const WAF_RATE_LIMIT = 3000;
 
 /** A web ACL CloudFront can use: scope CLOUDFRONT, which exists only in us-east-1 (`global`). */
 const CLOUDFRONT_WEB_ACL_ARN = /^arn:aws[a-z-]*:wafv2:us-east-1:\d{12}:global\/webacl\/[^/]+\/[0-9a-f-]+$/;
+
+/**
+ * A function CloudFront can run at the edge: a numbered version, in
+ * us-east-1. `$LATEST` and an alias have no number and are refused here, as
+ * CloudFront refuses them at deploy.
+ */
+const EDGE_FUNCTION_VERSION_ARN = /^arn:aws:lambda:us-east-1:\d{12}:function:[A-Za-z0-9_-]{1,64}:[1-9]\d*$/;
 
 export interface AppEdgeOptions {
   /**
@@ -20,11 +28,22 @@ export interface AppEdgeOptions {
   waf?: string;
   /** Context `webAclArn`: an existing CloudFront web ACL, instead of `waf=on`. */
   webAclArn?: string;
+  /**
+   * Context `edgeViewerRequestArn`: a Lambda@Edge function version of the
+   * operator's own, run on every viewer request of the default behavior.
+   * Nothing is created for it here: no function, no role, no statement.
+   */
+  edgeViewerRequestArn?: unknown;
 }
 
 export interface AppEdge {
   /** For the distribution's default behavior. */
   responseHeadersPolicy: cloudfront.IResponseHeadersPolicy;
+  /**
+   * For the distribution's default behavior: the operator's viewer-request
+   * function when one is named, otherwise undefined (no association).
+   */
+  edgeLambdas?: cloudfront.EdgeLambda[];
   /** For the distribution itself. */
   distribution: Pick<cloudfront.DistributionProps, 'enableLogging' | 'logBucket' | 'logFilePrefix' | 'webAclId'>;
   /**
@@ -38,7 +57,8 @@ export interface AppEdge {
 
 /**
  * What the application's distribution carries at the edge: response headers,
- * an access log, a TLS floor and, when asked for, a web ACL.
+ * an access log, a TLS floor and, when asked for, a web ACL and a
+ * viewer-request function of the operator's.
  */
 export function appEdge(stack: cdk.Stack, options: AppEdgeOptions): AppEdge {
   // Standard logging writes through the bucket's ACL (the log-delivery
@@ -72,6 +92,7 @@ export function appEdge(stack: cdk.Stack, options: AppEdgeOptions): AppEdge {
     // to mean something is the application's to state (its
     // CONTENT_SECURITY_POLICY setting).
     responseHeadersPolicy: cloudfront.ResponseHeadersPolicy.SECURITY_HEADERS,
+    edgeLambdas: edgeViewerRequest(stack, options.edgeViewerRequestArn),
     // TLS 1.2 and 1.3 with forward-secret AEAD ciphers only. Stated, so that
     // the floor is this file's and not a default of the CDK version in use.
     minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021,
@@ -82,6 +103,24 @@ export function appEdge(stack: cdk.Stack, options: AppEdgeOptions): AppEdge {
       webAclId: webAclArn(stack, options),
     },
   };
+}
+
+function edgeViewerRequest(stack: cdk.Stack, arn: unknown): cloudfront.EdgeLambda[] | undefined {
+  if (arn === undefined) return undefined;
+  // From deploy.config.json the value can be any JSON: only a string is read.
+  if (typeof arn !== 'string' || !EDGE_FUNCTION_VERSION_ARN.test(arn)) {
+    throw new Error(
+      'edgeViewerRequestArn must be a numbered version of a Lambda function in us-east-1 '
+      + '(arn:aws:lambda:us-east-1:<account>:function:<name>:<version number>): CloudFront runs no other region\'s '
+      + `function, no $LATEST and no alias. Got ${JSON.stringify(arn)}.`,
+    );
+  }
+  // The request body is not handed to the function (CloudFront's default):
+  // a viewer-request function that decides on headers and cookies needs none.
+  return [{
+    eventType: cloudfront.LambdaEdgeEventType.VIEWER_REQUEST,
+    functionVersion: lambda.Version.fromVersionArn(stack, 'EdgeViewerRequest', arn),
+  }];
 }
 
 function webAclArn(stack: cdk.Stack, options: AppEdgeOptions): string | undefined {

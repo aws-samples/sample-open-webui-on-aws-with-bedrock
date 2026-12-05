@@ -206,6 +206,32 @@ Know these before you turn it on:
 Blocked and allowed counts are CloudWatch metrics of the web ACL (`AWS/WAFV2`,
 Region `Global`); sampled requests are in the AWS WAF console.
 
+### A function of your own in front of the application (Lambda@Edge)
+
+The application's distribution runs no function by default. If you already
+have a Lambda@Edge function that must see every request before the
+application does (an organization's own sign-in or address check, for
+example), give the ARN of one of its numbered versions as
+`edgeViewerRequestArn` (CDK context, or `infra/deploy.config.json`; a
+deployment made with `--environment` reads `devEdgeViewerRequestArn` or
+`prodEdgeViewerRequestArn`). The distribution then runs that version on every
+viewer request of its default behavior, without the request body. The function,
+its execution role and its published version are yours: create them in
+`us-east-1` before the deploy, with a role that `edgelambda.amazonaws.com` and
+`lambda.amazonaws.com` can assume. The sample creates no function, role or
+permission for it, and synthesis refuses `$LATEST`, an alias, another Region
+or an empty value, because CloudFront takes a numbered version in `us-east-1`
+only. The identity that deploys needs, on that function, what CloudFront asks
+for when it attaches one (`lambda:GetFunction` and `lambda:EnableReplication*`,
+and `iam:CreateServiceLinkedRole` the first time an account uses Lambda@Edge).
+With the setting, every request from outside goes to your function first,
+and what it answers is what the caller gets: a health or smoke check from
+outside (`/health` included) sees the function's answer unless the function
+lets the request through, and the alarms in this guide keep watching the load
+balancer's targets behind it. To run a new version of the function,
+change the ARN and deploy again; removing the setting removes the function
+from the distribution.
+
 ### Data layer: backups and failover
 
 Three settings of the Data stack. None has a `deploy.sh` flag: give each as

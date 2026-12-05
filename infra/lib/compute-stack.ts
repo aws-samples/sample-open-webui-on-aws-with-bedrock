@@ -45,6 +45,12 @@ export interface ComputeStackProps extends cdk.StackProps {
   /** Context `webAclArn`: an existing CloudFront web ACL for the distribution, instead of `waf=on`. */
   webAclArn?: string;
   /**
+   * Context `edgeViewerRequestArn`: a Lambda@Edge function version of the
+   * operator's own for the distribution's viewer requests. Unset: none.
+   * Validated in lib/app-edge.ts, whatever JSON the config file holds.
+   */
+  edgeViewerRequestArn?: unknown;
+  /**
    * Open WebUI container image, pinned by digest (`name@sha256:…`). Required:
    * there is no default, and a tag is refused. From `-c openWebuiImage=…` or
    * `openWebuiImage` in infra/deploy.config.json, where deploy.sh keeps it.
@@ -567,9 +573,13 @@ export class ComputeStack extends cdk.Stack {
 
     const vpcOrigin = origins.VpcOrigin.withVpcOrigin(vpcOriginResource);
 
-    // Response headers, access log, the optional web ACL, and the TLS floor
-    // for a custom domain.
-    const edge = appEdge(this, { waf: props.waf, webAclArn: props.webAclArn });
+    // Response headers, access log, the optional web ACL, the optional
+    // viewer-request function, and the TLS floor for a custom domain.
+    const edge = appEdge(this, {
+      waf: props.waf,
+      webAclArn: props.webAclArn,
+      edgeViewerRequestArn: props.edgeViewerRequestArn,
+    });
 
     const distributionProps: cloudfront.DistributionProps = {
       defaultBehavior: {
@@ -579,6 +589,7 @@ export class ComputeStack extends cdk.Stack {
         cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
         originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER,
         responseHeadersPolicy: edge.responseHeadersPolicy,
+        ...(edge.edgeLambdas ? { edgeLambdas: edge.edgeLambdas } : {}),
       },
       ...edge.distribution,
       ...(props.domainName && props.certificateArn
