@@ -195,3 +195,514 @@ def test_alarm_list_names_what_an_expression_alarm_watches(monkeypatch):
         ("open-webui-metering-block-canary", "BlockCanaryFailure"),
         ("open-webui-metering-unlabelled", "m1 / m2"),
     ]
+
+
+# ── policy input, asynchronous refresh, counter reset ───────────────────────
+
+import decimal  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+
+from botocore.exceptions import ClientError  # noqa: E402
+
+
+def _call(route, body=None, sub="admin-1", path=None, raw=None):
+    event = {
+        "routeKey": route,
+        "pathParameters": path or {},
+        "requestContext": {"authorizer": {"jwt": {"claims": {"sub": sub, "cognito:groups": "[admin]"}}}},
+        "body": raw if raw is not None else json.dumps(body if body is not None else {}),
+    }
+    r = admin.handler(event, None)
+    return r["statusCode"], json.loads(r["body"])
+
+
+def _audits(fake, action=None):
+    rows = [v for (pk, _sk), v in fake.items.items() if pk.startswith("AUDIT#")]
+    return [r for r in rows if action is None or r["action"]["S"] == action]
+
+
+def _canceled(codes):
+    return ClientError(
+        {"Error": {"Code": "TransactionCanceledException", "Message": "cancelled"},
+         "CancellationReasons": [{"Code": c} for c in codes]},
+        "TransactWriteItems",
+    )
+
+
+class FakeTable(FakeDdb):
+    """FakeDdb plus what a reset uses: the estimates index and transactions
+    that hold their conditions and apply SET and ADD, all or nothing."""
+
+    def __init__(self, page_size=1000):
+        super().__init__()
+        self.page_size = page_size
+        self.tx_calls: list = []
+        self.tx_script: list = []  # per call: None (apply), an exception, or a callable(tx)
+
+    def query(self, IndexName=None, ExpressionAttributeValues=None, ExclusiveStartKey=None, **kw):
+        assert IndexName == "estimates"
+        v = ExpressionAttributeValues
+        if ":sub" not in v:  # the sweeper's query: OPEN and older than its cutoff
+            assert kw["KeyConditionExpression"] == "#s = :open AND created_at < :cutoff"
+            assert kw["ExpressionAttributeNames"] == {"#s": "state"}
+            return {"Items": [it for it in self.items.values() if it.get("state") == v[":open"]
+                              and int(it["created_at"]["N"]) < int(v[":cutoff"]["N"])]}
+        # the index is keyed on state; user and window are a filter on its rows
+        assert kw["KeyConditionExpression"] == "#s = :open" and kw["FilterExpression"] == "#sub = :sub AND #w = :w"
+        assert kw["ExpressionAttributeNames"] == {"#s": "state", "#sub": "sub", "#w": "window"}
+        assert v[":open"] == {"S": "OPEN"} and set(v) == {":open", ":sub", ":w"}
+        rows = sorted(
+            (it for it in self.items.values()
+             if it.get("state") == v[":open"] and it.get("sub") == v[":sub"] and it.get("window") == v[":w"]),
+            key=lambda it: it["pk"]["S"],
+        )
+        start = int(ExclusiveStartKey["n"]["N"]) if ExclusiveStartKey else 0
+        out = {"Items": rows[start:start + self.page_size]}
+        if start + self.page_size < len(rows):
+            out["LastEvaluatedKey"] = {"n": {"N": str(start + self.page_size)}}
+        return out
+
+    def transact_write_items(self, TransactItems=None):
+        self.tx_calls.append(TransactItems)
+        step = self.tx_script.pop(0) if self.tx_script else None
+        if isinstance(step, Exception):
+            raise step
+        if callable(step):
+            step(TransactItems)
+        assert len(TransactItems) <= 100
+        codes = []
+        for action in TransactItems:
+            u = action["Update"]
+            item = self.items.get((u["Key"]["pk"]["S"], u["Key"]["sk"]["S"]), {})
+            cond = u.get("ConditionExpression")
+            assert cond in (None, "#s = :open")
+            # DynamoDB refuses a name or a value that no expression uses
+            text = u["UpdateExpression"] + " " + (cond or "")
+            for ref in list(u.get("ExpressionAttributeNames", {})) + list(u["ExpressionAttributeValues"]):
+                assert re.search(re.escape(ref) + r"\b", text), (ref, text)
+            if cond:
+                assert u["ExpressionAttributeNames"]["#s"] == "state"
+            held = cond is None or item.get("state") == u["ExpressionAttributeValues"][":open"]
+            codes.append("None" if held else "ConditionalCheckFailed")
+        if set(codes) != {"None"}:
+            raise _canceled(codes)
+        for action in TransactItems:
+            u = action["Update"]
+            key = (u["Key"]["pk"]["S"], u["Key"]["sk"]["S"])
+            item = self.items.setdefault(key, dict(u["Key"]))
+            names, values = u.get("ExpressionAttributeNames", {}), u["ExpressionAttributeValues"]
+            clauses = re.findall(r"(SET|ADD) (.+?)(?= SET | ADD |$)", u["UpdateExpression"])
+            assert " ".join(k + " " + body for k, body in clauses) == u["UpdateExpression"]
+            for kind, body in clauses:
+                for part in body.split(", "):
+                    if kind == "SET":
+                        attr, ref = part.split(" = ")
+                        item[names.get(attr, attr)] = values[ref]
+                    else:
+                        attr, ref = part.split(" ")
+                        was = decimal.Decimal(item.get(attr, {"N": "0"})["N"])
+                        item[attr] = {"N": format(was + decimal.Decimal(values[ref]["N"]), "f")}
+        return {}
+
+
+@pytest.fixture
+def table(monkeypatch):
+    fake = FakeTable()
+    monkeypatch.setattr(admin, "ddb", fake)
+    monkeypatch.setattr(admin.time, "sleep", lambda s: None)
+    return fake
+
+
+FUTURE = 4_000_000_000  # epoch seconds, year 2096
+
+REFUSED = [
+    # (body, the field the 400 names)
+    ({"hard_limit_usd": "five"}, "hard_limit_usd"),
+    ({"hard_limit_usd": None}, "hard_limit_usd"),
+    ({"hard_limit_usd": True}, "hard_limit_usd"),
+    ({"hard_limit_usd": [5]}, "hard_limit_usd"),
+    ({"hard_limit_usd": {"usd": 5}}, "hard_limit_usd"),
+    ({"hard_limit_usd": -1}, "hard_limit_usd"),
+    ({"hard_limit_usd": -0.01}, "hard_limit_usd"),
+    ({"hard_limit_usd": "nan"}, "hard_limit_usd"),
+    ({"hard_limit_usd": "inf"}, "hard_limit_usd"),
+    ({"hard_limit_usd": 1e300}, "hard_limit_usd"),
+    ({"hard_limit_usd": "1_000"}, "hard_limit_usd"),
+    ({"hard_limit_usd": " 5 "}, "hard_limit_usd"),
+    ({"hard_limit_usd": ""}, "hard_limit_usd"),
+    ({"hard_limit_usd": "0x10"}, "hard_limit_usd"),
+    ({"hard_limit_usd": "-5"}, "hard_limit_usd"),
+    ({"hard_limit_usd": 1e-200}, "hard_limit_usd"),
+    ({"hard_limit_usd": 5, "soft_limit_usd": "x"}, "soft_limit_usd"),
+    ({"hard_limit_usd": 5, "soft_limit_usd": -1}, "soft_limit_usd"),
+    ({"hard_limit_usd": 5, "soft_limit_usd": 5.01}, "soft_limit_usd"),
+    ({"hard_limit_usd": 5, "rpm_limit": 1.5}, "rpm_limit"),
+    ({"hard_limit_usd": 5, "rpm_limit": "ten"}, "rpm_limit"),
+    ({"hard_limit_usd": 5, "rpm_limit": -1}, "rpm_limit"),
+    ({"hard_limit_usd": 5, "rpm_limit": False}, "rpm_limit"),
+    ({"hard_limit_usd": 5, "rpm_limit": 1e30}, "rpm_limit"),
+    ({"hard_limit_usd": 5, "until": 1}, "until"),
+    ({"hard_limit_usd": 5, "until": 0}, "until"),
+    ({"hard_limit_usd": 5, "until": "soon"}, "until"),
+    ({"hard_limit_usd": 5, "until": FUTURE + 0.5}, "until"),
+    ({"hard_limit_usd": 5, "until": FUTURE * 1000}, "until"),  # milliseconds
+]
+
+
+@pytest.mark.parametrize("body,field", REFUSED)
+def test_policy_and_override_refuse_a_bad_value_and_name_the_field(table, body, field):
+    for route, extra, path in (
+        ("PUT /policy/{scope}", {}, {"scope": "USER#u-2"}),
+        ("POST /override", {"sub": "u-2"}, {}),
+    ):
+        status, out = _call(route, {**body, **extra}, path=path)
+        assert status == 400, (route, body, out)
+        assert out["field"] == field and out["error"].startswith(field + ":"), out
+    assert table.items == {}  # nothing stored, nothing audited
+
+
+@pytest.mark.parametrize("raw,field", [
+    ('{"hard_limit_usd": NaN}', "hard_limit_usd"),
+    ('{"hard_limit_usd": Infinity}', "hard_limit_usd"),
+    ('{"hard_limit_usd": -Infinity}', "hard_limit_usd"),
+    ('{"hard_limit_usd": 1e999}', "hard_limit_usd"),
+    ('{"hard_limit_usd": 5, "soft_limit_usd": NaN}', "soft_limit_usd"),
+    ('{"hard_limit_usd": 5, "rpm_limit": Infinity}', "rpm_limit"),
+    ('{"hard_limit_usd": 5, "until": NaN}', "until"),
+])
+def test_policy_refuses_the_non_finite_numbers_a_json_parser_lets_through(table, raw, field):
+    status, out = _call("PUT /policy/{scope}", raw=raw, path={"scope": "DEFAULT"})
+    assert (status, out["field"]) == (400, field), out
+    assert table.items == {}
+
+
+def test_a_body_that_is_not_an_object_is_a_400(table):
+    for raw in ("[1]", '"x"', "5", "null"):
+        status, _out = _call("PUT /policy/{scope}", raw=raw, path={"scope": "DEFAULT"})
+        assert status == 400, raw
+    assert table.items == {}
+
+
+def test_zero_is_accepted_for_the_hard_limit_and_the_request_rate(table):
+    status, out = _call("PUT /policy/{scope}", {"hard_limit_usd": 0, "rpm_limit": 0, "soft_limit_usd": 3},
+                        path={"scope": "DEFAULT"})
+    assert status == 200, out
+    row = table.items[("POLICY#DEFAULT", "POLICY")]
+    # 0 is no limit, so a soft limit above it is not refused
+    assert (row["hard_limit_usd"]["N"], row["rpm_limit"]["N"], row["soft_limit_usd"]["N"]) == ("0.0", "0", "3.0")
+    assert len(_audits(table, "PUT_POLICY")) == 1
+    status, out = _call("POST /override", {"sub": "u-2", "hard_limit_usd": 0, "rpm_limit": 0})
+    assert status == 200, out
+    row = table.items[("POLICY#USER#u-2", "POLICY")]
+    assert (row["hard_limit_usd"]["N"], row["rpm_limit"]["N"]) == ("0.0", "0")
+
+
+def test_a_number_written_as_text_is_taken_and_until_must_be_after_now(table, monkeypatch):
+    monkeypatch.setattr(admin.time, "time", lambda: 1_800_000_000.5)
+    status, out = _call("PUT /policy/{scope}", {"hard_limit_usd": "12.5", "soft_limit_usd": "1e1", "rpm_limit": "7"},
+                        path={"scope": "DEFAULT"})
+    assert status == 200, out
+    row = table.items[("POLICY#DEFAULT", "POLICY")]
+    assert (row["hard_limit_usd"]["N"], row["soft_limit_usd"]["N"], row["rpm_limit"]["N"]) == ("12.5", "10.0", "7")
+    for until, want in ((1_799_999_999, 400), (1_800_000_000, 400), (1_800_000_001, 200)):
+        status, out = _call("PUT /policy/{scope}", {"hard_limit_usd": 5, "until": until}, path={"scope": "USER#u-2"})
+        assert status == want, (until, out)
+        assert want == 200 or out["field"] == "until"
+
+
+def test_a_valid_policy_is_stored_as_given(table):
+    status, out = _call("POST /override", {"sub": "u-2", "hard_limit_usd": "12.5", "soft_limit_usd": 12.5,
+                                            "rpm_limit": 60.0, "until": FUTURE, "note": "launch week"})
+    assert status == 200, out
+    row = table.items[("POLICY#USER#u-2", "POLICY")]
+    assert row["hard_limit_usd"]["N"] == "12.5" and row["soft_limit_usd"]["N"] == "12.5"
+    assert row["rpm_limit"]["N"] == "60" and row["override_until"]["N"] == str(FUTURE)
+    # the soft limit defaults to the hard limit, the rate to 30, and null is absent
+    status, _ = _call("PUT /policy/{scope}", {"hard_limit_usd": 7, "soft_limit_usd": None, "rpm_limit": None,
+                                               "until": None}, path={"scope": "DEFAULT"})
+    row = table.items[("POLICY#DEFAULT", "POLICY")]
+    assert status == 200 and (row["soft_limit_usd"]["N"], row["rpm_limit"]["N"]) == ("7.0", "30")
+    assert "override_until" not in row
+
+
+def test_pricing_refresh_is_started_asynchronously_and_answers_202(table, monkeypatch):
+    calls = []
+
+    class Lam:
+        def invoke(self, **kw):
+            calls.append(kw)
+            return {"StatusCode": 202}
+
+    monkeypatch.setitem(admin._clients, "lambda", Lam())
+    monkeypatch.setattr(admin, "PRICING_REFRESHER_FN", "refresher")
+    table.items[("PRICING#_CATALOG", "META")] = {
+        "pk": {"S": "PRICING#_CATALOG"}, "sk": {"S": "META"},
+        "refresh_generation": {"N": "7"}, "refreshed_at": {"N": "1700000000"}, "model_count": {"N": "40"},
+    }
+    status, out = _call("POST /pricing/refresh")
+    assert status == 202
+    assert out == {"started": True, "refresh_generation": 7, "refreshed_at": 1700000000}
+    assert calls == [{"FunctionName": "refresher", "InvocationType": "Event"}]
+    audit = _audits(table, "REFRESH_PRICING")
+    assert len(audit) == 1 and json.loads(audit[0]["before"]["S"])["refresh_generation"] == 7
+
+    # before the first refresh there is no generation to name
+    del table.items[("PRICING#_CATALOG", "META")]
+    status, out = _call("POST /pricing/refresh")
+    assert (status, out) == (202, {"started": True, "refresh_generation": None, "refreshed_at": None})
+
+    # an invocation that is refused is not audited as started
+    class Refusing:
+        def invoke(self, **kw):
+            raise ClientError({"Error": {"Code": "TooManyRequestsException"}}, "Invoke")
+
+    monkeypatch.setitem(admin._clients, "lambda", Refusing())
+    for key in [k for k in table.items if k[0].startswith("AUDIT#")]:
+        del table.items[key]
+    with pytest.raises(ClientError):
+        _call("POST /pricing/refresh")
+    assert _audits(table) == []
+
+    monkeypatch.setattr(admin, "PRICING_REFRESHER_FN", "")
+    assert _call("POST /pricing/refresh")[0] == 400
+
+
+W = "2026-07"
+COUNTER = ("USE#u-2#" + W, "COUNTER")
+
+
+def _seed(table, used="4.2", est="0.75", estimates=(("a", "0.5"), ("b", "0.25")), sub="u-2", window=W):
+    table.items[("USE#%s#%s" % (sub, window), "COUNTER")] = {
+        "pk": {"S": "USE#%s#%s" % (sub, window)}, "sk": {"S": "COUNTER"}, "w": {"S": window},
+        "used_usd": {"N": used}, "est_usd": {"N": est}, "alerted": {"S": "soft"}, "req_count": {"N": "9"},
+    }
+    for name, usd in estimates:
+        _estimate(table, name, usd, sub=sub, window=window)
+
+
+def _estimate(table, name, usd, sub="u-2", window=W, state="OPEN"):
+    table.items[("EST#est#" + name, "EST")] = {
+        "pk": {"S": "EST#est#" + name}, "sk": {"S": "EST"}, "state": {"S": state},
+        "sub": {"S": sub}, "window": {"S": window}, "usd": {"N": usd}, "created_at": {"N": "1"},
+    }
+
+
+def _state(table, name):
+    return table.items[("EST#est#" + name, "EST")]["state"]["S"]
+
+
+def _snapshot(table):
+    return json.dumps({"|".join(k): v for k, v in table.items.items()}, sort_keys=True)
+
+
+def test_reset_closes_the_open_estimates_of_that_user_and_window(table):
+    _seed(table)
+    _estimate(table, "other-user", "0.4", sub="u-3")
+    _estimate(table, "other-window", "0.3", window="2026-06")
+    _estimate(table, "settled", "0.2", state="SETTLED")
+    status, out = _call("POST /counter-reset", {"sub": "u-2", "window": W})
+    assert status == 200, out
+    assert out == {"reset": True, "sub": "u-2", "window": W, "estimates_closed": 2, "estimates_closed_usd": 0.75}
+    counter = table.items[COUNTER]
+    assert decimal.Decimal(counter["used_usd"]["N"]) == 0 and decimal.Decimal(counter["est_usd"]["N"]) == 0
+    assert counter["alerted"]["S"] == "" and counter["req_count"]["N"] == "9"
+    # a state the sweeper (OPEN only) and the debit function (OPEN only) leave alone
+    assert admin.RESET_STATE == "RESET"
+    assert (_state(table, "a"), _state(table, "b")) == ("RESET", "RESET")
+    assert (_state(table, "other-user"), _state(table, "other-window"), _state(table, "settled")) == (
+        "OPEN", "OPEN", "SETTLED")
+    assert len(table.tx_calls) == 1  # the counter and both estimates, one write
+    audit = _audits(table, "COUNTER_RESET")
+    assert len(audit) == 1 and audit[0]["target"]["S"] == "u-2#" + W
+    assert json.loads(audit[0]["before"]["S"])["used_usd"] == 4.2
+    assert json.loads(audit[0]["after"]["S"]) == {"used_usd": 0, "estimates_closed": 2, "estimates_closed_usd": 0.75}
+
+
+def test_reset_keeps_on_the_counter_an_estimate_it_did_not_close(table):
+    # est_usd holds 1.0: the two estimates the index shows and one admitted a
+    # moment ago that it does not show yet. That one settles later and takes
+    # its 0.25 off: the counter must still hold it.
+    _seed(table, est="1.0")
+    assert _call("POST /counter-reset", {"sub": "u-2", "window": W})[0] == 200
+    assert decimal.Decimal(table.items[COUNTER]["est_usd"]["N"]) == decimal.Decimal("0.25")
+    assert decimal.Decimal(table.items[COUNTER]["used_usd"]["N"]) == 0
+
+
+def test_reset_of_a_user_with_no_counter_and_no_estimates(table):
+    status, out = _call("POST /counter-reset", {"sub": "u-9", "window": W})
+    assert status == 200 and out["estimates_closed"] == 0
+    counter = table.items[("USE#u-9#" + W, "COUNTER")]
+    assert (counter["used_usd"]["N"], counter["est_usd"]["N"], counter["w"]["S"]) == ("0", "0", W)
+
+
+def test_reset_that_meets_a_conflict_is_tried_again_and_passes(table, monkeypatch):
+    _seed(table)
+    waits, ceilings = [], []
+    monkeypatch.setattr(admin.time, "sleep", waits.append)
+
+    def uniform(low, high):
+        ceilings.append((low, high))
+        return high / 2
+
+    monkeypatch.setattr(admin.random, "uniform", uniform)
+    table.tx_script = [
+        _canceled(["TransactionConflict", "None", "None"]),  # an admission holds the counter
+        ClientError({"Error": {"Code": "TransactionConflictException"}}, "TransactWriteItems"),
+        _canceled(["None", "TransactionConflict", "None"]),  # a settlement holds an estimate
+    ]
+    status, out = _call("POST /counter-reset", {"sub": "u-2", "window": W})
+    assert status == 200 and out["estimates_closed"] == 2, out
+    assert len(table.tx_calls) == 4 and len(waits) == 3
+    # each wait is drawn at random below a ceiling that doubles
+    assert ceilings == [(0, 0.05), (0, 0.1), (0, 0.2)] and waits == [0.025, 0.05, 0.1]
+    assert decimal.Decimal(table.items[COUNTER]["used_usd"]["N"]) == 0
+    assert _state(table, "a") == _state(table, "b") == "RESET"
+    assert len(_audits(table, "COUNTER_RESET")) == 1
+
+
+def test_reset_answers_409_when_the_conflict_outlasts_its_tries(table):
+    _seed(table)
+    before = _snapshot(table)
+    table.tx_script = [_canceled(["TransactionConflict", "None", "None"])] * admin.RESET_ATTEMPTS
+    status, out = _call("POST /counter-reset", {"sub": "u-2", "window": W})
+    assert status == 409 and "busy" in out["error"] and "try again" in out["error"], out
+    assert admin.RESET_ATTEMPTS == 5 and len(table.tx_calls) == 5
+    assert _snapshot(table) == before  # counter and estimates as they were, no audit row
+    assert _audits(table) == []
+
+
+def test_estimates_closed_by_others_between_tries_do_not_spend_the_conflict_bound(table):
+    n = 8
+    _seed(table, used="3", est="0.08", estimates=[("e%d" % i, "0.01") for i in range(n)])
+
+    def settle(i):
+        def step(_tx):
+            # another writer settles one estimate (and takes it off est_usd) before this try
+            table.items[("EST#est#e%d" % i, "EST")]["state"] = {"S": "SETTLED"}
+            est = decimal.Decimal(table.items[COUNTER]["est_usd"]["N"]) - decimal.Decimal("0.01")
+            table.items[COUNTER]["est_usd"] = {"N": format(est, "f")}
+        return step
+
+    # seven tries each find one estimate no longer OPEN: more rounds than the conflict bound
+    table.tx_script = [settle(i) for i in range(7)]
+    status, out = _call("POST /counter-reset", {"sub": "u-2", "window": W})
+    assert status == 200 and out["estimates_closed"] == 1, out
+    assert len(table.tx_calls) == 8 > admin.RESET_ATTEMPTS
+    counter = table.items[COUNTER]
+    assert decimal.Decimal(counter["used_usd"]["N"]) == 0 and decimal.Decimal(counter["est_usd"]["N"]) == 0
+
+
+def test_a_cancellation_that_names_no_cause_is_not_tried_for_ever(table):
+    _seed(table)
+    table.tx_script = [_canceled(["None", "None", "None"])]
+    with pytest.raises(ClientError):
+        _call("POST /counter-reset", {"sub": "u-2", "window": W})
+    assert len(table.tx_calls) == 1 and _audits(table) == []
+
+
+def test_the_sweeper_leaves_an_estimate_a_reset_closed(table, monkeypatch):
+    import importlib.util
+    _seed(table)
+    stale = dict(table.items[("EST#est#a", "EST")])  # as a late index read still shows it: OPEN
+    assert _call("POST /counter-reset", {"sub": "u-2", "window": W})[0] == 200
+    monkeypatch.setenv("TABLE", "t")
+    spec = importlib.util.spec_from_file_location(
+        "sweeper_for_reset", pathlib.Path(__file__).resolve().parent.parent / "sweeper" / "index.py")
+    sweeper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sweeper)
+    monkeypatch.setattr(sweeper, "ddb", table)
+    monkeypatch.setattr(sweeper, "_metric", lambda *a, **k: None)
+    after_reset = _snapshot(table)
+    sweeper.handler({}, None)  # its query asks for OPEN: a RESET estimate is not in it
+    assert sweeper._resolve(stale, 2_000_000_000) == 0.0  # and its write holds only on OPEN
+    assert _snapshot(table) == after_reset
+
+
+def test_reset_leaves_an_estimate_settled_meanwhile_to_its_settlement(table):
+    _seed(table)
+
+    def settle_a(_tx):
+        # the debit function settles estimate a between the index read and the write
+        table.items[("EST#est#a", "EST")]["state"] = {"S": "SETTLED"}
+        table.items[COUNTER]["est_usd"] = {"N": "0.25"}
+
+    table.tx_script = [settle_a]
+    status, out = _call("POST /counter-reset", {"sub": "u-2", "window": W})
+    assert status == 200 and (out["estimates_closed"], out["estimates_closed_usd"]) == (1, 0.25), out
+    assert (_state(table, "a"), _state(table, "b")) == ("SETTLED", "RESET")
+    # a's 0.5 came off once (by its settlement), b's 0.25 once (by the reset)
+    assert decimal.Decimal(table.items[COUNTER]["est_usd"]["N"]) == 0
+    assert len(table.tx_calls) == 2 and len(table.tx_calls[1]) == 2
+
+
+def test_reset_fails_on_a_cancellation_that_is_not_a_conflict(table):
+    _seed(table)
+    before = _snapshot(table)
+    table.tx_script = [_canceled(["ThrottlingError", "None", "None"])]
+    with pytest.raises(ClientError):
+        _call("POST /counter-reset", {"sub": "u-2", "window": W})
+    assert _snapshot(table) == before
+
+
+def test_reset_closes_more_estimates_than_one_transaction_holds_in_pages(table):
+    n = admin.RESET_PAGE * 2 + 5
+    _seed(table, used="3", est=format(decimal.Decimal("0.01") * n, "f"),
+          estimates=[("e%03d" % i, "0.01") for i in range(n)])
+    table.page_size = 50  # the index answers in pages too
+
+    seen = []
+
+    def between(_tx):
+        # what an admission arriving between two transactions reads
+        c = table.items[COUNTER]
+        still_open = sum(1 for (pk, _), it in table.items.items()
+                         if pk.startswith("EST#") and it["state"]["S"] == "OPEN")
+        seen.append((c["used_usd"]["N"], decimal.Decimal(c["est_usd"]["N"]), still_open))
+
+    table.tx_script = [None, between, between]
+    status, out = _call("POST /counter-reset", {"sub": "u-2", "window": W})
+    assert status == 200 and out["estimates_closed"] == n, out
+    assert [len(tx) for tx in table.tx_calls] == [100, 100, 6]
+    # spend as before the reset, and exactly the estimates still open
+    assert seen == [("3", decimal.Decimal("0.01") * (n - 99), n - 99),
+                    ("3", decimal.Decimal("0.01") * (n - 198), n - 198)]
+    counter = table.items[COUNTER]
+    assert decimal.Decimal(counter["used_usd"]["N"]) == 0 and decimal.Decimal(counter["est_usd"]["N"]) == 0
+    assert len(_audits(table, "COUNTER_RESET")) == 1
+
+
+def test_reset_stopped_between_pages_says_what_it_closed_and_claims_no_reset(table):
+    n = admin.RESET_PAGE + 3
+    _seed(table, used="3", est=format(decimal.Decimal("0.01") * n, "f"),
+          estimates=[("e%03d" % i, "0.01") for i in range(n)])
+    table.tx_script = [None] + [_canceled(["TransactionConflict"] + ["None"] * 3)] * admin.RESET_ATTEMPTS
+    status, out = _call("POST /counter-reset", {"sub": "u-2", "window": W})
+    assert status == 409 and out["estimates_closed"] == admin.RESET_PAGE, out
+    counter = table.items[COUNTER]
+    # spend not reset; est_usd holds the three estimates still open
+    assert counter["used_usd"]["N"] == "3" and decimal.Decimal(counter["est_usd"]["N"]) == decimal.Decimal("0.03")
+    assert _audits(table, "COUNTER_RESET") == []
+    partial = _audits(table, "COUNTER_RESET_INCOMPLETE")
+    assert len(partial) == 1 and json.loads(partial[0]["after"]["S"])["estimates_closed"] == admin.RESET_PAGE
+
+
+def test_reset_that_fails_after_a_page_records_what_stands(table):
+    n = admin.RESET_PAGE + 3
+    _seed(table, used="3", est=format(decimal.Decimal("0.01") * n, "f"),
+          estimates=[("e%03d" % i, "0.01") for i in range(n)])
+    table.tx_script = [None, _canceled(["ThrottlingError"] + ["None"] * 3)]
+    with pytest.raises(ClientError):
+        _call("POST /counter-reset", {"sub": "u-2", "window": W})
+    assert table.items[COUNTER]["used_usd"]["N"] == "3"
+    assert _audits(table, "COUNTER_RESET") == []
+    partial = _audits(table, "COUNTER_RESET_INCOMPLETE")
+    assert len(partial) == 1 and json.loads(partial[0]["after"]["S"])["estimates_closed"] == admin.RESET_PAGE
+
+
+def test_reset_refuses_its_own_caller_and_a_bad_window(table):
+    assert _call("POST /counter-reset", {"sub": "admin-1"})[0] == 403
+    assert _call("POST /counter-reset", {"sub": "u-2", "window": "2026-7"})[0] == 400
+    assert _call("POST /counter-reset", {"sub": "u-2", "window": 202607})[0] == 400
+    assert _call("POST /counter-reset", {"sub": ["u-2"]})[0] == 400
+    assert table.items == {} and table.tx_calls == []

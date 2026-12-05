@@ -195,7 +195,7 @@ export default function DashboardPage() {
                   ),
                 },
                 { id: 'spend', header: 'Spend', cell: (u: UserRow) => <Box textAlign="right">{usd(u.total_usd)}</Box>, width: 110 },
-                { id: 'limit', header: 'Limit', cell: (u: UserRow) => <Box textAlign="right">{usd(u.hard_limit_usd)}</Box>, width: 100 },
+                { id: 'limit', header: 'Limit', cell: (u: UserRow) => <Box textAlign="right">{u.hard_limit_usd === 0 ? 'No limit' : usd(u.hard_limit_usd)}</Box>, width: 100 },
                 { id: 'status', header: 'Status', cell: (u: UserRow) => <QuotaStatus pct={u.pct_of_limit} />, width: 140 },
               ]}
               empty={

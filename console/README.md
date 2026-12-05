@@ -27,7 +27,11 @@ client in the existing Cognito user pool. It stores the OIDC session in browser
 
 Group policies/counters are advisory. A policy's `until` value is a cleanup
 marker, not automatic expiry; an operator must delete the policy when it ends.
-A counter reset does not rewrite ledger history or close estimates.
+A counter reset does not rewrite ledger history; it sets recorded spend to 0
+and closes the user's open estimates of that month. In a policy, a hard limit
+or a request rate of 0 means no limit. **Refresh from AWS** starts a run and
+shows its result when the catalog records it (`docs/METERING.md`, "Console and
+API").
 
 ## Deployed build
 

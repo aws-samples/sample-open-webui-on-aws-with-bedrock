@@ -3,7 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api';
 
-/** Fetch-on-mount + manual refresh with loading/error state. */
+/** Fetch-on-mount + manual refresh with loading/error state; setData takes an
+ *  answer the caller fetched itself. */
 export function useApiData<T>(path: string | null) {
   const [data, setData] = useState<T | null>(null);
   const [loading, setLoading] = useState(true);
@@ -29,5 +30,5 @@ export function useApiData<T>(path: string | null) {
   }, [path]);
 
   useEffect(refresh, [refresh]);
-  return { data, loading, error, refresh };
+  return { data, loading, error, refresh, setData };
 }

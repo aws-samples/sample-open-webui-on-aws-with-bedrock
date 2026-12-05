@@ -12,17 +12,26 @@ self-service ones marked [self] below.
 Mutations (audited; self-target REJECTED — a second admin must act):
   PUT    /policy/{scope}        scope ∈ DEFAULT | GROUP#<name> | USER#<sub>
                                 body: {hard_limit_usd, soft_limit_usd?, rpm_limit?,
-                                       note?, until? (epoch — time-boxed override)}
+                                       note?, until? (epoch seconds, a cleanup marker)}
+                                hard_limit_usd and rpm_limit: 0 means no limit.
+                                400 names the field: not a finite number, negative,
+                                soft above a hard limit that is above 0, rpm_limit
+                                not a whole number, until not in the future.
   DELETE /policy/{scope}        remove a policy row (revert scope to inheritance)
   POST   /override              body: {sub, hard_limit_usd, until?, note?}
-  POST   /counter-reset         body: {sub, window?}
+                                (the same fields and checks as PUT /policy)
+  POST   /counter-reset         body: {sub, window?} — recorded spend to 0 and the
+                                subject's open estimates of that window closed
+                                (state RESET); 409 when the counter stays busy
   POST   /alert-subscriptions   body: {email}     (SNS confirmation email sent)
   DELETE /alert-subscriptions?arn=<subscriptionArn>
   PUT    /pricing/{model}       operator rate override, USD per 1M tokens
   DELETE /pricing/{model}       remove override (revert to published/unpriced)
   POST   /pricing/alias         bind a Price List name to a model id
   DELETE /pricing/alias/{name}  remove a binding
-  POST   /pricing/refresh       run the pricing refresher now
+  POST   /pricing/refresh       start the pricing refresher; answers 202 with the
+                                generation in force, the result is read from
+                                GET /pricing (meta.refresh_generation moves on)
 
 Reads:
   GET /config                   [self] module info for the console shell
@@ -53,14 +62,18 @@ never a table Scan (console decision D4).
 import base64
 import concurrent.futures
 import datetime
+import decimal
 import json
 import logging
+import math
 import os
+import random
 import re
 import sys
 import time
 
 import boto3
+from botocore.exceptions import ClientError
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 for _p in (_HERE, os.path.join(_HERE, "..")):  # Lambda task root / repo tree
@@ -208,17 +221,97 @@ def _get_policy(scope: str, consistent: bool = False) -> dict:
     return _plain(item)
 
 
+class BadField(ValueError):
+    """A request field the API refuses; the 400 names it."""
+
+    def __init__(self, field: str, problem: str):
+        super().__init__(f"{field}: {problem}")
+        self.field = field
+
+
+def _bad_field(e: BadField) -> dict:
+    return _resp(400, {"error": str(e), "field": e.field})
+
+
+# What the store and the readers of a policy can hold: a limit is 0 or a sum
+# of at least a millionth of a dollar; `until` is epoch seconds (ten digits).
+_MAX_LIMIT_USD = 1e9
+_MIN_LIMIT_USD = 1e-6
+_MAX_RPM = 1_000_000
+_MAX_EPOCH_S = 9_999_999_999
+
+
+# A number written as text: digits, an optional fraction, an optional exponent.
+_NUMBER_TEXT = re.compile(r"-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?")
+
+
+def _finite(body: dict, field: str) -> float:
+    """The field as a finite number: a JSON number, or text that is one."""
+    value = body[field]
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise BadField(field, "must be a number")
+    if isinstance(value, str) and not _NUMBER_TEXT.fullmatch(value):
+        raise BadField(field, "must be a number")
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        raise BadField(field, "must be a number") from None
+    if not math.isfinite(number):
+        raise BadField(field, "must be a finite number")
+    return number
+
+
+def _limit_usd(body: dict, field: str) -> float:
+    number = _finite(body, field)
+    if number < 0:
+        raise BadField(field, "must not be negative (0 means no limit)" if field == "hard_limit_usd"
+                       else "must not be negative")
+    if number > _MAX_LIMIT_USD or 0 < number < _MIN_LIMIT_USD:
+        raise BadField(field, f"must be 0 or between {_MIN_LIMIT_USD:.6f} and {int(_MAX_LIMIT_USD)}")
+    return number
+
+
+def _whole(body: dict, field: str, hi: int) -> int:
+    number = _finite(body, field)
+    if not number.is_integer():
+        raise BadField(field, "must be a whole number")
+    if number < 0:
+        raise BadField(field, "must not be negative")
+    if number > hi:
+        raise BadField(field, f"must be at most {hi}")
+    return int(number)
+
+
+def _policy_fields(body: dict, now: int) -> dict:
+    """The validated numbers of a policy or override body. BadField names the
+    field that is refused. 0 keeps its meaning for the hard limit and the
+    request rate: no limit."""
+    hard = _limit_usd(body, "hard_limit_usd")
+    soft = _limit_usd(body, "soft_limit_usd") if body.get("soft_limit_usd") is not None else hard
+    if hard > 0 and soft > hard:
+        raise BadField("soft_limit_usd", "must not be above hard_limit_usd")
+    rpm = _whole(body, "rpm_limit", _MAX_RPM) if body.get("rpm_limit") is not None else 30
+    fields = {"hard_limit_usd": hard, "soft_limit_usd": soft, "rpm_limit": rpm}
+    if body.get("until") is not None:
+        until = _whole(body, "until", _MAX_EPOCH_S)
+        if until <= now:
+            raise BadField("until", "must be a future time, in epoch seconds")
+        fields["until"] = until
+    return fields
+
+
 def _put_policy(scope: str, body: dict, actor: str) -> dict:
+    now = int(time.time())
+    fields = _policy_fields(body, now)
     # Audit before/after must be strongly consistent — an eventually-consistent
     # read right after put_item can record stale values (review finding).
     before = _get_policy(scope, consistent=True)
-    now = int(time.time())
     item = {
         "pk": {"S": f"POLICY#{scope}"},
         "sk": {"S": "POLICY"},
-        "hard_limit_usd": {"N": str(float(body["hard_limit_usd"]))},
-        "soft_limit_usd": {"N": str(float(body.get("soft_limit_usd", body["hard_limit_usd"])))},
-        "rpm_limit": {"N": str(int(body.get("rpm_limit", 30)))},
+        "hard_limit_usd": {"N": str(fields["hard_limit_usd"])},
+        "soft_limit_usd": {"N": str(fields["soft_limit_usd"])},
+        "rpm_limit": {"N": str(fields["rpm_limit"])},
         "updated_by": {"S": actor},
         "updated_at": {"N": str(now)},
         # estimates-GSI stamps: policies list as state=POLICY (console D4);
@@ -228,11 +321,8 @@ def _put_policy(scope: str, body: dict, actor: str) -> dict:
     }
     if body.get("note"):
         item["note"] = {"S": str(body["note"])[:500]}
-    if body.get("until"):
-        until = int(body["until"])
-        if until <= now:
-            raise ValueError("until must be a future epoch timestamp")
-        item["override_until"] = {"N": str(until)}
+    if "until" in fields:
+        item["override_until"] = {"N": str(fields["until"])}
     ddb.put_item(TableName=TABLE, Item=item)
     after = _get_policy(scope, consistent=True)
     _audit(actor, "PUT_POLICY", scope, before, after)
@@ -1125,15 +1215,179 @@ def _pricing_meta() -> dict:
     }
 
 
-def _refresh_pricing(actor: str) -> dict:
-    """Trigger the pricing refresher Lambda synchronously (bounded work: ~2 offer
-    files). Returns its result so the console shows the new model count."""
+def _refresh_pricing(actor: str) -> tuple[int, dict]:
+    """Start the pricing refresher and answer at once: a run can take minutes
+    and this function has seconds. The answer carries the generation in force
+    when the run was asked for; the run's result is the catalog's own record
+    (GET /pricing, meta), whose refresh_generation moves on when it ends. The
+    refresher's asynchronous invocations are not retried (the stack sets that),
+    so one request is one run."""
     if not PRICING_REFRESHER_FN:
-        return {"error": "pricing refresher not configured"}
-    resp = _client("lambda").invoke(FunctionName=PRICING_REFRESHER_FN, InvocationType="RequestResponse")
-    payload = json.loads(resp["Payload"].read() or "{}")
-    _audit(actor, "REFRESH_PRICING", "catalog", {}, payload if isinstance(payload, dict) else {})
-    return payload
+        return 400, {"error": "pricing refresher not configured"}
+    meta = unwrap_item(ddb.get_item(
+        TableName=TABLE, Key={"pk": {"S": "PRICING#_CATALOG"}, "sk": {"S": "META"}}, ConsistentRead=True,
+    ).get("Item") or {})
+    in_force = {"refresh_generation": meta.get("refresh_generation"), "refreshed_at": meta.get("refreshed_at")}
+    _client("lambda").invoke(FunctionName=PRICING_REFRESHER_FN, InvocationType="Event")
+    _audit(actor, "REFRESH_PRICING", "catalog", in_force, {"started": True})
+    return 202, {"started": True, **in_force}
+
+
+# ── counter reset ───────────────────────────────────────────────────────────
+
+RESET_ATTEMPTS = 5
+RESET_BACKOFF_S = 0.05
+RESET_BACKOFF_MAX_S = 0.4
+# One transaction holds 100 writes: the counter and 99 estimates.
+RESET_PAGE = 99
+# The state of an estimate a reset closed. The sweeper and the debit function
+# act only on OPEN, so neither subtracts it from the counter again.
+RESET_STATE = "RESET"
+
+
+class CounterBusy(Exception):
+    """Other writes held the counter through every try of a reset's write."""
+
+    def __init__(self, closed: int, closed_usd: decimal.Decimal):
+        super().__init__("counter busy")
+        self.closed, self.closed_usd = closed, closed_usd
+
+
+def _usd_n(value: decimal.Decimal) -> dict:
+    return {"N": format(value, "f") if value else "0"}
+
+
+def _open_estimates_of(sub: str, window: str) -> list:
+    """Every OPEN estimate of the subject in the window, as (key, usd). All
+    OPEN estimates share one index partition: it is read to its end."""
+    kwargs = {
+        "TableName": TABLE,
+        "IndexName": "estimates",
+        "KeyConditionExpression": "#s = :open",
+        "FilterExpression": "#sub = :sub AND #w = :w",
+        "ExpressionAttributeNames": {"#s": "state", "#sub": "sub", "#w": "window"},
+        "ExpressionAttributeValues": {":open": {"S": "OPEN"}, ":sub": {"S": sub}, ":w": {"S": window}},
+    }
+    found = []
+    while True:
+        page = ddb.query(**kwargs)
+        for it in page.get("Items", []):
+            found.append((it["pk"]["S"], decimal.Decimal(it.get("usd", {}).get("N", "0"))))
+        lek = page.get("LastEvaluatedKey")
+        if not lek:
+            return found
+        kwargs["ExclusiveStartKey"] = lek
+
+
+def _reset_tx(counter_key: dict, window: str, estimates: list, last: bool, now: int) -> list:
+    """One transaction of a reset: the counter, then the estimates it closes.
+
+    The counter loses exactly what the closed estimates added to est_usd, and
+    each estimate is closed only while it is still OPEN, so no estimate is
+    taken off the counter twice: not by this reset and a settlement, and not
+    by two resets. The last transaction also sets recorded spend to 0."""
+    total = sum((usd for _pk, usd in estimates), decimal.Decimal(0))
+    update = "SET updated_at = :now, w = :w"
+    values = {":now": {"N": str(now)}, ":w": {"S": window}, ":neg": _usd_n(-total)}
+    if last:
+        update = "SET used_usd = :z, alerted = :none, updated_at = :now, w = :w"
+        values.update({":z": {"N": "0"}, ":none": {"S": ""}})
+    tx = [{"Update": {
+        "TableName": TABLE,
+        "Key": counter_key,
+        "UpdateExpression": update + " ADD est_usd :neg",
+        "ExpressionAttributeValues": values,
+    }}]
+    for pk, _usd in estimates:
+        tx.append({"Update": {
+            "TableName": TABLE,
+            "Key": {"pk": {"S": pk}, "sk": {"S": "EST"}},
+            "UpdateExpression": "SET #s = :reset, reset_at = :now",
+            "ConditionExpression": "#s = :open",
+            "ExpressionAttributeNames": {"#s": "state"},
+            "ExpressionAttributeValues": {
+                ":reset": {"S": RESET_STATE}, ":open": {"S": "OPEN"}, ":now": {"N": str(now)}},
+        }})
+    return tx
+
+
+def _reset_write(counter_key: dict, window: str, estimates: list, last: bool, now: int) -> list:
+    """Write one transaction of a reset; returns the estimates it closed.
+
+    While an admission, a settlement or the sweeper holds the counter or an
+    estimate in a transaction of its own, DynamoDB refuses this one
+    (TransactionConflict) and the SDK does not repeat it: it is tried again
+    after a short random wait, RESET_ATTEMPTS times in all. An estimate that
+    was settled or swept since it was read is no longer OPEN: it is left to
+    the writer that closed it and the rest is tried again. Such a round is
+    not a conflict and is not counted as one. Returns None when RESET_ATTEMPTS
+    tries met a conflict; nothing of this transaction was written then."""
+    conflicts = 0
+    while True:
+        if not estimates and not last:
+            return []
+        tx = _reset_tx(counter_key, window, estimates, last, now)
+        try:
+            ddb.transact_write_items(TransactItems=tx)
+            return estimates
+        except ClientError as e:
+            code = e.response.get("Error", {}).get("Code", "")
+            if code == "TransactionCanceledException":
+                codes = [r.get("Code") or "None" for r in e.response.get("CancellationReasons") or []]
+                if len(codes) != len(tx) or set(codes) - {"None", "ConditionalCheckFailed", "TransactionConflict"}:
+                    raise
+                still_open = [est for est, c in zip(estimates, codes[1:]) if c != "ConditionalCheckFailed"]
+                if "TransactionConflict" not in codes:
+                    if len(still_open) == len(estimates):
+                        raise  # a refusal with no cause this function knows
+                    # Not a conflict and not counted as one: each such round
+                    # drops at least one estimate, so there are at most
+                    # RESET_PAGE of them.
+                    estimates = still_open
+                    continue
+                estimates = still_open
+            elif code != "TransactionConflictException":
+                raise
+        conflicts += 1
+        if conflicts >= RESET_ATTEMPTS:
+            return None
+        ceiling = min(RESET_BACKOFF_MAX_S, RESET_BACKOFF_S * 2 ** (conflicts - 1))
+        time.sleep(random.uniform(0, ceiling))  # nosec B311 — jitter, not a secret
+
+
+def _reset_counter(sub: str, window: str, actor: str) -> dict:
+    """Recorded spend to 0 and the subject's open estimates of the window
+    closed. CounterBusy when a transaction's tries are spent.
+
+    More than RESET_PAGE estimates are closed in several transactions, each
+    whole in itself (the estimates it closes and their sum off est_usd); the
+    last one sets used_usd to 0. Between two of them the counter holds the
+    spend of before the reset and exactly the estimates still open."""
+    counter_key = {"pk": {"S": f"USE#{sub}#{window}"}, "sk": {"S": "COUNTER"}}
+    # Strongly consistent so the audit row's "before" is the counter as it
+    # was, not a stale replica.
+    before = _plain(ddb.get_item(TableName=TABLE, Key=counter_key, ConsistentRead=True).get("Item"))
+    estimates = _open_estimates_of(sub, window)
+    pages = [estimates[i:i + RESET_PAGE] for i in range(0, len(estimates), RESET_PAGE)] or [[]]
+    now = int(time.time())
+    closed, closed_usd = 0, decimal.Decimal(0)
+    for n, page in enumerate(pages):
+        try:
+            done = _reset_write(counter_key, window, page, n == len(pages) - 1, now)
+            if done is None:
+                raise CounterBusy(closed, closed_usd)
+        except Exception:
+            if closed:
+                # earlier transactions stand: say what they closed, not a reset
+                _audit(actor, "COUNTER_RESET_INCOMPLETE", f"{sub}#{window}", before,
+                       {"estimates_closed": closed, "estimates_closed_usd": float(closed_usd)})
+            raise
+        closed += len(done)
+        closed_usd += sum((usd for _pk, usd in done), decimal.Decimal(0))
+    after = {"used_usd": 0, "estimates_closed": closed, "estimates_closed_usd": float(closed_usd)}
+    _audit(actor, "COUNTER_RESET", f"{sub}#{window}", before, after)
+    return {"reset": True, "sub": sub, "window": window,
+            "estimates_closed": closed, "estimates_closed_usd": float(closed_usd)}
 
 
 # ── handler ─────────────────────────────────────────────────────────────────
@@ -1150,6 +1404,8 @@ def handler(event, context):
         body = json.loads(event.get("body") or "{}")
     except ValueError:
         return _resp(400, {"error": "invalid JSON body"})
+    if not isinstance(body, dict):
+        return _resp(400, {"error": "the JSON body must be an object"})
 
     # ── self-service routes (any authenticated pool user) ──
     if route == "GET /usage/me":
@@ -1259,8 +1515,8 @@ def handler(event, context):
             return _resp(403, {"error": "self-targeted policy changes are rejected; a second admin must act"})
         try:
             return _resp(200, _put_policy(scope, body, actor))
-        except (ValueError, TypeError) as e:
-            return _resp(400, {"error": str(e)})
+        except BadField as e:
+            return _bad_field(e)
 
     if route == "DELETE /policy/{scope}":
         scope = path_params.get("scope", "")
@@ -1272,41 +1528,32 @@ def handler(event, context):
 
     if route == "POST /override":
         sub = body.get("sub", "")
-        if not sub or "hard_limit_usd" not in body:
+        if not sub or not isinstance(sub, str) or "hard_limit_usd" not in body:
             return _resp(400, {"error": "sub and hard_limit_usd required"})
         if sub == actor:
             return _resp(403, {"error": "self-targeted overrides are rejected; a second admin must act"})
         try:
             return _resp(200, _put_policy(f"USER#{sub}", body, actor))
-        except (ValueError, TypeError) as e:
-            return _resp(400, {"error": str(e)})
+        except BadField as e:
+            return _bad_field(e)
 
     if route == "POST /counter-reset":
         sub = body.get("sub", "")
-        if not sub:
+        if not sub or not isinstance(sub, str):
             return _resp(400, {"error": "sub required"})
         if sub == actor:
             return _resp(403, {"error": "self-targeted resets are rejected; a second admin must act"})
         w = body.get("window") or window
-        if not _WINDOW_RE.match(w):
+        if not isinstance(w, str) or not _WINDOW_RE.match(w):
             return _resp(400, {"error": "window must be YYYY-MM"})
-        key = {"pk": {"S": f"USE#{sub}#{w}"}, "sk": {"S": "COUNTER"}}
-        # Strongly consistent so the audit row's "before" reflects the true
-        # pre-reset counter, not a stale replica (review finding).
-        before = _plain(ddb.get_item(TableName=TABLE, Key=key, ConsistentRead=True).get("Item"))
-        ddb.update_item(
-            TableName=TABLE,
-            Key=key,
-            UpdateExpression="SET used_usd = :z, est_usd = :z, alerted = :none, updated_at = :now, w = :w",
-            ExpressionAttributeValues={
-                ":z": {"N": "0"},
-                ":none": {"S": ""},
-                ":now": {"N": str(int(time.time()))},
-                ":w": {"S": w},
-            },
-        )
-        _audit(actor, "COUNTER_RESET", f"{sub}#{w}", before, {"used_usd": 0, "est_usd": 0})
-        return _resp(200, {"reset": True, "sub": sub, "window": w})
+        try:
+            return _resp(200, _reset_counter(sub, w, actor))
+        except CounterBusy as e:
+            out = {"error": "the counter is busy: other writes held it through every try. "
+                            "Recorded spend was not reset; try again."}
+            if e.closed:
+                out["estimates_closed"] = e.closed
+            return _resp(409, out)
 
     if route == "POST /alert-subscriptions":
         email = (body.get("email") or "").strip()
@@ -1341,7 +1588,6 @@ def handler(event, context):
         return _resp(200, _delete_price_override(path_params.get("model", ""), actor))
 
     if route == "POST /pricing/refresh":
-        out = _refresh_pricing(actor)
-        return _resp(400 if isinstance(out, dict) and "error" in out else 200, out)
+        return _resp(*_refresh_pricing(actor))
 
     return _resp(404, {"error": f"unknown route {route}"})

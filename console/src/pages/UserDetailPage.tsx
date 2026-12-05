@@ -134,7 +134,7 @@ export default function UserDetailPage() {
               <ProgressBar
                 value={Math.min(detail.pct_of_limit, 100)}
                 status={detail.pct_of_limit >= 100 ? 'error' : undefined}
-                label={`${usd(detail.total_usd)} of ${usd(hard)}`}
+                label={hard > 0 ? `${usd(detail.total_usd)} of ${usd(hard)}` : `${usd(detail.total_usd)}, no limit`}
                 additionalInfo={
                   detail.pct_of_limit >= 100
                     ? 'Over limit — new requests are blocked until a reset, a higher limit, or the window reset.'
@@ -142,7 +142,7 @@ export default function UserDetailPage() {
                       ? 'Approaching limit — the user has seen a warning toast.'
                       : undefined
                 }
-                description={`${detail.pct_of_limit.toFixed(1)}% of the hard limit`}
+                description={hard > 0 ? `${detail.pct_of_limit.toFixed(1)}% of the hard limit` : 'Hard limit 0: no limit'}
               />
               <ColumnLayout columns={3} variant="text-grid">
                 <div>
@@ -194,7 +194,7 @@ export default function UserDetailPage() {
               <ColumnLayout columns={3} variant="text-grid">
                 <div>
                   <Box variant="awsui-key-label">Hard limit</Box>
-                  <Box fontWeight="bold">{usd(hard)}</Box>
+                  <Box fontWeight="bold">{hard > 0 ? usd(hard) : 'No limit'}</Box>
                 </div>
                 <div>
                   <Box variant="awsui-key-label">Warn at</Box>

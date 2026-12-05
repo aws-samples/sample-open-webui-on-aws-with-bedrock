@@ -61,22 +61,22 @@ export function PolicyModal(props: {
     setErr(null);
     const hardN = parseFloat(hard);
     if (Number.isNaN(hardN) || hardN < 0) {
-      setErr('Hard limit must be a non-negative number (0 = block all).');
+      setErr('Hard limit must be a non-negative number (0 = no limit).');
       return;
     }
     const body: Record<string, unknown> = { hard_limit_usd: hardN };
     if (soft.trim() !== '') {
       const softN = parseFloat(soft);
-      if (Number.isNaN(softN) || softN < 0 || softN > hardN) {
+      if (Number.isNaN(softN) || softN < 0 || (hardN > 0 && softN > hardN)) {
         setErr('Soft (warn) limit must be between 0 and the hard limit.');
         return;
       }
       body.soft_limit_usd = softN;
     }
     if (rpm.trim() !== '') {
-      const rpmN = parseInt(rpm, 10);
-      if (Number.isNaN(rpmN) || rpmN < 0) {
-        setErr('Requests/minute must be a non-negative integer.');
+      const rpmN = Number(rpm);
+      if (!Number.isInteger(rpmN) || rpmN < 0) {
+        setErr('Requests/minute must be a non-negative whole number (0 = no limit).');
         return;
       }
       body.rpm_limit = rpmN;
@@ -133,7 +133,7 @@ export function PolicyModal(props: {
           {err && <Alert type="error">{err}</Alert>}
           <FormField
             label="Hard limit (USD per month)"
-            description="Requests are blocked once total spend reaches this amount."
+            description="Requests are blocked once total spend reaches this amount. 0 means no limit."
           >
             <Input value={hard} onChange={({ detail }) => setHard(detail.value)} type="number" inputMode="decimal" />
           </FormField>
@@ -143,7 +143,7 @@ export function PolicyModal(props: {
           >
             <Input value={soft} onChange={({ detail }) => setSoft(detail.value)} type="number" inputMode="decimal" />
           </FormField>
-          <FormField label="Requests per minute — optional" description="Per-user rate limit (default 30).">
+          <FormField label="Requests per minute — optional" description="Per-user rate limit (default 30). 0 means no limit.">
             <Input value={rpm} onChange={({ detail }) => setRpm(detail.value)} type="number" inputMode="numeric" />
           </FormField>
           <FormField

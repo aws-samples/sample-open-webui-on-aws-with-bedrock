@@ -25,6 +25,8 @@ const ACTION_COLOR: Record<string, 'blue' | 'red' | 'green' | 'grey'> = {
   DELETE_POLICY: 'red',
   OVERRIDE: 'blue',
   COUNTER_RESET: 'green',
+  COUNTER_RESET_INCOMPLETE: 'red',
+  REFRESH_PRICING: 'blue',
   SUBSCRIBE_ALERTS: 'grey',
   UNSUBSCRIBE_ALERTS: 'grey',
 };

@@ -119,7 +119,7 @@ export default function PoliciesPage() {
               ),
               minWidth: 260,
             },
-            { id: 'hard', header: 'Hard limit', cell: (p) => <Box textAlign="right">{usd(p.hard_limit_usd)}</Box>, width: 110 },
+            { id: 'hard', header: 'Hard limit', cell: (p) => <Box textAlign="right">{p.hard_limit_usd === 0 ? 'No limit' : usd(p.hard_limit_usd)}</Box>, width: 110 },
             { id: 'soft', header: 'Warn at', cell: (p) => <Box textAlign="right">{usd(p.soft_limit_usd)}</Box>, width: 100 },
             { id: 'rpm', header: 'Req/min', cell: (p) => <Box textAlign="right">{p.rpm_limit ?? '–'}</Box>, width: 90 },
             {

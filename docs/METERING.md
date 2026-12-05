@@ -88,7 +88,9 @@ Default interceptor values are:
 | Output clamp | 8,192 tokens | Applied to the lane's output-token field (`max_tokens`; `max_output_tokens` on Responses) before forwarding. An absent or `null` field is set to the clamp and a larger value is lowered to it. A whole number written as `256.0` is forwarded as `256`. A value that is not a positive integer is refused (`output_tokens` below). The estimate is priced at the value that is forwarded. |
 | Store-degradation grace | 10 requests per user, per container, per 5-minute window | While the quota store fails (the read, or the admission write for a cause that is not one of its own conditions or a conflict with another write), each Lambda container forwards this many requests per user and window, without an estimate (after a failed write, with the clamp, the usage option and the attribution header of an admitted request). In ENFORCE mode it then answers 503 until its window resets. The count is per container: every concurrent container has its own, so scale-out multiplies it. `GRACE_REQUESTS=0` means no grace. |
 
-A hard or RPM value at or below zero disables that check.
+A hard limit or a request rate of 0 means no limit: that check is off. The
+admin API accepts 0 and refuses a negative value; enforcement reads a stored
+value that is not above 0 as no limit.
 
 ### What happens before a request
 
@@ -403,8 +405,14 @@ retries the event is kept in the debit DLQ, whose alarm fires. Nothing is
 settled at $0 because the catalog could not be read.
 
 Ledger rows expire after roughly 15 months. User counters and policies do not
-use the same TTL. Resetting a counter does not delete ledger history or close
-OPEN estimates; it is an enforcement reset, not an accounting correction.
+use the same TTL. Resetting a counter does not delete ledger history; it is an
+enforcement reset, not an accounting correction. It sets the recorded spend of
+that user and month to 0 and closes the user's OPEN estimates of that month in
+the state `RESET`, taking each one off the counter in the same write. The
+sweeper and the debit function act only on OPEN estimates, so a request that
+was under way at the reset is debited at its actual cost when its usage event
+arrives and its estimate is not subtracted a second time
+([Counter reset](#counter-reset)).
 
 ## Orphaned estimates and direct callers
 
@@ -509,14 +517,88 @@ Client-side navigation mirrors these roles, but the API is the authorization
 boundary. Admin mutations are audited. Self-targeted user policy changes,
 overrides, and counter resets are rejected so a second admin must act.
 
+### Policy and override input
+
+`PUT /policy/{scope}` and `POST /override` take `hard_limit_usd` (required),
+`soft_limit_usd`, `rpm_limit`, `until` and `note`. A value the API refuses is
+a 400 whose body names the field, and nothing is stored:
+
+```json
+{"error": "soft_limit_usd: must not be above hard_limit_usd", "field": "soft_limit_usd"}
+```
+
+| Field | Accepted | Refused |
+|---|---|---|
+| `hard_limit_usd` | 0 (**0 means no limit**), or 0.000001 to 1,000,000,000 | not a number, `NaN`, `Infinity`, negative, outside the range |
+| `soft_limit_usd` | as the hard limit; absent or `null` is the hard limit | the same, and a value above a hard limit that is above 0 |
+| `rpm_limit` | a whole number from 0 (**0 means no limit**) to 1,000,000; absent or `null` is 30 | not a number, a fraction, negative, above the range |
+| `until` | epoch seconds in the future; absent or `null` is no marker | not a whole number, now or earlier, a value in milliseconds |
+
+A number may be sent as a JSON number or as text of digits with an optional
+fraction and exponent (`"12.5"`, `"1e3"`); `true` and `false` are not numbers. The body of every route is a JSON object.
+
 ### Policy caveats
 
 - `until` is a future-date marker for operator cleanup; enforcement does not
   ignore or delete an expired policy automatically.
 - `GROUP#...` policy rows are advisory, not admission inputs.
-- A counter reset does not rewrite the ledger or resolve reservations.
+- A counter reset does not rewrite the ledger. It closes the user's open
+  reservations of that month ([Counter reset](#counter-reset)).
 - The pricing surface has a bounded full-table-scan fallback for older
   installations whose catalog metadata lacks the current key inventory.
+
+### Counter reset
+
+`POST /counter-reset` (`{"sub": ..., "window": "YYYY-MM"}`, the current month
+when `window` is absent) answers 200 with the number of estimates it closed:
+
+```json
+{"reset": true, "sub": "...", "window": "2026-07", "estimates_closed": 2, "estimates_closed_usd": 0.75}
+```
+
+Recorded spend (`used_usd`) is set to 0 and the soft-limit alert marker is
+cleared. `est_usd` is lowered by exactly the estimates that were closed, in
+the same transaction that closes them, so it goes to 0 unless a request was
+admitted while the reset ran: that request's estimate stays OPEN, stays on the
+counter and is settled or swept as usual. The audit row (`COUNTER_RESET`)
+holds the counter as it was and the number and sum of the estimates closed.
+
+One transaction holds the counter and up to 99 estimates. A user with more
+open estimates is reset in several transactions; the last one sets the spend
+to 0. A request that arrives between two of them is checked against the spend
+of before the reset plus the estimates still open: the counter never holds
+less than what is open.
+
+While an admission, a settlement or the sweeper is writing the same counter,
+DynamoDB refuses the reset's transaction. The API tries it again, five times
+in all with a short random wait (an estimate that another writer closed in
+the meantime is left out and is not one of the five). If every try is refused
+the answer is 409
+(`the counter is busy ...`): the spend was not reset, no `COUNTER_RESET` audit
+row is written, and the request can be sent again. When earlier transactions
+of a reset in several had already closed estimates, the 409 carries
+`estimates_closed` and the audit row is `COUNTER_RESET_INCOMPLETE`; the same
+row is written when a later transaction fails for another cause (a 500).
+Sending the request again finishes the reset.
+
+### Pricing refresh
+
+`POST /pricing/refresh` starts the refresher and answers 202 at once with the
+generation that was in force:
+
+```json
+{"started": true, "refresh_generation": 41, "refreshed_at": 1783000000}
+```
+
+A run takes up to five minutes. Its result is the catalog's record:
+`GET /pricing` returns `meta.refresh_generation`, `model_count`, `row_count`,
+`unmatched_count` and `partial`, and the run has ended when the generation is
+later than the one the 202 named. The console's **Refresh from AWS** waits for
+that and then shows the counts. A request is one run: a run that fails is not
+repeated by Lambda. A run that fails writes no new generation: it raises the
+`PricingRefreshFailure` metric (alarm `open-webui-metering-pricing-refresh`),
+the console says after six minutes that no result was recorded, and the next
+request or the daily schedule (also one run a day) makes the next attempt.
 
 For a populated, non-sensitive evaluation view, follow the authorized
 seed/capture/cleanup procedure in

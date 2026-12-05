@@ -15,6 +15,8 @@
 //  3. A group counter does not get a ledger row twice when a stream batch
 //     fails part-way: the rollup's mapping reports batch item failures.
 //  4. The reconciler is told which Region's billed usage it compares.
+//  5. A pricing refresh the admin API starts is one run: the refresher's
+//     asynchronous invocations are not retried.
 //
 // Credential-free, the same way as `npm run synth:offline`.
 
@@ -176,5 +178,18 @@ describe('what the metering stack must not lose', () => {
     );
     expect(reconciler).toHaveLength(1);
     expect(reconciler[0][1].Properties.Environment.Variables.MANTLE_REGION).toEqual({ Ref: 'AWS::Region' });
+  });
+
+  test('a pricing refresh asked for once runs once', () => {
+    const refresher = ofType('AWS::Lambda::Function').filter(
+      ([, r]) => r.Properties.FunctionName === 'open-webui-metering-pricing-refresher',
+    );
+    expect(refresher).toHaveLength(1);
+    const configs = ofType('AWS::Lambda::EventInvokeConfig')
+      .map(([, r]) => r.Properties)
+      .filter((c) => c.FunctionName?.Ref === refresher[0][0]);
+    expect(configs).toEqual([
+      { FunctionName: { Ref: refresher[0][0] }, MaximumRetryAttempts: 0, Qualifier: '$LATEST' },
+    ]);
   });
 });
