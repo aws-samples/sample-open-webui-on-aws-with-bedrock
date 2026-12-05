@@ -20,6 +20,11 @@ AdminCreateUser + AdminSetUserPassword from a Secrets Manager password) and
 discovers the gateway URL from SSM — both written by the gateway stack —
 so no CloudFormation cycle exists between the metering and gateway stacks.
 Canary traffic is tagged source=CANARY and excluded from spend metrics.
+
+Every run that completes reports exactly one of <Mode>CanaryOK or
+<Mode>CanaryFailure; a run that ends in an error reports Failure and fails.
+The stack alarms on a reported Failure and, separately, on a canary that has
+reported neither (metering-stack.ts, the "-canary-silent" alarms).
 """
 
 import base64
@@ -96,6 +101,19 @@ def _sub(token: str) -> str:
 
 
 def _ensure_policy(sub: str, hard_usd: str):
+    """Create the canary user's policy row once; every later run finds it.
+
+    The write is conditional so a run never moves the row's created_at (the
+    console's policy list is ordered by it). From the second run on the
+    condition fails, and that is the expected outcome, not an error.
+    """
+    try:
+        _put_policy(sub, hard_usd)
+    except ddb.exceptions.ConditionalCheckFailedException:
+        pass
+
+
+def _put_policy(sub: str, hard_usd: str):
     ddb.put_item(
         TableName=TABLE,
         Item={
@@ -223,10 +241,22 @@ def run_capture(sub: str, token: str):
 
 
 def handler(event, context):
-    _ensure_user()
-    token = _token()
-    sub = _sub(token)
-    if MODE == "block":
-        run_block(sub, token)
-    else:
-        run_capture(sub, token)
+    try:
+        _ensure_user()
+        token = _token()
+        sub = _sub(token)
+        if MODE == "block":
+            run_block(sub, token)
+        else:
+            run_capture(sub, token)
+    except Exception:
+        # A run that cannot reach its verdict is a failed run: report it, so
+        # the failure alarm fires, and let the invocation fail as before. If
+        # this report cannot be written either, the "silent" alarm of the
+        # stack sees a canary that reports neither OK nor Failure.
+        log.exception("%s canary could not complete its run", MODE)
+        try:
+            _metric("BlockCanaryFailure" if MODE == "block" else "CaptureCanaryFailure")
+        except Exception:
+            log.exception("%s canary could not report its failure", MODE)
+        raise

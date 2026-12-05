@@ -24,10 +24,9 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
+import { useConsolePlaceholder } from './console-placeholder';
+
 const INFRA_DIR = path.join(__dirname, '..');
-const CONSOLE_DIST = path.join(INFRA_DIR, '..', 'console', 'dist');
-const CONSOLE_INDEX = path.join(CONSOLE_DIST, 'index.html');
-const PLACEHOLDER = '<!doctype html><title>placeholder written by sign-in-surface.test.ts</title>\n';
 
 type Resource = { Type: string; Properties: Record<string, any> };
 type Template = {
@@ -156,27 +155,7 @@ function selfSignUpClosed(templates: Templates): boolean {
 }
 
 describe('who can sign in', () => {
-  // The metering stack needs the console build to exist (lib/metering-console.ts).
-  // Its content is irrelevant here, so stand in a placeholder when it is absent,
-  // and take away only what this run put there.
-  let madeIndex = false;
-  beforeAll(() => {
-    if (fs.existsSync(CONSOLE_INDEX)) {
-      // A placeholder an interrupted run left behind is ours to remove.
-      madeIndex = fs.readFileSync(CONSOLE_INDEX, 'utf-8') === PLACEHOLDER;
-      return;
-    }
-    if (fs.existsSync(CONSOLE_DIST)) throw new Error(`${CONSOLE_DIST} exists without index.html`);
-    fs.mkdirSync(CONSOLE_DIST);
-    fs.writeFileSync(CONSOLE_INDEX, PLACEHOLDER);
-    madeIndex = true;
-  });
-  afterAll(() => {
-    if (madeIndex && fs.existsSync(CONSOLE_INDEX) && fs.readFileSync(CONSOLE_INDEX, 'utf-8') === PLACEHOLDER) {
-      fs.rmSync(CONSOLE_INDEX);
-      if (fs.readdirSync(CONSOLE_DIST).length === 0) fs.rmdirSync(CONSOLE_DIST);
-    }
-  });
+  useConsolePlaceholder();
 
   // The clients are judged with self-registration on as well as off: with it
   // on, accounts nobody approved exist, and the rule must hold for them.

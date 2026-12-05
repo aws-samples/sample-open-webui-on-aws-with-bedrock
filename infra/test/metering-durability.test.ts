@@ -1,0 +1,143 @@
+// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: MIT-0
+//
+// What the metering stack must not lose, held on the template the REAL
+// composition root (bin/app.ts) synthesizes with metering on:
+//
+//  1. The metering table (ledger, quota policies, audit trail, price
+//     overrides) outlives its stack: neither a stack deletion nor an update
+//     that replaces the table deletes it.
+//  2. A canary that stops reporting is seen. The failure alarms read only the
+//     failure metric and treat missing data as healthy; beside each there is
+//     an alarm on "neither OK nor Failure reported" that treats missing data
+//     as breaching and notifies the alerts topic.
+//
+// Credential-free, the same way as `npm run synth:offline`.
+
+import { execFileSync } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+
+import { useConsolePlaceholder } from './console-placeholder';
+
+const INFRA_DIR = path.join(__dirname, '..');
+const OFFLINE_ARGS = [
+  '--no-lookups',
+  '-c', 'account=111111111111',
+  '-c', 'region=us-east-1',
+  '-c', 'cloudfrontPrefixListId=pl-3b927c52',
+];
+
+type Resource = {
+  Type: string;
+  Properties: Record<string, any>;
+  DeletionPolicy?: string;
+  UpdateReplacePolicy?: string;
+};
+
+function synthMetering(): Record<string, Resource> {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-metering-test-'));
+  try {
+    execFileSync(
+      'npx',
+      ['cdk', 'synth', '--quiet', '--output', outDir, ...OFFLINE_ARGS, '-c', 'metering=on'],
+      { cwd: INFRA_DIR, stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000 },
+    );
+    return JSON.parse(fs.readFileSync(path.join(outDir, 'OpenWebUI-Metering.template.json'), 'utf-8')).Resources;
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+}
+
+describe('what the metering stack must not lose', () => {
+  useConsolePlaceholder();
+
+  let resources: Record<string, Resource>;
+  beforeAll(() => {
+    resources = synthMetering();
+  }, 240_000);
+
+  const ofType = (type: string) => Object.entries(resources).filter(([, r]) => r.Type === type);
+
+  test('the metering table survives stack deletion and replacement', () => {
+    const tables = ofType('AWS::DynamoDB::Table');
+    expect(tables).toHaveLength(1);
+    const [, table] = tables[0];
+    // Kept on stack deletion; removed only by the rollback of the creation
+    // that made it, when it is still empty.
+    expect(table.DeletionPolicy).toBe('RetainExceptOnCreate');
+    expect(table.UpdateReplacePolicy).toBe('Retain');
+    expect(table.Properties.PointInTimeRecoverySpecification).toEqual({ PointInTimeRecoveryEnabled: true });
+    // The fixed name is why a later stack does not adopt a retained table
+    // (docs/METERING.md, "The table outlives the stack").
+    expect(table.Properties.TableName).toBe('open-webui-metering');
+  });
+
+  test.each([
+    ['block', 'BlockCanaryOK', 'BlockCanaryFailure'],
+    ['capture', 'CaptureCanaryOK', 'CaptureCanaryFailure'],
+  ])('a %s canary that stops reporting raises an alarm', (mode, okMetric, failureMetric) => {
+    const topics = ofType('AWS::SNS::Topic');
+    expect(topics).toHaveLength(1);
+    const notifiesTheTopic = [{ Ref: topics[0][0] }];
+
+    const alarms = ofType('AWS::CloudWatch::Alarm').map(([, r]) => r.Properties);
+    const silent = alarms.filter((a) => a.AlarmName === `open-webui-metering-${mode}-canary-silent`);
+    expect(silent).toHaveLength(1);
+    const alarm = silent[0];
+
+    // Fewer than one report in each of two consecutive hours; an hour with no
+    // data at all counts as such an hour.
+    expect(alarm.ComparisonOperator).toBe('LessThanThreshold');
+    expect(alarm.Threshold).toBe(1);
+    expect(alarm.EvaluationPeriods).toBe(2);
+    expect(alarm.DatapointsToAlarm).toBe(2);
+    expect(alarm.TreatMissingData).toBe('breaching');
+    expect(alarm.AlarmActions).toEqual(notifiesTheTopic);
+
+    // The alarm reads one expression: the count of OK reports plus the count
+    // of Failure reports, each 0 where that metric has no datapoint.
+    const returned = (alarm.Metrics as any[]).filter((m) => m.ReturnData !== false);
+    expect(returned).toHaveLength(1);
+    expect(returned[0].Expression).toBe('FILL(ok, 0) + FILL(failure, 0)');
+    const inputs = Object.fromEntries(
+      (alarm.Metrics as any[]).filter((m) => m.MetricStat).map((m) => [m.Id, m]),
+    );
+    expect(Object.keys(inputs).sort()).toEqual(['failure', 'ok']);
+    for (const [id, metricName] of [['ok', okMetric], ['failure', failureMetric]]) {
+      expect(inputs[id].ReturnData).toBe(false);
+      expect(inputs[id].MetricStat).toEqual({
+        Metric: { Namespace: 'Metering', MetricName: metricName },
+        Period: 3600,
+        Stat: 'SampleCount',
+      });
+    }
+
+    // The failure alarm stays as it was, on the metric the canary writes.
+    const failure = alarms.filter((a) => a.AlarmName === `open-webui-metering-${mode}-canary`);
+    expect(failure).toHaveLength(1);
+    expect(failure[0]).toMatchObject({
+      Namespace: 'Metering',
+      MetricName: failureMetric,
+      Statistic: 'Sum',
+      Period: 3600,
+      ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+      Threshold: 1,
+      EvaluationPeriods: 1,
+      TreatMissingData: 'notBreaching',
+      AlarmActions: notifiesTheTopic,
+    });
+
+    // "Two hourly periods without a report" means silence only while the
+    // canary is scheduled every hour.
+    const functions = ofType('AWS::Lambda::Function').filter(
+      ([, r]) => r.Properties.FunctionName === `open-webui-metering-${mode}-canary`,
+    );
+    expect(functions).toHaveLength(1);
+    const schedules = ofType('AWS::Events::Rule')
+      .map(([, r]) => r.Properties)
+      .filter((rule) => (rule.Targets ?? []).some((t: any) => t.Arn?.['Fn::GetAtt']?.[0] === functions[0][0]));
+    expect(schedules.map((rule) => [rule.ScheduleExpression, rule.State])).toEqual([['rate(1 hour)', 'ENABLED']]);
+  });
+});

@@ -106,7 +106,15 @@ export class MeteringStack extends cdk.Stack {
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
       timeToLiveAttribute: 'ttl',
       stream: dynamodb.StreamViewType.NEW_IMAGE,
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      // The table is the ledger, the quota policies, the audit trail and the
+      // price overrides: it outlives the stack. Deleting the stack, or an
+      // update that would replace the table, leaves it in the account with
+      // its data and its point-in-time recovery. Only the rollback of a
+      // failed first creation removes it (it is empty then), so that a retry
+      // does not meet its own leftover. A stack created later under the same
+      // table name does not adopt the table: see docs/METERING.md,
+      // "The table outlives the stack".
+      removalPolicy: cdk.RemovalPolicy.RETAIN_ON_UPDATE_OR_DELETE,
       pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
     });
     // Sweeper lookup: OPEN estimates older than the max stream duration.
@@ -325,6 +333,39 @@ export class MeteringStack extends cdk.Stack {
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
       });
       alarm.addAlarmAction(new cwactions.SnsAction(this.alertsTopic));
+      // The alarm above reads only the failure metric and treats missing data
+      // as healthy, so a canary that stops running (schedule gone, function
+      // unable to start or to write its metric) would read healthy forever.
+      // Every completed run reports exactly one of OK or Failure: no report
+      // of either kind in two consecutive hours is the canary gone silent.
+      // Two periods, not one, because a run that starts at the end of an hour
+      // reports in the next one. FILL turns "one of the two metrics has no
+      // datapoint" into 0; when neither has ever reported the expression has
+      // no data at all, which also counts as breaching. A new deployment is
+      // therefore in ALARM here until its first canary runs have reported.
+      const reportCount = (metricName: string) => new cloudwatch.Metric({
+        namespace: 'Metering', metricName,
+        statistic: 'SampleCount', period: cdk.Duration.hours(1),
+      });
+      const silentAlarm = new cloudwatch.Alarm(this, `${mode}CanarySilentAlarm`, {
+        alarmName: `${envPrefix}open-webui-metering-${mode}-canary-silent`,
+        alarmDescription: `The ${mode} canary reported neither OK nor Failure in 2 hourly periods — it is not running, or fails before it can write its metric.`,
+        metric: new cloudwatch.MathExpression({
+          expression: 'FILL(ok, 0) + FILL(failure, 0)',
+          label: `${mode} canary reports`,
+          period: cdk.Duration.hours(1),
+          usingMetrics: {
+            ok: reportCount(mode === 'block' ? 'BlockCanaryOK' : 'CaptureCanaryOK'),
+            failure: reportCount(mode === 'block' ? 'BlockCanaryFailure' : 'CaptureCanaryFailure'),
+          },
+        }),
+        comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+        threshold: 1,
+        evaluationPeriods: 2,
+        datapointsToAlarm: 2,
+        treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+      });
+      silentAlarm.addAlarmAction(new cwactions.SnsAction(this.alertsTopic));
       return fn;
     };
     mkCanary('block');

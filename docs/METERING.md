@@ -294,8 +294,20 @@ until its manifest is cleaned up.
 | Group stream rollup | Provides a low-cost advisory aggregate | Exactly-once team accounting under stream redelivery |
 
 The CloudWatch dashboard includes degraded checks, but the stack does not create
-a dedicated `DegradedChecks` alarm. Canary alarms treat missing data as
-not-breaching, so schedule/function health also deserves operator review.
+a dedicated `DegradedChecks` alarm.
+
+Each canary has two alarms. `…-block-canary` and `…-capture-canary` fire on a
+reported failure, which includes a run that ended in an error before its
+verdict (Lambda retries such a run, and each failed attempt reports, so an
+error that a retry gets past still notifies once); they treat missing data as
+not breaching. `…-block-canary-silent` and
+`…-capture-canary-silent` fire when a canary has reported neither OK nor
+Failure in two consecutive hourly periods: its schedule is gone, or the
+function cannot start, is cut off by its timeout, or cannot write its metric.
+A silent alarm goes to
+`ALARM` soon after it is created and stays there until the first runs have
+reported (the canaries run hourly), so expect one notification per canary
+after the deployment that adds it.
 
 ## Enable and validate
 
@@ -312,7 +324,8 @@ After deployment:
 5. activate and validate project cost-allocation tags if team attribution is
    required;
 6. subscribe a verified endpoint to the alert topic;
-7. verify block/capture canary metrics after their schedules run; and
+7. verify block/capture canary metrics after their schedules run, and that
+   both `-canary-silent` alarms have returned to `OK`; and
 8. test each enabled lane with non-sensitive prompts while inspecting ledger
    rows and reservations.
 
@@ -353,13 +366,45 @@ but leaves admission active. The capture canary remains green because it begins
 at EventBridge; watch for missing real ledger activity and later reconciliation
 signals.
 
+### The table outlives the stack
+
+The metering table holds the usage ledger, quota policies, the admin audit
+trail, and price overrides. It is retained: deleting the Metering stack, or an
+update that would replace the table, leaves the table in the account under its
+name (`open-webui-metering`, with the environment prefix when one is set), with
+its data, its stream, and point-in-time recovery still enabled. It keeps
+billing for storage until you delete it yourself. The one exception is the
+rollback of a failed first creation of the stack, which removes the still-empty
+table so that a retry starts clean.
+
+A deployment whose table was created before it was retained gets the new
+deletion policy on its next deploy; the table and its data are not touched.
+
+Because the name is fixed, a Metering stack created later in the same account
+and Region does not adopt a retained table. Take an on-demand backup of the
+retained table before you deploy metering again. CloudFormation refuses to
+create a table whose name exists and rolls the stack creation back; it is
+documented to delete on rollback only what that operation created, which the
+retained table is not. Then decide what becomes of the old table:
+
+- **Keep the data:** bring the table under the new stack with a CloudFormation
+  resource import, then deploy. `cdk import` does this (see
+  [Import existing resources into a stack](https://docs.aws.amazon.com/cdk/v2/guide/cli.html#cli-import)):
+  on a stack that does not exist yet it offers every importable resource of
+  the template, so import the table alone and decline the rest. The sample
+  neither automates nor tests this path; run drift detection on the stack
+  afterwards.
+- **Start empty:** export or back up what you need, delete the table, then
+  deploy.
+
 ### De-wire the module
 
 A full deploy without `--metering` restores the base gateway interceptor and
 omits metering assets/environment from the new task definition. The existing
 Metering stack is not automatically destroyed and can keep billing. Resource
 deletion is a separate, destructive operation; follow the deployment guide's
-[cleanup](AWS_DEPLOYMENT_GUIDE.md#cleanup) warnings.
+[cleanup](AWS_DEPLOYMENT_GUIDE.md#cleanup) warnings. Deleting the Metering
+stack does not delete the metering table (above).
 
 ## Known limits
 

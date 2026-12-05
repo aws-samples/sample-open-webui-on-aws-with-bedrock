@@ -652,7 +652,9 @@ After stack removal, inventory and deliberately handle:
 - Secrets Manager secrets and recovery windows;
 - CloudWatch log groups, alarms, dashboards, and SNS subscriptions;
 - any archived Mantle Projects;
-- metering table/backups if a stack could not be deleted cleanly; and
+- the metering table, which is retained when its stack is deleted, and its
+  backups (see [The table outlives the stack](METERING.md#the-table-outlives-the-stack));
+  and
 - NAT, endpoints, ENIs, or network resources blocked by retained dependencies.
 
 Do not disable deletion protection or remove retained data merely to make a

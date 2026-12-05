@@ -686,6 +686,15 @@ def _metrics(range_key: str) -> dict:
     return {"range": range_key, "period_seconds": period, "series": series}
 
 
+def _expression_label(alarm: dict) -> str:
+    """What an alarm on a metric-math expression watches (it has no MetricName):
+    the label of the expression it returns, else the expression itself."""
+    for m in alarm.get("Metrics", []):
+        if m.get("Expression") and m.get("ReturnData", True):
+            return m.get("Label") or m["Expression"]
+    return ""
+
+
 def _alarms() -> dict:
     res = _client("cloudwatch").describe_alarms(AlarmNamePrefix=ALARM_PREFIX, MaxRecords=50)
     alarms = []
@@ -695,7 +704,7 @@ def _alarms() -> dict:
             "state": a["StateValue"],
             "reason": a.get("StateReason", ""),
             "since": a.get("StateUpdatedTimestamp", datetime.datetime.now(datetime.timezone.utc)).isoformat(),
-            "metric": a.get("MetricName", ""),
+            "metric": a.get("MetricName") or _expression_label(a),
         })
     order = {"ALARM": 0, "INSUFFICIENT_DATA": 1, "OK": 2}
     return {"alarms": sorted(alarms, key=lambda a: (order.get(a["state"], 3), a["name"]))}

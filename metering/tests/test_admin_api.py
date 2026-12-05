@@ -169,3 +169,29 @@ def test_counter_row_derives_pct_and_total():
     assert row["total_usd"] == 5.0  # used + max(0, est)
     assert row["pct_of_limit"] == 100.0
     assert "pk" not in row and "sk" not in row  # internal keys stripped from API output
+
+
+def test_alarm_list_names_what_an_expression_alarm_watches(monkeypatch):
+    class Cw:
+        def describe_alarms(self, AlarmNamePrefix=None, MaxRecords=None):
+            return {
+                "MetricAlarms": [
+                    {"AlarmName": "open-webui-metering-block-canary", "StateValue": "OK",
+                     "MetricName": "BlockCanaryFailure"},
+                    {"AlarmName": "open-webui-metering-block-canary-silent", "StateValue": "ALARM",
+                     "Metrics": [
+                         {"Id": "expr_1", "Expression": "FILL(ok, 0) + FILL(failure, 0)",
+                          "Label": "block canary reports", "ReturnData": True},
+                         {"Id": "ok", "MetricStat": {"Metric": {"MetricName": "BlockCanaryOK"}}, "ReturnData": False},
+                     ]},
+                    {"AlarmName": "open-webui-metering-unlabelled", "StateValue": "OK",
+                     "Metrics": [{"Id": "e", "Expression": "m1 / m2"}]},
+                ]
+            }
+
+    monkeypatch.setitem(admin._clients, "cloudwatch", Cw())
+    assert [(a["name"], a["metric"]) for a in admin._alarms()["alarms"]] == [
+        ("open-webui-metering-block-canary-silent", "block canary reports"),
+        ("open-webui-metering-block-canary", "BlockCanaryFailure"),
+        ("open-webui-metering-unlabelled", "m1 / m2"),
+    ]
