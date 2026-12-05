@@ -195,6 +195,63 @@ Then run `./deploy.sh` with the deployment's usual flags. The opt-in refresher:
 It is off by default. A later CDK deployment starts from the checked-in snapshot,
 so commit intentional probe results even when live refresh is enabled.
 
+## Inference target lifecycle
+
+The inference target is a custom resource of the gateway stack
+([`gateway/provisioner/index.py`](../gateway/provisioner/index.py)). Its
+properties are the gateway, the target name, and the connector ID; the stack
+sets the name `bedrock` and the connector `bedrock-mantle`.
+
+- **Create** looks for a target of that name on the gateway first, and takes
+  over only a target this resource made. The function writes a mark in the
+  description of each target it creates: a digest of the stack ID and the
+  resource's logical ID. A target with that mark, the requested connector, and
+  the gateway's own role as its only credential is taken over, so a deployment
+  retried after a lost or timed-out answer ends with one target. A target with
+  the mark that failed, or that holds another configuration, is deleted and
+  created again. Any other target of that name is left as it is, and the
+  deployment fails with its ID, connector, and credential types. That covers a
+  target made by hand, one made by another stack, and one made for this
+  resource under another logical ID: moving the resource to a new logical ID
+  takes a new target name, or the old target's deletion first.
+- **Update, nothing of the target changed:** no call to the gateway, and no
+  check that the target still exists.
+- **Update, another target name:** the new target is created and must be
+  `READY` before CloudFormation deletes the old one, which serves until then.
+  The stack's `TargetName` alone is not a rename: the interceptors'
+  `TARGET_PREFIX`, the refresher's `CONNECTOR_TARGET_NAME`, and the pipe's
+  model prefix name `bedrock` too and change with it.
+- **Update, the same name with another connector:** the resource's old target
+  is deleted before the new one is created, because the name is in use until
+  then. The
+  gateway has no inference target while that runs. If the new target fails,
+  CloudFormation's rollback is the same step back to the old connector, and
+  the gateway has no target until that ends. Changing a target in place would
+  take `UpdateGatewayTarget`, which the provisioner's role is not granted.
+  Plan this change for a quiet period.
+- **Delete** of a target that is already gone succeeds. A delete the service
+  refuses, or one that is not finished when the function's time ends, fails
+  the resource's deletion; run the stack operation again.
+
+A target the function created that ends `FAILED` is deleted again, and the
+deployment fails with the target's status reasons. A target still being
+created when the function's time ends is left: the deployment fails naming its
+status, and the next deployment of the same resource with that name takes it
+over. After a rollback to another name it stays on the gateway under the new
+name until it is deleted by hand or that deployment is run again.
+
+A target made by a version of the function that wrote no mark stays the
+resource's own through the ID CloudFormation holds for it: updates treat it
+as above, and its successor carries the mark. When a rename is rolled back,
+that ID is the new target's; the update then takes the old target again if it
+has no description and still holds the requested connector and credential. Do not edit the description of
+the inference target; without the mark a retried deployment no longer
+recognizes it. The model refresher sends the description back unchanged when
+it updates the target.
+
+A target whose later update or synchronization failed (`UPDATE_UNSUCCESSFUL`,
+`SYNCHRONIZE_UNSUCCESSFUL`) is taken over as it is; the function's log says so.
+
 ## Optional metering interceptor
 
 `./deploy.sh --metering` replaces the base models-only handler with the metering

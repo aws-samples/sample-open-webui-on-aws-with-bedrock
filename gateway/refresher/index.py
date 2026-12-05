@@ -171,6 +171,10 @@ def _resnapshot_connector():
         gatewayIdentifier=GATEWAY_ID,
         targetId=match["targetId"],
         name=CONNECTOR_TARGET_NAME,
+        # The description is how the target's provisioner knows the target as
+        # its own (gateway/provisioner/index.py); an update without it could
+        # clear it.
+        **({"description": match["description"]} if match.get("description") else {}),
         targetConfiguration={"inference": {"connector": {"source": {"connectorId": CONNECTOR_ID}}}},
         credentialProviderConfigurations=[{"credentialProviderType": "GATEWAY_IAM_ROLE"}],
     )
