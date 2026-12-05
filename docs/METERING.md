@@ -130,6 +130,14 @@ conflict. A request still contended after the last try is refused with 429
 (`contention` below) and nothing is written: it is the user's own traffic that
 kept the counter busy, so it gets no store-degradation grace.
 
+The counter's other writers are refused the same way while a transaction holds
+it, and none of them reads that as a failure of the store on the first
+refusal: the reset, the block canary's pin of its own counter and the debit
+function's threshold stamp try again up to five times in all after a short
+random wait (a stamp still refused is left to that user's next settlement), a
+settlement fails its invocation so that Lambda sends the event again, and the
+sweeper leaves the estimate OPEN for its next run.
+
 The estimate is keyed by subject, body and UTC minute. A request with the same
 three is taken for a gateway retry of the one already admitted and names the
 same estimate: nothing is added to the counter, the bucket is counted in a
@@ -421,6 +429,15 @@ A five-minute sweeper looks for OPEN estimates older than 15 minutes:
 - **`refund` (deployed default):** close as REFUNDED and subtract the estimate;
 - **`settle`:** close at the estimate and create an estimate-based ledger row.
 
+An estimate that a settlement or a reset closed first is skipped. One whose
+write DynamoDB cancelled because another write held the estimate or its
+counter is not closed: it stays OPEN and the next run takes it. `SweptEstimates`
+and `SweptEstimateUSD` count only what the sweeper closed itself. In `settle`
+mode the ledger row is dated by the estimate (its `created_at`), not by the
+sweep, so an estimate made in a month's last minutes and swept in the next
+month is in the same month on the ledger, on the user counter and on the group
+counter.
+
 The stack currently hard-codes `refund`; it exposes no `deploy.sh` flag for
 strict settlement. A direct caller can receive inference through the gateway
 without producing an Open WebUI filter event, so its reservation is normally
@@ -707,6 +724,26 @@ admitted while the reset ran: that request's estimate stays OPEN, stays on the
 counter and is settled or swept as usual. The audit row (`COUNTER_RESET`)
 holds the counter as it was and the number and sum of the estimates closed.
 
+The other case is a counter left by an earlier version of the reset, which set
+`est_usd` to 0 and left the estimates open: reset while estimates were open,
+it holds a negative `est_usd`, because their settlements subtracted
+afterwards. A reset does not clear it. Until that month ends, admission's
+condition on open estimates (`est_usd` below the room that recorded spend
+leaves under the hard limit) leaves that much of the user's open estimates
+uncounted. The check on recorded spend is not affected (it counts a negative
+`est_usd` as 0), and the next month's counter is new. In this version one
+write can still make `est_usd` negative: a settlement takes the estimate it
+matched off the counter of the month of its usage event, so an estimate made
+in a month's last moments whose reply ends in the next month is subtracted
+from the new month's counter, which never held it (the old month's counter
+keeps it).
+
+The reset reads the OPEN estimates of every user (they share one index
+partition) to the end before it writes anything, with no page bound: a read
+that takes longer than the function's 15 seconds ends as a 5xx with nothing
+written. The debit function's lookup in the same partition stops at 10 pages
+and emits `EstimateLookupTruncated`.
+
 One transaction holds the counter and up to 99 estimates. A user with more
 open estimates is reset in several transactions; the last one sets the spend
 to 0. A request that arrives between two of them is checked against the spend
@@ -779,7 +816,14 @@ does not see: a store failure while each user stays within the grace budget
 (those requests are forwarded unmetered and counted on `DegradedChecks` with
 `Reason` = `store`, and are refused only past the budget), and the 500 of the
 last resort, when the interceptor's own error handling fails (counted on
-`DegradedChecks` with `Reason` = `outer`). A period with no such refusal does
+`DegradedChecks` with `Reason` = `outer`). A store failure within the grace
+budget is not silent when it lasts: the block canary fails within the hour,
+because its own writes to the table raise or its request is forwarded instead
+of refused. What neither that canary nor this alarm sees is an admission write
+that fails for the interceptor alone while reads work (the canary's counter is
+over its limit, so its request is refused on the read, before any write), and
+a failure that comes and goes; **Module health** shows both on the `store`
+line of degraded checks. A period with no such refusal does
 not breach, and OBSERVE, which refuses nothing, never raises it. The refusals
 that are the caller's (`quota`, `rate`, `contention`, the 401 reasons, `body`,
 `output_tokens`) have no alarm, and neither has `DegradedChecks`.

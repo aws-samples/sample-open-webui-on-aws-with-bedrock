@@ -38,6 +38,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import sys
 import time
 
@@ -568,6 +569,29 @@ def _resolve_limits(sub: str) -> tuple[float, float]:
     return float(os.environ.get("HARD_DEFAULT_USD", "5")), float(os.environ.get("SOFT_DEFAULT_USD", "4"))
 
 
+# Tries of the threshold stamp: the first, and one more each time DynamoDB
+# refuses it because a transaction (an admission, another settlement, the
+# sweeper, a reset) holds the counter. Before each further try it waits a
+# random time up to STAMP_BACKOFF_S, doubled each time (0.16 s before the
+# last), as the interceptor does for its own writes.
+STAMP_ATTEMPTS = 5
+STAMP_BACKOFF_S = 0.02
+
+
+def _stamp_counter(**update):
+    """The plain write to the counter. A write refused for a transaction's
+    hold is tried again; any other error, and the conflict of the last try,
+    is raised."""
+    for attempt in range(STAMP_ATTEMPTS):
+        try:
+            ddb.update_item(**update)
+            return
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") != "TransactionConflictException" or attempt + 1 == STAMP_ATTEMPTS:
+                raise
+        time.sleep(random.uniform(0, STAMP_BACKOFF_S * 2 ** attempt))  # nosec B311 — jitter, not a secret
+
+
 def _threshold_check(sub: str, window: str):
     """Post-settle: stamp resolved limits onto the counter (the inlet's
     single-GetItem soft-warn snapshot reads them there) + 80/100% alerts."""
@@ -588,7 +612,7 @@ def _threshold_check(sub: str, window: str):
             if level and level != already:
                 expr += ", alerted = :l"
                 vals[":l"] = {"S": level}
-            ddb.update_item(
+            _stamp_counter(
                 TableName=TABLE,
                 Key={"pk": {"S": f"USE#{sub}#{window}"}, "sk": {"S": "COUNTER"}},
                 UpdateExpression=expr,
@@ -601,7 +625,10 @@ def _threshold_check(sub: str, window: str):
                 Message=json.dumps({"sub": sub, "window": window, "used_usd": used, "hard_limit_usd": hard}),
             )
     except Exception as e:  # noqa: BLE001
-        log.warning(f"threshold check failed for {sub}: {e}")
+        busy = isinstance(e, ClientError) and e.response.get("Error", {}).get("Code") == "TransactionConflictException"
+        # the settlement stands either way; the stamp and the alert are
+        # written by the next settlement of this user
+        log.warning(f"threshold check {'found the counter busy' if busy else 'failed'} for {sub}: {e}")
 
 
 def handler(event, context):

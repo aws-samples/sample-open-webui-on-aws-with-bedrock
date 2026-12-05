@@ -31,6 +31,7 @@ import base64
 import json
 import logging
 import os
+import random
 import time
 import urllib.error
 import urllib.parse
@@ -38,6 +39,7 @@ import urllib.request
 import uuid
 
 import boto3
+from botocore.exceptions import ClientError
 
 log = logging.getLogger()
 log.setLevel(logging.INFO)
@@ -173,6 +175,34 @@ def _chat(token: str, url: str) -> tuple[int, dict]:
             return e.code, {}
 
 
+# Tries of the block canary's write to its own counter: the first, and one
+# more each time DynamoDB refuses it because a transaction (the admission or
+# the settlement of an earlier run's request) holds the row. Before each
+# further try it waits a random time up to PIN_BACKOFF_S, doubled each time
+# (0.16 s before the last), as the interceptor does for its own.
+PIN_ATTEMPTS = 5
+PIN_BACKOFF_S = 0.02
+
+
+def _pin_counter(sub: str, window: str):
+    """Set the counter's recorded spend to the pinned value. A write refused
+    for a transaction's hold is tried again; any other error, and the conflict
+    of the last try, is raised."""
+    for attempt in range(PIN_ATTEMPTS):
+        try:
+            ddb.update_item(
+                TableName=TABLE,
+                Key={"pk": {"S": f"USE#{sub}#{window}"}, "sk": {"S": "COUNTER"}},
+                UpdateExpression="SET used_usd = :one",
+                ExpressionAttributeValues={":one": {"N": "1"}},
+            )
+            return
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") != "TransactionConflictException" or attempt + 1 == PIN_ATTEMPTS:
+                raise
+        time.sleep(random.uniform(0, PIN_BACKOFF_S * 2 ** attempt))  # nosec B311 — jitter, not a secret
+
+
 def _counter(sub: str, window: str) -> dict:
     return ddb.get_item(
         TableName=TABLE,
@@ -187,12 +217,7 @@ def run_block(sub: str, token: str):
     # counter that was reset since the last run is put back before the call.
     window = time.strftime("%Y-%m", time.gmtime())
     _set_policy(sub, "0.000001")
-    ddb.update_item(
-        TableName=TABLE,
-        Key={"pk": {"S": f"USE#{sub}#{window}"}, "sk": {"S": "COUNTER"}},
-        UpdateExpression="SET used_usd = :one",
-        ExpressionAttributeValues={":one": {"N": "1"}},
-    )
+    _pin_counter(sub, window)
     status, body = _chat(token, _gateway_url())
     code = ((body or {}).get("error") or {}).get("code", "")
     if status == 429 and code == "quota_exceeded":

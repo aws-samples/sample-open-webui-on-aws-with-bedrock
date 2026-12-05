@@ -407,3 +407,72 @@ def test_a_failure_that_cannot_be_reported_keeps_the_first_error(monkeypatch):
 
     with pytest.raises(RuntimeError, match="sign-in refused"):
         canary.handler({}, None)
+
+
+COUNTER_PK = f"USE#{SUB}#"
+
+
+def _held(table, times, code="TransactionConflictException"):
+    """The table's update_item, refusing the first `times` writes to the
+    canary's counter the way DynamoDB refuses a plain write to an item that a
+    transaction holds. Returns the list of the tries, refused or not."""
+    real, tries = table.update_item, []
+
+    def update_item(**kwargs):
+        if kwargs["Key"]["pk"]["S"].startswith(COUNTER_PK):
+            tries.append(kwargs)
+            if len(tries) <= times:
+                raise botocore.exceptions.ClientError(
+                    {"Error": {"Code": code, "Message": "Transaction is ongoing for the item"}}, "UpdateItem"
+                )
+        return real(**kwargs)
+
+    table.update_item = update_item
+    return tries
+
+
+def test_a_counter_pin_refused_for_a_transactions_hold_is_tried_again(monkeypatch):
+    canary, table, metrics = _load(monkeypatch, "block")
+    chat, calls = _gateway(table)
+    monkeypatch.setattr(canary, "_chat", chat)
+    waits = []
+    monkeypatch.setattr(canary.time, "sleep", waits.append)
+    monkeypatch.setattr(canary.random, "uniform", lambda low, high: (low, high))
+    tries = _held(table, 2)
+
+    canary.handler({}, None)
+
+    assert len(tries) == 3 and metrics == ["BlockCanaryOK"] and calls == [True]
+    window = time.strftime("%Y-%m", time.gmtime())
+    assert table.items[(f"{COUNTER_PK}{window}", "COUNTER")]["used_usd"] == {"N": "1"}
+    # a random wait before each further try, its ceiling doubled each time
+    assert waits == [(0, 0.02), (0, 0.04)]
+
+
+def test_a_counter_held_through_every_try_is_a_failed_run_as_before(monkeypatch):
+    canary, table, metrics = _load(monkeypatch, "block")
+    monkeypatch.setattr(canary, "_chat", lambda token, url: pytest.fail("no call without the pin"))
+    waits = []
+    monkeypatch.setattr(canary.time, "sleep", waits.append)
+    monkeypatch.setattr(canary.random, "uniform", lambda low, high: (low, high))
+    tries = _held(table, 99)
+
+    with pytest.raises(botocore.exceptions.ClientError) as refused:
+        canary.handler({}, None)
+
+    assert refused.value.response["Error"]["Code"] == "TransactionConflictException"
+    assert len(tries) == canary.PIN_ATTEMPTS == 5
+    assert waits == [(0, 0.02), (0, 0.04), (0, 0.08), (0, 0.16)]  # none after the last try
+    assert metrics == ["BlockCanaryFailure"]
+
+
+def test_a_counter_pin_refused_for_any_other_cause_is_not_tried_again(monkeypatch):
+    canary, table, metrics = _load(monkeypatch, "block")
+    monkeypatch.setattr(canary, "_chat", _denied)
+    tries = _held(table, 99, code="ProvisionedThroughputExceededException")
+
+    with pytest.raises(botocore.exceptions.ClientError):
+        canary.handler({}, None)
+
+    assert len(tries) == 1 and metrics == ["BlockCanaryFailure"]
+

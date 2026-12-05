@@ -463,14 +463,79 @@ def test_transaction_cancelled_by_a_concurrent_write_raises_and_the_retry_settle
     before = copy.deepcopy(table.rows)
     table.conflicts = 1
 
-    with pytest.raises(ClientError):
+    with pytest.raises(ClientError) as cancelled:
         debit.handler(_usage(), None)
+    # no reason is a failed condition: the invocation fails, Lambda sends the event again
+    assert {r["Code"] for r in cancelled.value.response["CancellationReasons"]} == {"TransactionConflict", "None"}
     assert table.rows == before  # not settled without its estimate
 
     debit.handler(_usage(), None)
     c = table.counter()
     assert c["used_usd"] == pytest.approx(USD) and c["est_usd"] == pytest.approx(0.0)
     assert table.rows[("EST#mine", "EST")]["state"] == {"S": "SETTLED"}
+
+
+def _hold_stamp(table, monkeypatch, times, code="TransactionConflictException"):
+    """Refuse the first `times` plain writes to the counter the way DynamoDB
+    refuses one to an item that a transaction holds. Returns the tries and
+    the waits between them."""
+    real, tries, waits = table.update_item, [], []
+
+    def update_item(**kw):
+        tries.append(kw)
+        if len(tries) <= times:
+            raise ClientError({"Error": {"Code": code, "Message": "Transaction is ongoing for the item"}},
+                              "UpdateItem")
+        return real(**kw)
+
+    monkeypatch.setattr(table, "update_item", update_item)
+    monkeypatch.setattr(debit.time, "sleep", waits.append)
+    monkeypatch.setattr(debit.random, "uniform", lambda low, high: (low, high))
+    return tries, waits
+
+
+def test_threshold_stamp_refused_for_a_transactions_hold_is_tried_again(table, monkeypatch):
+    tries, waits = _hold_stamp(table, monkeypatch, 2)
+
+    debit.handler(_usage(), None)
+
+    assert len(tries) == 3
+    assert all(t["Key"] == {"pk": {"S": COUNTER[0]}, "sk": {"S": "COUNTER"}} for t in tries)
+    c = table.counter()
+    assert c["hard_limit_usd"] == 5.0 and c["soft_limit_usd"] == 4.0  # stamped by the third try
+    assert c["used_usd"] == pytest.approx(USD)
+    # a random wait before each further try, its ceiling doubled each time
+    assert waits == [(0, 0.02), (0, 0.04)]
+
+
+def test_threshold_stamp_held_through_every_try_is_left_to_the_next_settlement(table, monkeypatch, caplog):
+    tries, waits = _hold_stamp(table, monkeypatch, 99)
+
+    with caplog.at_level("WARNING"):
+        debit.handler(_usage(), None)  # the settlement stands and the invocation does not fail
+
+    assert len(tries) == debit.STAMP_ATTEMPTS == 5
+    assert waits == [(0, 0.02), (0, 0.04), (0, 0.08), (0, 0.16)]  # none after the last try
+    c = table.counter()
+    assert c["used_usd"] == pytest.approx(USD) and "hard_limit_usd" not in c
+    assert "threshold check found the counter busy for alice" in caplog.text
+
+    monkeypatch.undo()
+    monkeypatch.setattr(debit, "ddb", table)
+    monkeypatch.setattr(debit, "_metric", lambda name, *a, **k: None)
+    debit.handler(_usage(response_id="resp-2"), None)
+    assert table.counter()["hard_limit_usd"] == 5.0
+
+
+def test_threshold_stamp_refused_for_any_other_cause_is_not_tried_again(table, monkeypatch, caplog):
+    tries, waits = _hold_stamp(table, monkeypatch, 99, code="ProvisionedThroughputExceededException")
+
+    with caplog.at_level("WARNING"):
+        debit.handler(_usage(), None)
+
+    assert len(tries) == 1 and waits == []
+    assert table.counter()["used_usd"] == pytest.approx(USD)
+    assert "threshold check failed for alice" in caplog.text
 
 
 def test_same_response_id_with_other_token_counts_keeps_the_first_debit_and_is_counted(table):
