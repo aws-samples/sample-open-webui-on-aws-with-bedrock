@@ -328,7 +328,9 @@ The supported script:
    `infra/deploy.config.json`;
 3. bootstraps the target account/region unless skipped;
 4. installs CDK dependencies and optionally builds the metering console;
-5. vendors current SDK dependencies required by provisioner/refresher assets;
+5. vendors the SDK packages the provisioner/refresher assets need, from each
+   directory's `requirements.txt` (exact versions with hashes), and again
+   whenever that file has changed since the last run;
 6. pins the Open WebUI image to a digest and keeps it in
    `infra/deploy.config.json`;
 7. finds the application's address (below); and

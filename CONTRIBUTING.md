@@ -59,6 +59,17 @@ Inspect light and dark output, provide meaningful alt text, keep assets small,
 and follow [`docs/images/SCREENSHOT-SPEC.md`](docs/images/SCREENSHOT-SPEC.md)
 for any authenticated UI capture.
 
+### Gateway function packages
+
+`gateway/provisioner/requirements.txt` and `gateway/refresher/requirements.txt`
+are lock files: exact versions with hashes, generated from the
+`requirements.in` beside each (the command is in the file's header; run it
+from the repository root, with `--upgrade` to move the versions). `deploy.sh`
+installs them with `--require-hashes` as the functions' platform (CPython
+3.12 on x86_64 Linux), and installs again when a lock file has changed since
+the last deploy. Change a range in `requirements.in`, regenerate, and commit
+both files.
+
 ### Metering Python
 
 The tests need `pytest`, `boto3`, and `cryptography`, pinned in

@@ -11,6 +11,7 @@
  * `cdk deploy`, and reads the stacks' outputs only from the file cdk wrote.
  */
 import { spawnSync } from 'child_process';
+import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -52,7 +53,23 @@ fi
 exit 0
 `,
   npm: '#!/bin/bash\necho "npm $*" >> "$STUB_LOG"\n',
-  pip3: '#!/bin/bash\necho "pip3 $*" >> "$STUB_LOG"\n',
+  // Stands for pip: installs, into --target, a directory and its metadata for each
+  // `name==version` line of the -r file. STUB_PIP_RC is its exit status.
+  pip3: `#!/bin/bash
+echo "pip3 $*" >> "$STUB_LOG"
+[ "\${STUB_PIP_RC:-0}" = 0 ] || exit "$STUB_PIP_RC"
+target=""; req=""; prev=""
+for a in "$@"; do
+  [ "$prev" = "--target" ] && target="$a"
+  [ "$prev" = "-r" ] && req="$a"
+  prev="$a"
+done
+grep -E '^[a-z0-9-]+==' "$req" | while read -r line _; do
+  name="\${line%%==*}"; version="\${line##*==}"
+  mkdir -p "$target/$name" "$target/$name-$version.dist-info"
+  echo "$version" > "$target/$name/version"
+done
+`,
   // The script checks that pip exists; everything else goes to the real one.
   python3: `#!/bin/bash
 if [ "$1" = "-m" ] && [ "$2" = "pip" ]; then echo "pip stub"; exit 0; fi
@@ -80,10 +97,19 @@ function run(opts: {
   resolver?: string;
   /** The config file's text as it is, instead of `config`. */
   rawConfig?: string;
+  /** Run again in the directory of an earlier run, as it left it. */
+  dir?: string;
+  /** Exit status of the stand-in `pip3 install`. */
+  pipRc?: number;
 }): Run {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-script-'));
-  for (const d of ['bin', 'infra', 'scripts', 'config', 'gateway/provisioner/boto3']) {
+  const dir = opts.dir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-script-'));
+  for (const d of ['bin', 'infra', 'scripts', 'config', 'gateway/provisioner', 'gateway/refresher']) {
     fs.mkdirSync(path.join(dir, d), { recursive: true });
+  }
+  if (!opts.dir) {
+    for (const d of ['gateway/provisioner', 'gateway/refresher']) {
+      fs.copyFileSync(path.join(REPO, d, 'requirements.txt'), path.join(dir, d, 'requirements.txt'));
+    }
   }
   fs.copyFileSync(path.join(REPO, 'deploy.sh'), path.join(dir, 'deploy.sh'));
   for (const f of ['scripts/deploy-settings.py', 'scripts/resolve-owui-image.py', 'config/app-settings.json']) {
@@ -98,6 +124,7 @@ function run(opts: {
     fs.writeFileSync(path.join(dir, 'infra', 'deploy.config.json'), opts.rawConfig ?? JSON.stringify(opts.config));
   }
   const log = path.join(dir, 'calls.log');
+  fs.rmSync(log, { force: true });
   const realPython = spawnSync('bash', ['-c', 'command -v python3'], { encoding: 'utf-8' }).stdout.trim();
   const r = spawnSync('bash', [path.join(dir, 'deploy.sh'), '--yes', '--region', 'us-east-1', '--skip-bootstrap', ...(opts.args ?? [])], {
     encoding: 'utf-8',
@@ -109,6 +136,7 @@ function run(opts: {
       STUB_COMPUTE: opts.compute ?? 'missing',
       STUB_OUTPUTS: opts.stubOutputs ?? outputs('OpenWebUI-'),
       STUB_DEPLOY_RC: String(opts.deployRc ?? 0),
+      STUB_PIP_RC: String(opts.pipRc ?? 0),
       REAL_PYTHON3: realPython,
     },
   });
@@ -464,6 +492,196 @@ describe('deploy.sh ends at cdk deploy', () => {
       expect(fs.readFileSync(path.join(r.dir, 'infra', 'deploy.config.json'), 'utf-8')).toBe(rawConfig);
     },
   );
+});
+
+describe('deploy.sh vendors the gateway functions\' packages from their lock files', () => {
+  const saved = { openWebuiImage: DIGEST, appHost: HOST };
+  const PROVISIONER = 'gateway/provisioner';
+  const REFRESHER = 'gateway/refresher';
+  const installs = (r: Run) => r.calls.filter((c) => c.startsWith('pip3 install'));
+  const WHEELS = '--platform manylinux2014_x86_64 --implementation cp --python-version 3.12';
+  /** The first line of .vendored: the lock file's SHA-256 and the platform asked for. */
+  const key = (file: string) => `${createHash('sha256').update(fs.readFileSync(file)).digest('hex')} ${WHEELS}`;
+  const target = (call: string) => /--target (\S+)/.exec(call)![1];
+  const version = (r: Run, d = PROVISIONER) => fs.readFileSync(path.join(r.dir, d, 'boto3', 'version'), 'utf-8').trim();
+  const stamp = (r: Run, d = PROVISIONER) => fs.readFileSync(path.join(r.dir, d, '.vendored'), 'utf-8').split('\n').filter(Boolean);
+  const has = (r: Run, ...p: string[]) => fs.existsSync(path.join(r.dir, ...p));
+  const lock = (r: Run, text: string, d = PROVISIONER) => fs.writeFileSync(path.join(r.dir, d, 'requirements.txt'), text);
+
+  test('a first deploy installs the provisioner\'s lock file, hashes required, as the function\'s platform', () => {
+    const r = run({ config: saved });
+    expect(r.status).toBe(0);
+    expect(installs(r)).toHaveLength(1);
+    const call = installs(r)[0];
+    for (const flag of [
+      '--require-hashes', '--only-binary=:all:', '--no-compile', WHEELS,
+      `-r ${path.join(r.dir, PROVISIONER, 'requirements.txt')}`,
+    ]) {
+      expect(call).toContain(flag);
+    }
+    // pip writes to a directory of its own, outside the checkout; the script moves the
+    // result beside the handler and removes the directory.
+    expect(path.resolve(target(call)).startsWith(path.resolve(r.dir) + path.sep)).toBe(false);
+    expect(fs.existsSync(target(call))).toBe(false);
+    expect(has(r, PROVISIONER, 'boto3', 'version')).toBe(true);
+    const [hash, ...names] = stamp(r);
+    expect(hash).toBe(key(path.join(r.dir, PROVISIONER, 'requirements.txt')));
+    expect(names).toContain('boto3');
+    expect(names.every((n) => has(r, PROVISIONER, n))).toBe(true);
+    // The refresher is off: nothing of it is installed.
+    expect(has(r, REFRESHER, '.vendored')).toBe(false);
+    expect(deploys(r)).toHaveLength(1);
+  });
+
+  test('an unchanged lock file does not install again', () => {
+    const first = run({ config: saved });
+    const again = run({ config: saved, dir: first.dir });
+    expect(again.status).toBe(0);
+    expect(installs(again)).toEqual([]);
+    expect(again.out).toContain('already vendored');
+    expect(deploys(again)).toHaveLength(1);
+  });
+
+  test('a changed lock file installs again, and what the last one left is removed', () => {
+    const first = run({ config: saved });
+    lock(first, 'boto3==1.0.0 \\\n    --hash=sha256:00\nleft-behind==1.0.0 \\\n    --hash=sha256:00\n');
+    const one = run({ config: saved, dir: first.dir });
+    expect(installs(one)).toHaveLength(1);
+    expect(fs.readFileSync(path.join(one.dir, PROVISIONER, 'boto3', 'version'), 'utf-8').trim()).toBe('1.0.0');
+    expect(has(one, PROVISIONER, 'left-behind')).toBe(true);
+    fs.writeFileSync(path.join(one.dir, PROVISIONER, 'index.py'), '# the handler\n');
+
+    lock(one, 'boto3==2.0.0 \\\n    --hash=sha256:00\n');
+    const two = run({ config: saved, dir: one.dir });
+    expect(two.status).toBe(0);
+    expect(installs(two)).toHaveLength(1);
+    expect(fs.readFileSync(path.join(two.dir, PROVISIONER, 'boto3', 'version'), 'utf-8').trim()).toBe('2.0.0');
+    expect(has(two, PROVISIONER, 'boto3-2.0.0.dist-info')).toBe(true);
+    expect(has(two, PROVISIONER, 'boto3-1.0.0.dist-info')).toBe(false);
+    expect(has(two, PROVISIONER, 'left-behind')).toBe(false);
+    expect(has(two, PROVISIONER, 'left-behind-1.0.0.dist-info')).toBe(false);
+    expect(has(two, PROVISIONER, 'index.py')).toBe(true);
+    expect(stamp(two)).toEqual([key(path.join(two.dir, PROVISIONER, 'requirements.txt')), 'boto3', 'boto3-2.0.0.dist-info']);
+  });
+
+  test('a vendored package that is gone installs again', () => {
+    const first = run({ config: saved });
+    fs.rmSync(path.join(first.dir, PROVISIONER, 'boto3'), { recursive: true });
+    const again = run({ config: saved, dir: first.dir });
+    expect(installs(again)).toHaveLength(1);
+    expect(has(again, PROVISIONER, 'boto3', 'version')).toBe(true);
+  });
+
+  test('a tree vendored before the record existed is installed over, its older metadata removed', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-script-'));
+    for (const d of ['boto3', 'boto3-0.0.1.dist-info']) fs.mkdirSync(path.join(dir, PROVISIONER, d), { recursive: true });
+    fs.writeFileSync(path.join(dir, PROVISIONER, 'boto3', 'version'), '0.0.1\n');
+    fs.writeFileSync(path.join(dir, PROVISIONER, 'requirements.txt'), 'boto3==2.0.0 \\\n    --hash=sha256:00\n');
+    const r = run({ config: saved, dir });
+    expect(r.status).toBe(0);
+    expect(installs(r)).toHaveLength(1);
+    expect(fs.readFileSync(path.join(dir, PROVISIONER, 'boto3', 'version'), 'utf-8').trim()).toBe('2.0.0');
+    expect(has(r, PROVISIONER, 'boto3-0.0.1.dist-info')).toBe(false);
+  });
+
+  test('an install that fails stops before cdk deploy and leaves the last tree and its record as they were', () => {
+    const first = run({ config: saved });
+    const before = stamp(first);
+    const installed = version(first);
+    lock(first, 'boto3==2.0.0 \\\n    --hash=sha256:00\n');
+    const r = run({ config: saved, dir: first.dir, pipRc: 1 });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('Failed to vendor the provisioner packages');
+    expect(deploys(r)).toEqual([]);
+    expect(stamp(r)).toEqual(before);
+    expect(version(r)).toBe(installed);
+    expect(fs.existsSync(target(installs(r)[0]))).toBe(false);
+    // The next run, with pip working, installs: the record still names the old lock file.
+    expect(installs(run({ config: saved, dir: first.dir }))).toHaveLength(1);
+  });
+
+  test('an install that leaves nothing stops before cdk deploy and keeps the last tree and its record', () => {
+    const first = run({ config: saved });
+    const before = stamp(first);
+    lock(first, '# no requirement\n');
+    const r = run({ config: saved, dir: first.dir });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('pip installed nothing for the provisioner');
+    expect(deploys(r)).toEqual([]);
+    expect(stamp(r)).toEqual(before);
+    expect(fs.existsSync(target(installs(r)[0]))).toBe(false);
+    fs.copyFileSync(path.join(REPO, PROVISIONER, 'requirements.txt'), path.join(r.dir, PROVISIONER, 'requirements.txt'));
+    // The lock file put back: the tree that was kept is still the one it installs.
+    const back = run({ config: saved, dir: first.dir });
+    expect(back.status).toBe(0);
+    expect(installs(back)).toEqual([]);
+  });
+
+  test.each([
+    ['only the key, no name', (k: string) => `${k}\n`],
+    ['a last name that is gone, on a line with no newline', (k: string) => `${k}\nboto3\ngone`],
+    ['the key of another platform', (k: string) => `${k.replace('x86_64', 'aarch64')}\nboto3\n`],
+  ])('a record holding %s is not "already vendored"', (_what, text) => {
+    const first = run({ config: saved });
+    const [k] = stamp(first);
+    fs.writeFileSync(path.join(first.dir, PROVISIONER, '.vendored'), text(k));
+    const again = run({ config: saved, dir: first.dir });
+    expect(again.status).toBe(0);
+    expect(installs(again)).toHaveLength(1);
+    expect(stamp(again)[0]).toBe(k);
+  });
+
+  test('with the refresher on, its lock file is installed too, and again only when it changed', () => {
+    const r = run({ config: saved, env: 'ENABLE_MODEL_REFRESH=true\n' });
+    expect(r.status).toBe(0);
+    expect(installs(r)).toHaveLength(2);
+    expect(installs(r)[1]).toContain(`-r ${path.join(r.dir, REFRESHER, 'requirements.txt')}`);
+    expect(installs(r)[1]).toContain('--require-hashes');
+    expect(stamp(r, REFRESHER)[0]).toBe(key(path.join(r.dir, REFRESHER, 'requirements.txt')));
+    expect(has(r, REFRESHER, 'requests', 'version')).toBe(true);
+
+    const again = run({ config: saved, env: 'ENABLE_MODEL_REFRESH=true\n', dir: r.dir });
+    expect(installs(again)).toEqual([]);
+    lock(again, 'requests==9.0.0 \\\n    --hash=sha256:00\n', REFRESHER);
+    const changed = run({ config: saved, env: 'ENABLE_MODEL_REFRESH=true\n', dir: r.dir });
+    expect(installs(changed)).toHaveLength(1);
+    expect(installs(changed)[0]).toContain(REFRESHER);
+  });
+
+  test.each([PROVISIONER, REFRESHER])('%s/requirements.txt is a lock file: every requirement exact, with a hash, compiled from requirements.in', (d) => {
+    const text = fs.readFileSync(path.join(REPO, d, 'requirements.txt'), 'utf-8');
+    expect(text).toContain(`uv pip compile --python-version 3.12 --generate-hashes ${d}/requirements.in -o ${d}/requirements.txt`);
+    // A requirement starts in the first column; its hashes and "via" comments are indented.
+    const requirements = text.split('\n').filter((l) => l && !l.startsWith('#') && !l.startsWith(' '));
+    expect(requirements.length).toBeGreaterThan(0);
+    for (const line of requirements) expect(line).toMatch(/^[A-Za-z0-9._-]+==[^\s=<>~!*]+ \\$/);
+    const blocks = text.split(/\n(?=[A-Za-z0-9])/).filter((b) => !b.startsWith('#'));
+    for (const block of blocks) expect(block).toMatch(/--hash=sha256:[0-9a-f]{64}/);
+    const direct = fs.readFileSync(path.join(REPO, d, 'requirements.in'), 'utf-8')
+      .split('\n').filter((l) => l && !l.startsWith('#')).map((l) => l.split(/[<>=~!]/)[0].trim());
+    for (const name of direct) expect(requirements.some((l) => l.startsWith(`${name}==`))).toBe(true);
+    // Each locked version is inside its range: the floor is why the package is vendored.
+    const floors = fs.readFileSync(path.join(REPO, d, 'requirements.in'), 'utf-8').matchAll(/^([a-z0-9-]+)>=([0-9.]+)$/gm);
+    for (const [, name, floor] of floors) {
+      const locked = requirements.find((l) => l.startsWith(`${name}==`))!.slice(name.length + 2).replace(/ \\$/, '');
+      const [a, b] = [locked, floor].map((v) => v.split('.').map(Number));
+      const at = a.findIndex((n, i) => n !== (b[i] ?? 0));
+      expect(at === -1 || a[at] > (b[at] ?? 0)).toBe(true);
+    }
+  });
+
+  test('the wheels asked for are those of the functions as the stack declares them', () => {
+    // --platform and --python-version in deploy.sh name x86_64 and Python 3.12. A function
+    // moved to another runtime or to arm64 needs the install command moved with it.
+    const stack = fs.readFileSync(path.join(REPO, 'infra', 'lib', 'gateway-stack.ts'), 'utf-8');
+    for (const d of ['provisioner', 'refresher']) {
+      const at = stack.indexOf(`'gateway', '${d}'`);
+      expect(at).toBeGreaterThan(0);
+      const props = stack.slice(stack.lastIndexOf('new lambda.Function', at), stack.indexOf('});', at));
+      expect(props).toContain('lambda.Runtime.PYTHON_3_12');
+      expect(props).not.toMatch(/architecture\s*:/);
+    }
+  });
 });
 
 describe('scripts/deploy-settings.py: which .env lines the task carries', () => {
