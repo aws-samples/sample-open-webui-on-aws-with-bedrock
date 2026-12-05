@@ -1,0 +1,180 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
+# Every check CONTRIBUTING.md names, on every pull request and on pushes to
+# main and up/**. No path filter: the last job, "sample-checks", always reports
+# and is the one status a branch protection rule needs to require.
+name: Sample checks
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - 'up/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  # A pull request keeps only its newest run; every pushed commit keeps its own.
+  group: checks-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # No job has AWS credentials or needs them.
+  AWS_EC2_METADATA_DISABLED: 'true'
+
+jobs:
+  docs:
+    name: Documentation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Documentation integrity
+        run: node scripts/docs-integrity.mjs
+      - name: Runtime documentation drift
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = pull_request ]; then
+            base="$PR_BASE"
+          elif [ "$REF_NAME" = main ]; then
+            base="$PUSH_BEFORE"
+          else
+            base="$(git merge-base origin/main HEAD)"
+          fi
+          echo "docs-check base: $base"
+          node scripts/docs-check.mjs "$base" --strict
+
+  metering:
+    name: Metering tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Metering tests
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --require-hashes -r metering/tests/requirements.txt
+          .venv/bin/python -m pytest metering/tests -q
+
+  infra:
+    name: Infrastructure and console
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install
+        working-directory: infra
+        run: npm ci
+      - name: Build
+        working-directory: infra
+        run: npm run build
+      - name: Type check
+        working-directory: infra
+        run: npx tsc --noEmit
+      - name: Unit tests
+        working-directory: infra
+        run: npm test
+      - name: Synthesize, metering off
+        working-directory: infra
+        run: npm run synth:offline
+      - name: Build the metering console
+        working-directory: console
+        run: |
+          npm ci
+          npm run build
+      - name: Synthesize, metering on
+        working-directory: infra
+        run: npm run synth:offline -- -c metering=on
+      - name: Context a failed synthesis was missing
+        if: failure()
+        working-directory: infra
+        run: |
+          node -e "console.log(JSON.stringify(require('./cdk.out/manifest.json').missing ?? [], null, 1))" || true
+          cat cdk.context.json || true
+
+  deploy-script:
+    name: Deployment script
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Syntax
+        run: bash -n deploy.sh
+
+  # The same three steps as external-search.yml, which runs only when its
+  # paths change; here they run on every head.
+  external-search:
+    name: External search provider
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CDK_DEFAULT_ACCOUNT: '111111111111'
+      CDK_DEFAULT_REGION: us-east-1
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: open-webui/open-webui
+          ref: 2a960a59fe1dbbd35282f0556b3666d81102e781
+          sparse-checkout: backend/open_webui/retrieval/web/external.py
+          sparse-checkout-cone-mode: false
+          path: .test-sources/open-webui
+          persist-credentials: false
+      - name: Python contracts
+        working-directory: integrations/agentcore-external-search
+        env:
+          OWUI_TEST_SOURCE_DIR: ${{ github.workspace }}/.test-sources/open-webui
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --require-hashes -r requirements.txt
+          .venv/bin/python -m pip install pytest==9.1.1
+          .venv/bin/python -m pytest tests -q
+      - name: Standalone infrastructure
+        working-directory: integrations/agentcore-external-search
+        run: |
+          npm ci
+          npm run build
+          npm test
+      - name: Documentation
+        run: node scripts/docs-integrity.mjs
+
+  sample-checks:
+    name: sample-checks
+    if: always()
+    needs:
+      - docs
+      - metering
+      - infra
+      - deploy-script
+      - external-search
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every check succeeded
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+          ALL_SUCCEEDED: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
+        run: |
+          echo "revision: $REVISION"
+          echo "$RESULTS"
+          test "$ALL_SUCCEEDED" = true

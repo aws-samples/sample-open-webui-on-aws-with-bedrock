@@ -15,9 +15,16 @@ import { EnvironmentConfig, getDevConfig, getProdConfig } from '../lib/environme
 
 const app = new cdk.App();
 
+// Target environment: the CDK CLI's defaults (the caller's credentials and
+// region). `-c account=… -c region=…` pin it instead, so that a synth for a
+// placeholder environment needs no credentials and does not depend on the
+// shell (`npm run synth:offline`). deploy.sh passes neither.
+const account = (app.node.tryGetContext('account') as string | undefined)
+  ?? process.env.CDK_DEFAULT_ACCOUNT;
 const env = {
-  account: process.env.CDK_DEFAULT_ACCOUNT,
-  region: process.env.CDK_DEFAULT_REGION || 'us-east-1',
+  account,
+  region: (app.node.tryGetContext('region') as string | undefined)
+    || process.env.CDK_DEFAULT_REGION || 'us-east-1',
 };
 
 // Load persistent deployment config (written by deploy.sh)
@@ -71,8 +78,8 @@ const effectiveAppUrl = appUrl ?? (devUrl ? `https://${devUrl}` : undefined);
 
 // Cognito domain prefix — must be unique per environment
 const cognitoDomainPrefix = envConfig
-  ? `open-webui-${envConfig.environment}-${process.env.CDK_DEFAULT_ACCOUNT}`
-  : `open-webui-${process.env.CDK_DEFAULT_ACCOUNT}`;
+  ? `open-webui-${envConfig.environment}-${account}`
+  : `open-webui-${account}`;
 
 // Network Stack
 const networkStack = new NetworkStack(app, `${prefix}Network`, { env });

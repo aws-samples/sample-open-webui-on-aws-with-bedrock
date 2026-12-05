@@ -6,6 +6,7 @@
     "build": "tsc",
     "watch": "tsc -w",
     "test": "jest",
+    "synth:offline": "cdk synth --quiet --no-lookups -c account=111111111111 -c region=us-east-1 -c cloudfrontPrefixListId=pl-3b927c52",
     "cdk": "cdk"
   },
   "devDependencies": {

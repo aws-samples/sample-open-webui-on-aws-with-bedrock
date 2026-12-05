@@ -10,6 +10,8 @@
     "@aws-cdk/core:enablePartitionLiterals": true,
     "@aws-cdk-containers/ecs-service-extensions:enableDefaultLogDriver": true,
     "@aws-cdk/core:target-partitions": ["aws", "aws-cn"],
-    "_comment_cloudfrontPrefixListId": "The CloudFront origin-facing managed prefix list (com.amazonaws.global.cloudfront.origin-facing) has a REGION-SPECIFIC id. By default the network stack resolves it with a context lookup at synth time (requires credentials). For credential-free synth/CI, pass the id for YOUR region explicitly: `-c cloudfrontPrefixListId=pl-...` (find it: aws ec2 describe-managed-prefix-lists --filters Name=prefix-list-name,Values=com.amazonaws.global.cloudfront.origin-facing)."
+    "_comment_cloudfrontPrefixListId": "The CloudFront origin-facing managed prefix list (com.amazonaws.global.cloudfront.origin-facing) has a REGION-SPECIFIC id. By default the network stack resolves it with a context lookup at synth time (requires credentials). For credential-free synth/CI, pass the id for YOUR region explicitly: `-c cloudfrontPrefixListId=pl-...` (find it: aws ec2 describe-managed-prefix-lists --filters Name=prefix-list-name,Values=com.amazonaws.global.cloudfront.origin-facing). The VPC also looks up availability zones; see the next key.",
+    "_comment_offlineSynth": "Credential-free synth/CI: `npm run synth:offline` (package.json) pins a placeholder account, us-east-1 and that region's prefix list id by context, with lookups off. The availability-zones entry below answers the VPC's zone lookup for that placeholder only; a real account still looks its zones up and caches them in cdk.context.json.",
+    "availability-zones:account=111111111111:region=us-east-1": ["us-east-1a", "us-east-1b", "us-east-1c"]
   }
 }

@@ -99,21 +99,31 @@ or bare CDK. See the [upgrade runbook](../docs/UPGRADE_RUNBOOK.md).
 From `infra/`:
 
 ```bash
-npm install
+npm ci
 npm run build
 npx tsc --noEmit
-npx cdk synth --quiet
+npm test
+npm run synth:offline
 ```
 
+`synth:offline` needs no credentials and makes no AWS call: it pins a
+placeholder account, `us-east-1`, and that region's CloudFront origin-facing
+prefix list id, with lookups off, and `cdk.json` answers the availability-zone
+lookup for the placeholder. A plain
+`npx cdk synth --quiet` performs both lookups in your account. With
+`-c metering=on`, synthesis packages the built console, so build it first
+(`cd ../console && npm ci && npm run build`).
+
 Use `npx cdk diff` with an explicitly verified account/profile before a real
-infrastructure change. CDK synthesis can require the same local generated
-console artifacts or vendored dependencies that `deploy.sh` prepares.
+infrastructure change.
 
 For repository-wide checks, also run:
 
 ```bash
 cd ..
-python3 -m pytest metering/tests -q
+python3 -m venv .venv
+.venv/bin/python -m pip install --require-hashes -r metering/tests/requirements.txt
+.venv/bin/python -m pytest metering/tests -q
 node scripts/docs-integrity.mjs
 node scripts/docs-check.mjs
 bash -n deploy.sh

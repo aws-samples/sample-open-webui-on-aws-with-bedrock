@@ -43,20 +43,41 @@ for any authenticated UI capture.
 
 ### Metering Python
 
+The tests need `pytest`, `boto3`, and `cryptography`, pinned in
+`metering/tests/requirements.txt` (generated from `requirements.in`; the
+command is in its header):
+
 ```bash
-python3 -m pytest metering/tests -q
+python3 -m venv .venv
+.venv/bin/python -m pip install --require-hashes -r metering/tests/requirements.txt
+.venv/bin/python -m pytest metering/tests -q
 ```
 
 ### CDK infrastructure
 
+These need no AWS credentials and make no AWS call. `synth:offline` pins a
+placeholder account, `us-east-1`, and that region's CloudFront origin-facing
+prefix list id, with lookups off; `infra/cdk.json` answers the
+availability-zone lookup for the placeholder:
+
 ```bash
 cd infra
-npm install
+npm ci
 npm run build
 npx tsc --noEmit
-npx cdk synth --quiet
+npm test
+npm run synth:offline
 ```
 
+Synthesis with metering on packages the built console, so build it first
+(next section), then, from `infra/`:
+
+```bash
+npm run synth:offline -- -c metering=on
+```
+
+A plain `npx cdk synth --quiet` looks up the prefix list and the availability
+zones in your account and therefore needs credentials.
 Run `npx cdk diff` only with an account/profile you have independently verified.
 Do not deploy resources merely to make a contribution check pass.
 
@@ -64,7 +85,7 @@ Do not deploy resources merely to make a contribution check pass.
 
 ```bash
 cd console
-npm install
+npm ci
 npm run build
 ```
 
@@ -82,8 +103,10 @@ bash -n deploy.sh
 - Preserve the metering-off default and unmodified-upstream-image boundary.
 - Preserve copyright and SPDX headers on authored source files.
 - Use inclusive language and accessible images/tables.
-- Respond to the repository's read-only documentation workflow and reviewer
-  findings without bypassing checks.
+- Respond to the repository's read-only workflows and reviewer findings
+  without bypassing checks. `.github/workflows/checks.yml` runs every command
+  in this guide on each pull request; its last job, `sample-checks`, fails
+  when any of them failed.
 
 ## Code of conduct
 

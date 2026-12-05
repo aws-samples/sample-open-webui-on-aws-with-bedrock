@@ -1,0 +1,8 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+#
+# What `python3 -m pytest metering/tests -q` imports and the Lambda runtime or
+# the Open WebUI image otherwise provides. Test-only: nothing here is deployed.
+boto3
+cryptography
+pytest==9.1.1

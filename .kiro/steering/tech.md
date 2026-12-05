@@ -45,24 +45,31 @@ cp .env.example .env
 Run metering tests from the repository root:
 
 ```bash
-python -m pytest metering/tests -q
+python3 -m venv .venv
+.venv/bin/python -m pip install --require-hashes -r metering/tests/requirements.txt
+.venv/bin/python -m pytest metering/tests -q
 ```
 
-Run infrastructure checks from `infra/`:
+Run infrastructure checks from `infra/`. They need no AWS credentials:
 
 ```bash
-npm install
+npm ci
 npm run build
 npx tsc --noEmit
-npx cdk synth --quiet
-npx cdk diff
+npm test
+npm run synth:offline
+npm run synth:offline -- -c metering=on   # after the console build below
 ```
+
+`npx cdk diff` needs an account you have verified; it is not a contribution check.
 
 Build the optional console from `console/`:
 
 ```bash
-npm install
+npm ci
 npm run build
 ```
+
+`.github/workflows/checks.yml` runs all of the above, the documentation checks, `bash -n deploy.sh`, and the external-search contracts on every pull request.
 
 `npm run watch` starts the TypeScript compiler in watch mode and should only be run interactively. Use the metering pytest suite, TypeScript compilation, console build, and CDK synthesis as the baseline validation appropriate to the files changed.

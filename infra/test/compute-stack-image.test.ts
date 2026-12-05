@@ -22,12 +22,25 @@ interface SynthResult {
   appImageUri: string;
 }
 
+/**
+ * Credential-free synthesis, the same way as `npm run synth:offline`: the
+ * placeholder account whose availability zones cdk.json answers, us-east-1 and
+ * its CloudFront origin-facing prefix list id, with lookups off so that no AWS
+ * call can be made.
+ */
+const OFFLINE_ARGS = [
+  '--no-lookups',
+  '-c', 'account=111111111111',
+  '-c', 'region=us-east-1',
+  '-c', 'cloudfrontPrefixListId=pl-3b927c52',
+];
+
 function synthComputeTemplate(extraArgs: string[]): SynthResult {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-synth-test-'));
   try {
     execFileSync(
       'npx',
-      ['cdk', 'synth', 'OpenWebUI-Compute', '--quiet', '--output', outDir, ...extraArgs],
+      ['cdk', 'synth', 'OpenWebUI-Compute', '--quiet', '--output', outDir, ...OFFLINE_ARGS, ...extraArgs],
       { cwd: INFRA_DIR, stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000 },
     );
     const template = JSON.parse(
@@ -72,6 +85,45 @@ describe('Open WebUI image selection', () => {
       // main-branch reference (ghcr's :latest is upstream's main build).
       expect(image).not.toContain(':latest');
       expect(image).not.toContain(':main');
+    },
+    240_000,
+  );
+});
+
+// `cdk synth <one stack>` exits 0 when another stack carries an error, so the
+// tests above cannot see a failed lookup in the network stack. This one runs
+// the documented command over the whole app.
+describe('npm run synth:offline', () => {
+  test(
+    'synthesizes every stack without credentials, whatever region the shell names',
+    () => {
+      const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-synth-test-'));
+      try {
+        execFileSync('npm', ['run', 'synth:offline', '--', '--output', outDir], {
+          cwd: INFRA_DIR,
+          env: {
+            ...process.env,
+            AWS_REGION: 'eu-west-1',
+            AWS_DEFAULT_REGION: 'eu-west-1',
+            CDK_DEFAULT_ACCOUNT: '',
+            CDK_DEFAULT_REGION: '',
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: 180_000,
+        });
+        for (const stack of ['Network', 'Data', 'Auth', 'Gateway', 'Compute']) {
+          expect(fs.existsSync(path.join(outDir, `OpenWebUI-${stack}.template.json`))).toBe(true);
+        }
+        const manifest = JSON.parse(fs.readFileSync(path.join(outDir, 'manifest.json'), 'utf-8'));
+        expect(manifest.missing ?? []).toEqual([]);
+        const network = fs.readFileSync(path.join(outDir, 'OpenWebUI-Network.template.json'), 'utf-8');
+        expect(network).toContain('pl-3b927c52');
+        expect(network).toContain('us-east-1a');
+        expect(network).not.toContain('eu-west-1');
+        expect(network).not.toContain('dummy1a');
+      } finally {
+        fs.rmSync(outDir, { recursive: true, force: true });
+      }
     },
     240_000,
   );
