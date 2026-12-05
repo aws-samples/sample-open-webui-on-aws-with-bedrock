@@ -195,6 +195,38 @@ describe('deploy.sh ends at cdk deploy', () => {
     expect(r.calls.filter((c) => c.includes('describe-stacks'))).toEqual([]);
   });
 
+  test('the web ACL is off unless --waf or WAF=on asks for it, and every deploy says which', () => {
+    const base = { config: { appHost: HOST, openWebuiImage: DIGEST } };
+    const off = run(base);
+    expect(off.status).toBe(0);
+    expect(deploys(off)).toHaveLength(1);
+    expect(deploys(off)[0]).toContain('-c waf=off');
+
+    const flag = run({ ...base, args: ['--waf'] });
+    expect(flag.status).toBe(0);
+    expect(deploys(flag)[0]).toContain('-c waf=on');
+    expect(deploys(flag)[0]).not.toContain('waf=off');
+    // The redeploy command it prints keeps the web ACL.
+    expect(flag.out).toMatch(/Redeploy.*--waf/);
+
+    const env = run({ ...base, env: 'WAF=on\n' });
+    expect(env.status).toBe(0);
+    expect(deploys(env)[0]).toContain('-c waf=on');
+    // A deploy input: not an application setting, and not reported as one left out.
+    expect(env.config.appEnv ?? {}).not.toHaveProperty('WAF');
+    expect(env.out).not.toMatch(/not passed to the application:.*WAF/);
+
+    // The flag wins over the file.
+    const both = run({ ...base, args: ['--waf'], env: 'WAF=off\n' });
+    expect(both.status).toBe(0);
+    expect(deploys(both)[0]).toContain('-c waf=on');
+
+    const wrong = run({ ...base, env: 'WAF=yes\n' });
+    expect(wrong.status).not.toBe(0);
+    expect(wrong.out).toContain("WAF must be 'on' or 'off' (got 'yes')");
+    expect(deploys(wrong)).toHaveLength(0);
+  });
+
   test('--environment dev deploys the Dev stacks and keeps their address apart', () => {
     const r = run({
       args: ['--environment', 'dev'],

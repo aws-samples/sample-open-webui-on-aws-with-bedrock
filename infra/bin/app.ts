@@ -225,6 +225,8 @@ const computeStack = new ComputeStack(app, `${prefix}Compute`, {
   appClientSecret: authStack.appClientSecret,
   domainName,
   certificateArn,
+  waf: getDeploymentConfig('waf'),
+  webAclArn: getDeploymentConfig('webAclArn'),
   openWebuiImage,
   appEnv: getAppEnv(),
   cpu: fargateCpu ? Number(fargateCpu) : undefined,

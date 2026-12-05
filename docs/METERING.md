@@ -330,7 +330,7 @@ After deployment:
    rows and reservations.
 
 Keep `--metering` on every full deploy that should retain the integration
-(and `--self-signup` where the deployment uses it).
+(and `--self-signup` and `--waf` where the deployment uses them).
 Omitting it removes metering wiring from newly synthesized Gateway/Compute
 resources but does not automatically delete an already-existing metering stack.
 

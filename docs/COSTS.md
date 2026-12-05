@@ -27,7 +27,8 @@ forecast as an invoice.
 | Relational/vector data | Aurora PostgreSQL Serverless v2 writer and reader with pgvector | Minimum/average/peak ACUs, storage, I/O mode, backups, data transfer |
 | Shared application state | One ElastiCache Redis node | Node class, hours, backup and transfer requirements |
 | Network | Two-AZ VPC, two NAT gateways by default, internal ALB, selected gateway/interface endpoints | NAT hours and processed GB, endpoint-hours per AZ, ALB hours/LCUs, internet and regional transfer |
-| Edge delivery | CloudFront distribution with caching disabled for the application behavior | Requests and data transfer; this sample does not claim static-cache savings |
+| Edge delivery | CloudFront distribution with caching disabled for the application behavior; its access log in S3, kept 90 days | Requests and data transfer; this sample does not claim static-cache savings. Log storage grows with requests |
+| Web ACL (optional, off by default) | With `--waf`: one AWS WAF web ACL with three rules on the application's distribution | A fixed monthly charge for the web ACL and each rule, plus a charge per million requests ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#web-acl-aws-waf)) |
 | Identity | Cognito user pool and Managed Login | Monthly active users and any federation/MFA features you add |
 | Storage and secrets | S3 uploads, Secrets Manager secrets, CloudWatch logs | Stored GB, requests, retention, retrieval, log ingestion |
 | Gateway integration | AgentCore gateway plus provisioner/interceptor Lambdas | Gateway/request pricing, Lambda requests/duration, logs |

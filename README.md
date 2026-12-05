@@ -159,7 +159,9 @@ The product screenshots above show what users receive. This canonical diagram sh
 
 Key boundaries:
 
-- CloudFront is the public HTTPS entry point; its VPC-origin and ALB-to-task hops are HTTP inside the VPC.
+- CloudFront is the public HTTPS entry point; its VPC-origin and ALB-to-task hops are HTTP inside the VPC. The internal load balancer accepts only CloudFront's origin-facing addresses.
+- The application's distribution adds the AWS managed security response headers and writes an access log to a private S3 bucket (90 days). With a custom domain it refuses TLS older than 1.2; on its own `cloudfront.net` name CloudFront sets the TLS policy and no floor can be configured.
+- AWS WAF is an option and is off by default. `./deploy.sh --waf` puts a web ACL on the application's distribution: Amazon's IP reputation list, the known-bad-inputs rule group, and a limit of 3,000 requests per five minutes per address. At AWS WAF's list price when this was written that is **USD 8 a month** (USD 5 for the web ACL and USD 1 for each of the three rules) **plus USD 0.60 per million requests**; check [AWS WAF pricing](https://aws.amazon.com/waf/pricing/) before relying on it. See the [deployment guide](docs/AWS_DEPLOYMENT_GUIDE.md#web-acl-aws-waf).
 - Fargate, Aurora, and Redis run privately, while registry and managed-service egress still exists.
 - The checked-in model capability matrix is a dated account/region snapshot; scheduled refresh is optional and off by default.
 - Some stateful resources are retained during stack removal and can continue billing.

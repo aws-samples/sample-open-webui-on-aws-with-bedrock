@@ -186,6 +186,9 @@ A deployment that lets people register their own account passes
 `--self-signup` (or `SELF_SIGNUP=on` in `.env`) on every deploy; without
 it the deploy closes registration
 ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#4-review-registration-and-groups)).
+The same holds for `--waf` (`WAF=on`): a deploy without it takes the web
+ACL off the distribution and deletes it
+([deployment guide](AWS_DEPLOYMENT_GUIDE.md#web-acl-aws-waf)).
 
 If scheduled capability refresh is enabled, retain
 `ENABLE_MODEL_REFRESH=true` in `.env`. Omitting `--metering` de-wires capture
@@ -226,7 +229,7 @@ command/feature flags.
 ```bash
 OPEN_WEBUI_IMAGE=ghcr.io/open-webui/open-webui@sha256:PREVIOUS_DIGEST
 ./deploy.sh --profile YOUR_PROFILE --region us-east-1
-# include --metering and --self-signup when applicable
+# include --metering, --self-signup and --waf when applicable
 ```
 
 Then repeat the validation checklist. If the prior application cannot use the

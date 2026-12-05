@@ -162,6 +162,48 @@ installations that need the first staged GSI pass use
 `--metering-gsi-phase 1`; follow the metering guide and remove that flag on the
 second pass.
 
+### Web ACL (AWS WAF)
+
+The application's distribution has no web ACL by default. To add one, pass
+`--waf` on every full deploy (or set `WAF=on` in `.env`; bare CDK:
+`-c waf=on`). A deploy without it takes the web ACL off again and deletes it.
+
+The web ACL allows by default and has three rules:
+
+| Rule | What it blocks |
+|---|---|
+| `AWSManagedRulesAmazonIpReputationList` | Addresses on Amazon's reputation lists |
+| `AWSManagedRulesKnownBadInputsRuleSet` | Request patterns of known exploits (Log4j, Java deserialization and the like) |
+| `RateLimitByAddress` | An address that makes more than 3,000 requests in five minutes, until its rate falls |
+
+Know these before you turn it on:
+
+- **Cost.** At AWS WAF's list price when this was written: USD 5 a month for
+  the web ACL, USD 1 a month for each of the three rules, and USD 0.60 per
+  million requests the distribution receives; USD 8 a month before requests.
+  Check [AWS WAF pricing](https://aws.amazon.com/waf/pricing/).
+- **Region.** A web ACL for CloudFront exists only in `us-east-1`, so `--waf`
+  works where the deployment is in `us-east-1`; elsewhere synthesis refuses.
+  There, or to use a web ACL your organization already runs, create it in
+  `us-east-1` and give its ARN as `webAclArn` (CDK context, or
+  `infra/deploy.config.json`) without `--waf`. In the file, a deployment
+  made with `--environment` reads `devWebAclArn` or `prodWebAclArn`, not
+  the plain key. The script's summary line shows `--waf` only, so it says
+  `off` for such a deployment.
+- **People behind one address.** The rate limit counts by source address. An
+  office or VPN whose users share one address can reach 3,000 requests in
+  five minutes; everyone behind it then gets HTTP 403 until the rate falls.
+  The limit is `WAF_RATE_LIMIT` in `infra/lib/app-edge.ts`.
+- **Prompts about exploits.** The known-bad-inputs group inspects the start
+  of the request body. A chat message that quotes an exploit string can be
+  blocked with HTTP 403.
+- The common rule set (`AWSManagedRulesCommonRuleSet`) is left out on
+  purpose: it blocks request bodies over 8 KB and bodies that look like
+  script, which long prompts, uploads and pasted code are.
+
+Blocked and allowed counts are CloudWatch metrics of the web ACL (`AWS/WAFV2`,
+Region `Global`); sampled requests are in the AWS WAF console.
+
 ### 4. Review registration and groups
 
 Self-registration is a deployment setting and is off by default: the Cognito
@@ -426,7 +468,20 @@ module automatically covers them.
 
 - CloudFront is the public entry point and redirects viewers to HTTPS.
 - The ALB is internal and ingress is limited to the CloudFront origin-facing
-  managed prefix list.
+  managed prefix list: that is the only inbound rule on its security group.
+- The application's distribution adds the AWS managed security response
+  headers: `Strict-Transport-Security` (one year), `X-Content-Type-Options:
+  nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy:
+  strict-origin-when-cross-origin` and `X-XSS-Protection: 1; mode=block`.
+  Except for `nosniff`, a header the
+  application sends itself is kept. It adds no `Content-Security-Policy`; set
+  one in the application if you need it.
+- With a custom domain the distribution's security policy is `TLSv1.2_2021`
+  (TLS 1.2 and 1.3). On its own `cloudfront.net` name CloudFront sets the
+  policy, which admits older TLS versions, and it cannot be changed: use a
+  custom domain where a TLS floor is a requirement.
+- AWS WAF is not on the distribution unless the deployment asks for it
+  ([Web ACL](#web-acl-aws-waf)).
 - CloudFront's VPC-origin policy is HTTP-only; the ALB listener is HTTP/80 and
   targets the task on HTTP/8080.
 - Fargate, Aurora, and Redis use private-with-egress subnets.
@@ -458,6 +513,15 @@ Aurora, Redis, and S3 use encryption-at-rest settings in the stacks; Redis uses
 TLS. Do not claim all connections are TLS: the documented CloudFront/ALB/task
 hops are HTTP, and this stack does not explicitly add an Aurora SSL mode to the
 application database URL.
+
+The application's distribution writes a CloudFront standard access log to a
+private S3 bucket in the Compute stack (output `EdgeAccessLogBucket`, prefix
+`cloudfront/`). Each record holds the viewer's address (and any
+`X-Forwarded-For` it sent), the request path with its query string, the
+referrer, the status and the user agent; no cookies and no request bodies.
+The query string of the sign-in callback carries the one-time authorization
+code. Objects expire after 90 days. Treat the bucket as personal data, and
+decide who may read it.
 
 Application secrets are generated/stored in Secrets Manager and injected into
 the task. `.env` is local deploy input and must remain local; so must
@@ -514,7 +578,7 @@ the same way:
 
 ```bash
 ./deploy.sh --skip-bootstrap --profile YOUR_PROFILE --region us-east-1
-# retain --metering, --self-signup and --environment when the deployment uses them
+# retain --metering, --self-signup, --waf and --environment when the deployment uses them
 ```
 
 `cdk deploy` registers the new task definition and rolls the service. There is
@@ -727,7 +791,8 @@ After stack removal, inventory and deliberately handle:
 
 - retained Aurora clusters/snapshots and deletion protection;
 - retained Cognito user pools/users;
-- retained or non-empty S3 buckets and object versions;
+- retained or non-empty S3 buckets and object versions, the uploads bucket
+  and the distribution's access-log bucket among them (both are retained);
 - Secrets Manager secrets and recovery windows;
 - CloudWatch log groups, alarms, dashboards, and SNS subscriptions;
 - any archived Mantle Projects;

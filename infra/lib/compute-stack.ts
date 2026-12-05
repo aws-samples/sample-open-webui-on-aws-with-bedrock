@@ -18,6 +18,7 @@ import * as path from 'path';
 import { Construct } from 'constructs';
 import { Asset } from 'aws-cdk-lib/aws-s3-assets';
 import { IMAGE_BY_DIGEST, checkedAppEnv } from './app-settings';
+import { appEdge } from './app-edge';
 
 export interface ComputeStackProps extends cdk.StackProps {
   vpc: ec2.Vpc;
@@ -38,6 +39,10 @@ export interface ComputeStackProps extends cdk.StackProps {
   domainName?: string;
   /** ARN of an ACM certificate in us-east-1 for the custom domain. Required if domainName is set. */
   certificateArn?: string;
+  /** Context `waf`: `on` puts a web ACL made by this stack on the distribution (lib/app-edge.ts). Default off. */
+  waf?: string;
+  /** Context `webAclArn`: an existing CloudFront web ACL for the distribution, instead of `waf=on`. */
+  webAclArn?: string;
   /**
    * Open WebUI container image, pinned by digest (`name@sha256:…`). Required:
    * there is no default, and a tag is refused. From `-c openWebuiImage=…` or
@@ -430,8 +435,13 @@ export class ComputeStack extends cdk.Stack {
 
     this.fargateService.attachToApplicationTargetGroup(targetGroup);
 
+    // open: false. The default adds "0.0.0.0/0 on port 80" to the load
+    // balancer's security group, beside the rule the Network stack wrote for
+    // CloudFront's origin-facing prefix list: the load balancer is internal,
+    // so that opened it to everything that can route to the VPC.
     this.alb.addListener('HTTPListener', {
       port: 80,
+      open: false,
       defaultAction: elbv2.ListenerAction.forward([targetGroup]),
     });
 
@@ -503,6 +513,10 @@ export class ComputeStack extends cdk.Stack {
 
     const vpcOrigin = origins.VpcOrigin.withVpcOrigin(vpcOriginResource);
 
+    // Response headers, access log, the optional web ACL, and the TLS floor
+    // for a custom domain.
+    const edge = appEdge(this, { waf: props.waf, webAclArn: props.webAclArn });
+
     const distributionProps: cloudfront.DistributionProps = {
       defaultBehavior: {
         origin: vpcOrigin,
@@ -510,14 +524,17 @@ export class ComputeStack extends cdk.Stack {
         allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
         cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
         originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER,
+        responseHeadersPolicy: edge.responseHeadersPolicy,
       },
+      ...edge.distribution,
+      ...(props.domainName && props.certificateArn
+        ? {
+            domainNames: [props.domainName],
+            certificate: acm.Certificate.fromCertificateArn(this, 'Certificate', props.certificateArn),
+            minimumProtocolVersion: edge.minimumProtocolVersion,
+          }
+        : {}),
     };
-
-    if (props.domainName && props.certificateArn) {
-      const certificate = acm.Certificate.fromCertificateArn(this, 'Certificate', props.certificateArn);
-      (distributionProps as any).domainNames = [props.domainName];
-      (distributionProps as any).certificate = certificate;
-    }
 
     this.distribution = new cloudfront.Distribution(this, 'Distribution', distributionProps);
 

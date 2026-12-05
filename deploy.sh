@@ -52,6 +52,7 @@ METERING=off
 METERING_MODE=enforce
 METERING_GSI_PHASE=""
 SELF_SIGNUP=off
+WAF=off
 SKIP_CDK_BOOTSTRAP=false
 ENVIRONMENT=""
 APP_HOST=""
@@ -99,6 +100,8 @@ Options:
                         Metering upgrade phase: 1 adds only the first console GSI
   --self-signup        Let people register their own Cognito account (default: off,
                         an administrator creates each account)
+  --waf                Put an AWS WAF web ACL on the application's distribution
+                        (default: off; a monthly charge, see README.md)
   --yes                Skip confirmation prompts
   --help               Show this help
 
@@ -145,6 +148,7 @@ while [[ $# -gt 0 ]]; do
     --metering-mode) METERING_MODE="$2"; CLI_SET+=" METERING_MODE"; shift 2;;
     --metering-gsi-phase) METERING_GSI_PHASE="$2"; CLI_SET+=" METERING_GSI_PHASE"; shift 2;;
     --self-signup)   SELF_SIGNUP=on; CLI_SET+=" SELF_SIGNUP"; shift;;
+    --waf)           WAF=on; CLI_SET+=" WAF"; shift;;
     --yes)           SKIP_CONFIRM=true; shift;;
     --help)          usage 0;;
     *) err "Unknown option: $1"; usage 1;;
@@ -196,6 +200,7 @@ METERING="${METERING:-off}"
 METERING_MODE="${METERING_MODE:-enforce}"
 METERING_GSI_PHASE="${METERING_GSI_PHASE:-}"
 SELF_SIGNUP="${SELF_SIGNUP:-off}"
+WAF="${WAF:-off}"
 
 case "$ENVIRONMENT" in
   "")   STACK_PREFIX="OpenWebUI-";;
@@ -228,6 +233,10 @@ if [[ -n "$ENV_FILE_IMAGE" ]] && [[ "$IMAGE_LATEST" == "true" || " $CLI_SET " ==
 fi
 if [[ "$SELF_SIGNUP" != "on" && "$SELF_SIGNUP" != "off" ]]; then
   err "SELF_SIGNUP must be 'on' or 'off' (got '$SELF_SIGNUP')."
+  exit 1
+fi
+if [[ "$WAF" != "on" && "$WAF" != "off" ]]; then
+  err "WAF must be 'on' or 'off' (got '$WAF')."
   exit 1
 fi
 if [[ "$METERING" != "on" && "$METERING" != "off" ]]; then
@@ -512,6 +521,7 @@ echo -e "  Stacks:         ${BOLD}${STACK_PREFIX}*${NC}"
 echo -e "  Fargate CPU:    ${BOLD}$FARGATE_CPU${NC}"
 echo -e "  Fargate Memory: ${BOLD}${FARGATE_MEMORY} MiB${NC}"
 echo -e "  Self sign-up:   ${BOLD}$SELF_SIGNUP${NC}"
+echo -e "  Web ACL (WAF):  ${BOLD}$WAF${NC}"
 echo -e "  Skip Bootstrap: ${BOLD}$SKIP_CDK_BOOTSTRAP${NC}"
 echo ""
 
@@ -713,6 +723,9 @@ fi
 # the deployed pool follows this run's setting and not an earlier one.
 SIGNUP_CTX=(-c "selfSignUp=${SELF_SIGNUP}")
 
+# The web ACL too: a deploy without --waf takes it off the distribution.
+WAF_CTX=(-c "waf=${WAF}")
+
 # Everything below this line is `cdk deploy` and reading the file it writes.
 # The stacks' outputs come from --outputs-file: after a deploy this script
 # makes no call to AWS. (infra/test/deploy-script.test.ts holds it to that.)
@@ -725,7 +738,7 @@ APPROVAL="$([ "$SKIP_CONFIRM" = "true" ] && echo never || echo broadening)"
 # set -u, so a bare "${REFRESH_CTX[@]}" would abort default deploys on macOS.
 run_cdk_deploy() {
   CDK_DEFAULT_ACCOUNT="$ACCOUNT_ID" CDK_DEFAULT_REGION="$AWS_REGION" \
-    $CDK deploy --all ${ENVIRONMENT_CTX[@]+"${ENVIRONMENT_CTX[@]}"} "${METERING_CTX[@]}" "${SIGNUP_CTX[@]}" \
+    $CDK deploy --all ${ENVIRONMENT_CTX[@]+"${ENVIRONMENT_CTX[@]}"} "${METERING_CTX[@]}" "${SIGNUP_CTX[@]}" "${WAF_CTX[@]}" \
     ${REFRESH_CTX[@]+"${REFRESH_CTX[@]}"} "${IMAGE_CTX[@]}" "${SIZE_CTX[@]}" \
     ${ADDRESS_CTX[@]+"${ADDRESS_CTX[@]}"} ${CDK_PROFILE_ARGS[@]+"${CDK_PROFILE_ARGS[@]}"} \
     --outputs-file "$OUTPUTS_FILE" --require-approval "$APPROVAL"
@@ -788,6 +801,9 @@ if [[ "$METERING" == "on" ]]; then
 fi
 if [[ "$SELF_SIGNUP" == "on" ]]; then
   QUICK_TOPOLOGY+=(--self-signup)
+fi
+if [[ "$WAF" == "on" ]]; then
+  QUICK_TOPOLOGY+=(--waf)
 fi
 QUICK_REDEPLOY=$(printf '%q ' ./deploy.sh --skip-bootstrap "${QUICK_COMMON[@]}" "${QUICK_TOPOLOGY[@]}")
 QUICK_UPGRADE=$(printf '%q ' ./deploy.sh --skip-bootstrap --image-latest "${QUICK_COMMON[@]}" "${QUICK_TOPOLOGY[@]}")

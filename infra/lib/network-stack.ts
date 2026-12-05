@@ -82,10 +82,8 @@ export class NetworkStack extends cdk.Stack {
     // its own security group, but it never edits the *target* (ALB) security
     // group. Without an explicit inbound rule the ALB SG default-denies and every
     // request — HTTP page load and Socket.IO WebSocket upgrade alike — fails with
-    // HTTP 504. (The earlier `// CloudFront ... manages security group rules`
-    // comment was wrong; the live stacks only work because an older revision left
-    // an `0.0.0.0/0:80` rule in the deployed template. Re-synthesizing without a
-    // rule here would DELETE that orphan and 504 the site.)
+    // HTTP 504. This rule is the only way in: the Compute stack adds its
+    // listener with `open: false`, so nothing else is written on this group.
     //
     // We admit the CloudFront origin-facing managed prefix list (AWS's documented
     // option for VPC origins) rather than the whole internet. The ALB is internal,

@@ -34,7 +34,8 @@ From the repository root:
 cp .env.example .env
 ./deploy.sh --profile YOUR_PROFILE --region us-east-1
 # add --metering only when the optional module is intended;
-# --self-signup only when people may register their own account
+# --self-signup only when people may register their own account;
+# --waf only when the distribution should have a web ACL
 ```
 
 See the [deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md). Do not present
@@ -72,6 +73,8 @@ for another.
 | `selfSignUp` | `off` | `on` lets people register their own Cognito account; otherwise an administrator creates each one. Consumer flag: `--self-signup`. |
 | `enableModelRefresh` | `false` | Adds scheduled probe, collapse guard, target refresh, and SNS diff. Consumer `.env`: `ENABLE_MODEL_REFRESH=true`. |
 | `modelRefreshRateHours` | `24` | Refresher cadence when enabled. |
+| `waf` | `off` | `on` creates an AWS WAF web ACL in Compute and puts it on the application's distribution (`lib/app-edge.ts`); a monthly charge. Only where Compute is in `us-east-1`, where CloudFront web ACLs live; elsewhere synthesis refuses and names `webAclArn`. Any value but `on` or `off` is refused. Consumer flag: `--waf`. |
+| `webAclArn` | unset | An existing CloudFront web ACL (`arn:aws:wafv2:us-east-1:<account>:global/webacl/<name>/<id>`) for the application's distribution, instead of `waf=on`. Context or `deploy.config.json` (`devWebAclArn`/`prodWebAclArn` for a named environment); no shell flag. |
 | `domainName` / `certificateArn` | unset | Custom CloudFront domain/certificate; consumer flags persist them locally. A domain without a certificate is refused. |
 | `fargateCpu` / `fargateMemory` | 1024 / 2048 | Task sizing; consumer flags: `--cpu`, `--memory`. |
 | `environment` | unset | `dev` or `prod`: presets, `OpenWebUI-Dev-*`/`OpenWebUI-Prod-*` stack names and resource names that carry the environment. Consumer flag: `--environment`. |
@@ -93,6 +96,16 @@ Provenance differs for a custom registry. See the
 
 - CloudFront redirects viewers to HTTPS but uses an HTTP-only VPC origin to the
   internal ALB; the ALB forwards HTTP to port 8080.
+- The ALB's security group is written by Network: port 80 from
+  CloudFront's origin-facing prefix list, its only inbound rule. Compute adds the listener with
+  `open: false`, so CDK writes no `0.0.0.0/0` rule beside it.
+- The application's distribution (`lib/app-edge.ts`) uses the AWS managed
+  `SecurityHeadersPolicy`, logs to a retained bucket in Compute (output
+  `EdgeAccessLogBucket`, prefix `cloudfront/`, 90 days) and, with a custom
+  domain, sets `TLSv1.2_2021`. Without one there is no `ViewerCertificate`:
+  CloudFront fixes the policy for its own name. CloudFront standard logging
+  cannot deliver to a bucket in every opt-in Region; check the CloudFront
+  documentation before deploying Compute in one.
 - CloudFront caching is disabled for the application behavior.
 - `VECTOR_DB=pgvector` keeps retrieval vectors in Aurora rather than ephemeral
   task storage.
