@@ -795,7 +795,8 @@ After stack removal, inventory and deliberately handle:
   and the distribution's access-log bucket among them (both are retained);
 - Secrets Manager secrets and recovery windows;
 - CloudWatch log groups, alarms, dashboards, and SNS subscriptions;
-- any archived Mantle Projects;
+- any Mantle Projects: archived ones, and active ones the provisioner did not
+  archive (see [Team attribution](METERING.md#team-attribution));
 - the metering table, which is retained when its stack is deleted, and its
   backups (see [The table outlives the stack](METERING.md#the-table-outlives-the-stack));
   and

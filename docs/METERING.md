@@ -240,6 +240,16 @@ adds:
 - `OpenAI-Project` for Chat Completions/Responses; or
 - `anthropic-workspace-id` for Messages.
 
+Projects can be archived but not deleted, and an archived project refuses
+inference. When the provisioner's resource is deleted (the Gateway stack is
+deleted, a full deploy omits `--metering`, or the environment prefix changes),
+it archives only the projects it names exactly (the environment prefix plus each
+configured group, and the catch-all); any other project is left as it is,
+whatever its name starts with. One it could not list or archive is named in the
+provisioner's log and stays active. Removing a group from the configuration, or
+changing the Mantle Region, leaves the projects that are no longer mapped active
+and names them in the log; archive them yourself once nothing sends their ids.
+
 This creates an attribution path, not an automatic finance guarantee. Activate
 the project cost-allocation tags in Billing, account for propagation delay and
 non-retroactivity, and validate the resulting CUR/Cost Explorer dimensions.
@@ -400,7 +410,10 @@ retained table is not. Then decide what becomes of the old table:
 ### De-wire the module
 
 A full deploy without `--metering` restores the base gateway interceptor and
-omits metering assets/environment from the new task definition. The existing
+omits metering assets/environment from the new task definition. It also
+archives the Mantle Projects of the configured groups
+([Team attribution](#team-attribution)); a later deploy with `--metering`
+creates new ones. The existing
 Metering stack is not automatically destroyed and can keep billing. Resource
 deletion is a separate, destructive operation; follow the deployment guide's
 [cleanup](AWS_DEPLOYMENT_GUIDE.md#cleanup) warnings. Deleting the Metering
