@@ -16,6 +16,14 @@ export interface AuthStackProps extends cdk.StackProps {
    * groups"). Set from `-c selfSignUp=on` / `deploy.sh --self-signup`.
    */
   selfSignUp?: boolean;
+  /**
+   * The identity providers of the application's app client, by name
+   * (lib/app-client-settings.ts): `COGNITO` is the pool's own directory, any
+   * other name a provider that already exists in the pool. Not given: the
+   * pool's own directory alone. The setting `appClientIdentityProviders`
+   * (context or deploy.config.json, bin/app.ts).
+   */
+  appClientIdentityProviders?: string[];
   /** Environment name for resource name prefixing (e.g., "dev", "prod"). Undefined for backward compat. */
   environmentPrefix?: string;
 }
@@ -90,6 +98,12 @@ export class AuthStack extends cdk.Stack {
         logoutUrls: props?.logoutUrls || ['https://localhost/auth'],
       },
       preventUserExistenceErrors: true,
+      // Not given, CDK writes the pool's own directory alone: this stack
+      // makes no provider. Given, the names are written as they are
+      // (`COGNITO` is the pool's own directory).
+      supportedIdentityProviders: props?.appClientIdentityProviders?.map(
+        (name) => cognito.UserPoolClientIdentityProvider.custom(name),
+      ),
     });
 
     // The app client's secret, written to Secrets Manager by CloudFormation

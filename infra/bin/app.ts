@@ -12,6 +12,7 @@ import { GatewayStack } from '../lib/gateway-stack';
 import { ComputeStack } from '../lib/compute-stack';
 import { MeteringStack } from '../lib/metering-stack';
 import { absent, checkedDataSettings } from '../lib/data-settings';
+import { checkedAppClientIdentityProviders } from '../lib/app-client-settings';
 import { NotifyAlarms, alarmTopicArn, checkedAlarmNotification } from '../lib/alarm-notification';
 import { EnvironmentConfig, getDevConfig, getProdConfig } from '../lib/environment-config';
 
@@ -165,6 +166,14 @@ const dataSettings = checkedDataSettings({
 // alarms exist and notify nobody new.
 const alarmNotification = checkedAlarmNotification(getDataSetting('alarmNotification'), env.region);
 
+// The identity providers of the application's app client
+// (lib/app-client-settings.ts): a JSON list of names, this deployment's own
+// like the settings above. Not given, the client names the pool's own
+// directory alone.
+const appClientIdentityProviders = checkedAppClientIdentityProviders(
+  getDataSetting('appClientIdentityProviders'),
+);
+
 // Network Stack
 const networkStack = new NetworkStack(app, `${prefix}Network`, { env });
 
@@ -195,6 +204,7 @@ const authStack = new AuthStack(app, `${prefix}Auth`, {
     : ['https://localhost/auth'],
   cognitoDomainPrefix,
   selfSignUp,
+  appClientIdentityProviders,
   environmentPrefix: envConfig?.environment,
 });
 
