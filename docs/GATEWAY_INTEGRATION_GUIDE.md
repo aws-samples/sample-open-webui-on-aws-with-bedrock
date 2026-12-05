@@ -194,7 +194,7 @@ so commit intentional probe results even when live refresh is enabled.
 interceptor behind a versioned `live` alias and CodeDeploy canary. Model-list
 behavior remains, while inference paths add per-user admission checks,
 reservations, output clamps, and project/workspace headers. The rest of that
-contract—including availability-first exceptions—is owned by
+contract—including what ENFORCE refuses and what OBSERVE forwards—is owned by
 [`METERING.md`](METERING.md).
 
 ## Constraints and non-claims

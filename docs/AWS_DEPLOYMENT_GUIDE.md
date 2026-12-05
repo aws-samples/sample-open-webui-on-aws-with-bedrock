@@ -726,6 +726,11 @@ policy precedence, current counter/reservations, pricing coverage, degraded
 signals, and the ledger. Group policies are advisory and unpriced calls settle
 at $0.
 
+In ENFORCE mode an inference request that could not be metered is refused with
+401, 503, 400, or 500 rather than 429. The `Reason` dimension of the
+`Metering/DenyDecisions` metric and the interceptor's log name the cause; see
+[A request that cannot be metered](METERING.md#a-request-that-cannot-be-metered).
+
 ## Cleanup
 
 > [!WARNING]

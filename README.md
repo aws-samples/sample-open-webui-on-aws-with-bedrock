@@ -48,7 +48,7 @@ For a user, the experience is deliberately simple: open one web application, sig
 
 For a platform team, the project is an inspectable starting point rather than a black-box product. It deploys the application and supporting data services in the team's AWS account, establishes Cognito-backed sign-in and AgentCore JWT validation, preserves the official upstream image, and provides one orchestrated path for deployment and upgrades. Optional governance can be enabled when per-user visibility, admission, attribution, pricing coverage, and an operator console are useful.
 
-The sample is intended to be adapted: review and harden the architecture for your production requirements, own the separately licensed Open WebUI application, validate model availability in each target account and region, and decide whether the optional availability-first governance behavior matches your operating model. With that ownership in place, it demonstrates how AWS managed services can turn an Open WebUI container into a persistent, user-aware, multi-model AI platform built around Amazon Bedrock.
+The sample is intended to be adapted: review and harden the architecture for your production requirements, own the separately licensed Open WebUI application, validate model availability in each target account and region, and decide whether the optional governance behavior (ENFORCE refuses an inference request it cannot meter; OBSERVE is the availability-first mode) matches your operating model. With that ownership in place, it demonstrates how AWS managed services can turn an Open WebUI container into a persistent, user-aware, multi-model AI platform built around Amazon Bedrock.
 
 ## Why run Open WebUI this way?
 
@@ -139,7 +139,7 @@ Enable the module explicitly:
 It is designed to answer three operator questions:
 
 1. **What did each Cognito user consume?** Persisted provider usage settles into an append-only ledger and monthly counters.
-2. **Should the next request be admitted?** The gateway interceptor checks per-user recorded USD and RPM policy before inference and can return an OpenAI-shaped 429.
+2. **Should the next request be admitted?** The gateway interceptor checks per-user recorded USD and RPM policy before inference and can return an OpenAI-shaped 429; in ENFORCE mode a request it cannot meter is refused rather than forwarded.
 3. **How is consumption priced and monitored?** A regional AWS Price List catalog, operator overrides, coverage status, alarms, and reconciliation signals support operational review.
 
 The console provides admin governance views and an ordinary user's self-service usage view. Team attribution uses Bedrock Project/workspace headers when billing tags are activated.

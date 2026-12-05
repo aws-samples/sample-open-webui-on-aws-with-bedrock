@@ -5,7 +5,7 @@ AgentCore Gateway REQUEST interceptor v2 — capability filter + quota enforceme
 
 Superset of gateway/interceptor/index.py (the base sample's models filter),
 installed on the gateway ONLY when the metering module is enabled. Behavior
-per request (design: docs/plans/metering-enforcement/02-DESIGN.md §4.2):
+per request (docs/METERING.md, "Enforcement contract"):
 
   GET …/models            → capability-filtered synthetic list (unchanged)
   POST inference paths    → 1. verify the caller's JWT (JWKS, refresh-on-kid)
@@ -17,15 +17,23 @@ per request (design: docs/plans/metering-enforcement/02-DESIGN.md §4.2):
                                admission floor-debit estimate, forward
   anything else           → passthrough
 
-Failure posture (§4.2): the PLATFORM is fail-closed (an unhandled exception
-blocks the request and leaks stack traces — spike S7), so this module inverts
-it in code: all metering logic runs inside a catch-all that ALLOWS the request
-under a bounded per-subject grace budget and emits Metering/DegradedChecks.
-A 429 is returned only on a positively-read exceeded counter. The outermost
-handler returns a fixed opaque error if even the wrapper fails.
+Failure posture, by mode (docs/METERING.md, "Assurance and failure posture"):
 
-ENFORCE_MODE=OBSERVE logs every would-be decision without blocking (the
-runbook's G2 ramp); ENFORCE is the real wall.
+  ENFORCE   An inference request is forwarded only once it has been metered:
+            a locally verified subject, a table, a JSON-object body and a
+            quota read. One that cannot be metered is refused, each cause with
+            its own `Reason` on Metering/DenyDecisions (REFUSALS below). The
+            one exception is a quota-store read that fails: it is forwarded
+            within a bounded grace budget (GRACE_REQUESTS per subject, per
+            container, per 5 minutes) and refused after it. Anything unhandled
+            is refused with one fixed opaque body: the platform's own answer
+            to an exception carries a stack trace (spike S7), so nothing is
+            allowed to reach it.
+  OBSERVE   Never refuses. Every decision ENFORCE would have taken is logged
+            and counted with Mode=OBSERVE, and the request is forwarded (the
+            runbook's G2 ramp).
+
+The models listing and non-inference paths are the same in both modes.
 """
 
 import base64
@@ -106,12 +114,11 @@ INFERENCE_SUFFIXES = ("/chat/completions", "/responses", "/messages")
 ddb = boto3.client("dynamodb") if TABLE else None
 cw = boto3.client("cloudwatch")
 
-# ── JWKS cache (refresh on unknown kid; never fail-open per-request unbounded) ─
+# ── JWKS cache (refresh on unknown kid) ─────────────────────────────────────
 _jwks: dict = {"keys": {}, "fetched": 0.0}
 # per-container degradation grace tally {sub: count}, reset every 5 minutes —
-# a sustained store outage degrades to RATE-LIMITED fail-open (grace budget per
-# window), never a permanent block (the deploy-order gap would otherwise 429
-# users between gateway-deploy and metering-table creation)
+# while quota reads fail, each subject is forwarded GRACE_REQUESTS times per
+# window by each container, then refused until the window turns (0 = no grace)
 _grace: dict = {}
 _grace_window: list = [0]
 
@@ -162,19 +169,27 @@ def _fetch_jwks():
     _jwks["fetched"] = time.time()
 
 
+class KeyFetchError(Exception):
+    """The signing keys were needed and could not be read."""
+
+
 def _verify_jwt(token: str) -> dict | None:
     """RS256-verify the access token against the pool JWKS. Returns claims or None.
 
-    Signature verification is defense-in-depth — the gateway already validated
-    the token before invoking us (spike S1) — so a verification FAILURE is
-    treated as attribution-unknown, not as a user-facing rejection.
+    The gateway already validated the token before invoking us (spike S1); this
+    second verification is what names the subject the request is metered to.
+    None means the token does not verify. KeyFetchError means the keys it
+    needed could not be read, which says nothing about the token.
     """
     try:
         h_b64, p_b64, sig_b64 = token.split(".")
         header = json.loads(base64.urlsafe_b64decode(h_b64 + "=" * (-len(h_b64) % 4)))
         kid = header.get("kid", "")
         if kid not in _jwks["keys"] and (time.time() - _jwks["fetched"] > 60 or not _jwks["keys"]):
-            _fetch_jwks()  # refresh-on-unknown-kid (Cognito key rotation)
+            try:
+                _fetch_jwks()  # refresh-on-unknown-kid (Cognito key rotation)
+            except Exception as e:  # noqa: BLE001
+                raise KeyFetchError(e.__class__.__name__) from None
         jwk = _jwks["keys"].get(kid)
         if not jwk or header.get("alg") != "RS256" or jwk.get("kty") != "RSA":
             return None
@@ -195,6 +210,8 @@ def _verify_jwt(token: str) -> dict | None:
         if claims.get("exp", 0) < time.time() - 60:
             return None
         return claims
+    except KeyFetchError:
+        raise
     except Exception:  # noqa: BLE001
         return None
 
@@ -217,6 +234,64 @@ def _short_circuit(status: int, body: dict, headers: dict | None = None):
     if headers:
         resp["headers"] = headers
     return {"interceptorOutputVersion": "1.0", "http": {"transformedGatewayResponse": resp}}
+
+
+# ── refusals that are not a quota or rate decision ──────────────────────────
+# reason → (HTTP status, error type, error code, message, headers). The reason
+# is the `Reason` dimension of Metering/DenyDecisions and the `reason` of the
+# decision log line; the caller sees only the status and the fixed body.
+_NOT_VERIFIED = (
+    401, "authentication_error", "subject_not_verified",
+    "This request carries no token that usage metering could verify, so it was not sent to a model.",
+    None,
+)
+_NOT_AVAILABLE = (
+    503, "service_unavailable", "metering_unavailable",
+    "Usage metering is not available, so this request was not sent to a model. Retry shortly.",
+    {"Retry-After": "60"},
+)
+REFUSALS = {
+    "no_token": _NOT_VERIFIED,          # no bearer token on the request
+    "token_unverified": _NOT_VERIFIED,  # signature, key id, algorithm or expiry does not verify
+    "no_subject": _NOT_VERIFIED,        # verified, but carries no `sub`
+    "no_key_url": _NOT_AVAILABLE,       # JWKS_URL is not set
+    "key_fetch": _NOT_AVAILABLE,        # the signing keys could not be read
+    "no_table": _NOT_AVAILABLE,         # TABLE is not set
+    "store": _NOT_AVAILABLE,            # quota read failed and the grace budget is spent
+    "body": (
+        400, "invalid_request_error", "invalid_request_body",
+        "The request body must be a JSON object.", None,
+    ),
+    "internal": (
+        500, "internal_error", "internal_error",
+        "The request could not be processed.", None,
+    ),
+}
+
+
+def _refusal_response(reason: str):
+    status, etype, code, message, headers = REFUSALS[reason]
+    return _short_circuit(status, {"error": {"message": message, "type": etype, "code": code}}, headers)
+
+
+def _refuse(reason: str, req: dict, path: str, sub: str = "unknown"):
+    """A request that cannot be metered: refused in ENFORCE, forwarded as it
+    came in OBSERVE. Both modes log the decision and count it by reason."""
+    log.info(json.dumps({
+        "decision": "deny", "mode": ENFORCE_MODE, "reason": reason, "sub": sub, "path": str(path)[:200],
+    }))
+    _metric("DenyDecisions", dims={"Mode": ENFORCE_MODE, "Reason": reason})
+    if ENFORCE_MODE == "ENFORCE":
+        return _refusal_response(reason)
+    return _passthrough(req)
+
+
+def _is_models(path: str) -> bool:
+    return path.rstrip("/").endswith("/models")
+
+
+def _is_inference(path: str) -> bool:
+    return any(path.rstrip("/").endswith(s) for s in INFERENCE_SUFFIXES)
 
 
 def _quota_error(reset_hint: str):
@@ -255,7 +330,7 @@ def _decode_body(raw):
     if isinstance(raw, str):
         try:
             return json.loads(raw), False
-        except (ValueError, TypeError):
+        except Exception:  # noqa: BLE001 — not JSON as it stands (nesting too deep included)
             pass
         try:
             return json.loads(base64.b64decode(raw)), True
@@ -314,7 +389,7 @@ def _est_rates(model_raw: str) -> tuple[str, float, float]:
     rin = resolve_rate(entry, "input", routing=ref.routing).per_token() or 0.0
     rout = resolve_rate(entry, "output", routing=ref.routing).per_token() or 0.0
     # §3: an admission estimate that resolves NO rate is visible (metric only —
-    # unpriced admission is still allowed, availability-first posture unchanged).
+    # unpriced admission is still allowed).
     # Bounded to once per model per pricing-cache window so a busy unpriced
     # model cannot turn the admission hot path into a per-request CloudWatch
     # call (adversarial review MINOR-4); the alarmed coverage gauge is the
@@ -340,12 +415,22 @@ def _read_state(sub: str, window: str, minute: str):
     return items
 
 
+class StoreReadError(Exception):
+    """The quota state could not be read."""
+
+
 def _admit(sub: str, groups: list, body_bytes: int, parsed: dict, path: str) -> tuple[bool, dict | None, float]:
-    """Returns (allowed, deny_body_or_None, est_usd)."""
+    """Returns (allowed, deny_body_or_None, est_usd).
+
+    StoreReadError is the one failure the grace budget answers: the read of
+    the quota state. Anything else raised here is not a store failure."""
     now = int(time.time())
     window = time.strftime("%Y-%m", time.gmtime(now))
     minute = time.strftime("%Y%m%d%H%M", time.gmtime(now))
-    items = _read_state(sub, window, minute)
+    try:
+        items = _read_state(sub, window, minute)
+    except Exception as e:  # noqa: BLE001
+        raise StoreReadError(e.__class__.__name__) from None
 
     counter = items.get(f"USE#{sub}#{window}", {})
     used = float(counter.get("used_usd", {}).get("N", "0")) + max(
@@ -388,7 +473,7 @@ def _billing_group(groups: list) -> str:
     return "unassigned"
 
 
-def _floor_debit(sub: str, groups: list, est_usd: float, parsed: dict, path: str, body_hash: str):
+def _floor_debit(sub: str, groups: list, est_usd: float, model_raw: str, path: str, body_hash: str):
     """Idempotent admission estimate + RPM tick. Hash key survives gateway retries."""
     now = int(time.time())
     window = time.strftime("%Y-%m", time.gmtime(now))
@@ -396,7 +481,7 @@ def _floor_debit(sub: str, groups: list, est_usd: float, parsed: dict, path: str
     est_key = hashlib.sha256(f"{sub}#{body_hash}#{minute}".encode()).hexdigest()[:32]
     # EST rows carry the PARSED catalog key so the debit Lambda's estimate
     # match (same sub + model) finds them regardless of gateway/profile prefixes
-    model = parse_model_ref(str(parsed.get("model", ""))).key
+    model = parse_model_ref(model_raw).key
     lane = next((s.strip("/") for s in INFERENCE_SUFFIXES if path.endswith(s)), "unknown")
     billing_group = _billing_group(groups)
     # RPM tick FIRST — every admitted request counts against the rate bucket,
@@ -478,36 +563,55 @@ def _handle(event):
     headers = {k.lower(): v for k, v in (req.get("headers") or {}).items()}
 
     # 1. models listing: capability filter (NEVER quota-blocked — discovery stays up)
-    if path.rstrip("/").endswith("/models"):
+    if _is_models(path):
         return _models_response(headers)
 
     # 2. non-inference paths: passthrough untouched
-    if not any(path.rstrip("/").endswith(s) for s in INFERENCE_SUFFIXES):
+    if not _is_inference(path):
         return _passthrough(req)
 
-    # 3. inference: identity → quota → mutate-and-forward
+    # 3. inference: identity → table → body → quota → mutate-and-forward.
+    # Each step that cannot be taken is a refusal of its own (_refuse).
     sub, groups, claims = "unknown", [], {}
-    token = headers.get("authorization", "").removeprefix("Bearer ").strip()
-    if token and JWKS_URL:
-        claims = _verify_jwt(token) or {}
-        sub = claims.get("sub", "unknown")
-        g = claims.get("cognito:groups") or []
-        groups = [g] if isinstance(g, str) else list(g)
+    auth = headers.get("authorization")
+    auth = auth.strip() if isinstance(auth, str) else ""
+    token = auth[7:].strip() if auth[:7].lower() == "bearer " else auth
+    if not token:
+        reason = "no_token"
+    elif not JWKS_URL:
+        reason = "no_key_url"
+    else:
+        try:
+            verified = _verify_jwt(token)
+            reason = None if verified else "token_unverified"
+        except KeyFetchError as e:
+            log.warning(f"signing keys could not be read ({e})")
+            verified, reason = None, "key_fetch"
+        if verified:
+            claims = verified
+            sub = str(claims.get("sub") or "unknown")
+            g = claims.get("cognito:groups") or []
+            groups = [g] if isinstance(g, str) else list(g)
+            if sub == "unknown":
+                reason = "no_subject"
+    if reason:
+        if token:
+            _metric("DegradedChecks", dims={"Reason": "jwt"})
+        return _refuse(reason, req, path)
+
+    if not ddb:
+        return _refuse("no_table", req, path, sub)
 
     parsed, was_b64 = _decode_body(req.get("body"))
-    if parsed is None or not ddb or sub == "unknown":
-        # No body to reason about / no table / no verified identity:
-        # forward untouched but count the degraded check (bounded).
-        if sub == "unknown" and token:
-            _metric("DegradedChecks", dims={"Reason": "jwt"})
-        return _passthrough(req)
+    if not isinstance(parsed, dict):
+        return _refuse("body", req, path, sub)
 
     body_bytes = len(json.dumps(parsed).encode())
     body_hash = hashlib.sha256(json.dumps(parsed, sort_keys=True).encode()).hexdigest()[:16]
 
     try:
         allowed, deny_body, est_usd = _admit(sub, groups, body_bytes, parsed, path)
-    except Exception as e:  # noqa: BLE001 — quota-store degradation: bounded fail-open
+    except StoreReadError as e:  # quota-store degradation: forwarded within the grace budget
         win = int(time.time() // 300)
         if _grace_window[0] != win:
             _grace_window[0] = win
@@ -515,48 +619,77 @@ def _handle(event):
         n = _grace.get(sub, 0) + 1
         _grace[sub] = n
         _metric("DegradedChecks", dims={"Reason": "store"})
-        log.warning(f"quota check degraded for {sub} ({e.__class__.__name__}); grace {n}/{GRACE_REQUESTS}")
-        if n > GRACE_REQUESTS and ENFORCE_MODE == "ENFORCE":
-            return _short_circuit(429, _quota_error("service degraded — grace budget exhausted"))
+        log.warning(f"quota check degraded for {sub} ({e}); grace {n}/{GRACE_REQUESTS}")
+        if n > GRACE_REQUESTS:
+            return _refuse("store", req, path, sub)
         return _passthrough(req)
 
     decision = "allow" if allowed else "deny"
-    log.info(json.dumps({
+    rate = not allowed and deny_body["error"]["code"] == "rate_limit_exceeded"
+    entry = {
         "decision": decision, "mode": ENFORCE_MODE, "sub": sub, "path": path,
         "est_usd": est_usd, "groups": groups[:5],
-    }))
+    }
+    if not allowed:
+        entry["reason"] = "rate" if rate else "quota"
+    log.info(json.dumps(entry))
 
     if not allowed:
-        _metric("DenyDecisions", dims={"Mode": ENFORCE_MODE})
+        _metric("DenyDecisions", dims={"Mode": ENFORCE_MODE, "Reason": entry["reason"]})
         if ENFORCE_MODE == "ENFORCE":
-            hdrs = {"Retry-After": "60"} if deny_body["error"]["code"] == "rate_limit_exceeded" else None
+            hdrs = {"Retry-After": "60"} if rate else None
             return _short_circuit(429, deny_body, hdrs)
         # OBSERVE mode: log-only, forward
 
+    # Build what is forwarded before anything is written: a request that cannot
+    # be rewritten is refused (outermost handler) and leaves no estimate behind.
+    model_raw = str(parsed.get("model", ""))
+    parsed = _mutate_request(parsed, path, claims)
+    out_headers = _project_header(path, claims)
+
     try:
-        _floor_debit(sub, groups, est_usd, parsed, path, body_hash)
+        _floor_debit(sub, groups, est_usd, model_raw, path, body_hash)
     except Exception as e:  # noqa: BLE001 — estimate write failure never blocks
         _metric("DegradedChecks", dims={"Reason": "estimate"})
         log.warning(f"floor debit failed for {sub}: {e.__class__.__name__}")
 
-    parsed = _mutate_request(parsed, path, claims)
-    out_headers = _project_header(path, claims)
     out = {"body": _encode_body(parsed, was_b64)}
     if out_headers:
         out["headers"] = out_headers
     return {"interceptorOutputVersion": "1.0", "http": {"transformedGatewayRequest": out}}
 
 
+def _unhandled(event):
+    """What is answered when _handle raised. An inference request, or one whose
+    path cannot be read, was not metered: _refuse. The models listing, other
+    paths and the response phase are forwarded, as they are when nothing fails."""
+    http = event.get("http") if isinstance(event, dict) else None
+    http = http if isinstance(http, dict) else {}
+    req = http.get("gatewayRequest")
+    req = req if isinstance(req, dict) else {}
+    path = req.get("path")
+    known = isinstance(path, str) and path != ""
+    if http.get("gatewayResponse") or (known and not _is_inference(path)):
+        return _passthrough(req)
+    return _refuse("internal", req, path if known else "")
+
+
 def lambda_handler(event, context):
-    # Outermost guard: platform is fail-closed on exceptions AND leaks stack
-    # traces (spike S7) — anything escaping _handle returns opaque passthrough.
+    # Outermost guard. The platform answers an exception with the Lambda error
+    # and its stack trace (spike S7), so nothing may escape: the answer here is
+    # either the request as it came or one fixed body, never the exception.
     try:
         return _handle(event)
     except Exception as e:  # noqa: BLE001
         log.error(f"interceptor outer failure: {e.__class__.__name__}: {e}")
         _metric("DegradedChecks", dims={"Reason": "outer"})
         try:
-            req = (event.get("http") or {}).get("gatewayRequest") or {}
-            return _passthrough(req)
+            return _unhandled(event)
         except Exception:  # noqa: BLE001
+            if ENFORCE_MODE == "ENFORCE":
+                return _INTERNAL_REFUSAL
             return {"interceptorOutputVersion": "1.0", "http": {}}
+
+
+# built at import, so the last resort above has nothing left that can fail
+_INTERNAL_REFUSAL = _refusal_response("internal")

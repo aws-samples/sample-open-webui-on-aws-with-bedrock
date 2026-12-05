@@ -17,9 +17,12 @@ questions the base sample cannot answer by itself:
 Enable it with `./deploy.sh --metering`. It is off by default.
 
 > [!IMPORTANT]
-> This module is an **availability-first governance sample**, not an exact
-> billing system or an unconditional cost ceiling. Read the enforcement
-> contract and failure posture below before relying on a quota.
+> This module is a **governance sample**, not an exact billing system or an
+> unconditional cost ceiling. In ENFORCE mode (the deploy default) an inference
+> request that cannot be metered is refused, so the metering table and the
+> user pool's signing-key URL must be reachable before traffic arrives.
+> OBSERVE mode is the availability-first setting: it never refuses. Read the
+> enforcement contract and failure posture below before relying on a quota.
 
 ## Is this module a fit?
 
@@ -77,7 +80,7 @@ Default interceptor values are:
 | Soft limit | USD 4 | The seeded Open WebUI filter can show a throttled warning toast from the user's counter snapshot. |
 | Request rate | 30 requests/minute | Per-user UTC-minute bucket; the read and increment are not one atomic operation. |
 | Output clamp | 8,192 tokens | Applied to the lane's output-token field before forwarding. |
-| Store-degradation grace | 10 requests/user/5-minute Lambda-container window | In ENFORCE mode, subsequent failed store checks return 429 until the local grace window resets. Scale-out creates more than one local grace budget. |
+| Store-degradation grace | 10 requests per user, per container, per 5-minute window | While quota reads fail, each Lambda container forwards this many requests per user and window. In ENFORCE mode it then answers 503 until its window resets. The count is per container: every concurrent container has its own, so scale-out multiplies it. `GRACE_REQUESTS=0` means no grace. |
 
 A hard or RPM value at or below zero disables that check.
 
@@ -101,15 +104,48 @@ counter and can be denied. Concurrent admissions and eventually consistent RPM
 reads can increase that overshoot. The estimate is conservative bookkeeping,
 not provider tokenization.
 
-In ENFORCE mode, a deny returns HTTP 429 with an OpenAI-shaped JSON error. The
-live block canary verifies the transport-level Chat Completions response. This
+In ENFORCE mode, a quota or rate deny returns HTTP 429 with an OpenAI-shaped
+JSON error. The live block canary verifies the transport-level Chat Completions response. This
 repository does not contain browser automation proving the exact presentation
 for every Open WebUI release and all three lanes.
 
+### A request that cannot be metered
+
+On the three inference paths (`/chat/completions`, `/responses`, `/messages`),
+ENFORCE mode forwards a request only after the steps above. One that cannot be
+metered is refused with an OpenAI-shaped JSON error. None of these answers is
+the quota or rate answer, and none says what failed; the cause is the `Reason`
+dimension of the `Metering/DenyDecisions` metric (with `Mode`) and the `reason`
+field of the interceptor's decision log line.
+
+| `Reason` | When | Answer in ENFORCE |
+|---|---|---|
+| `quota` | Recorded spend is at or above the hard limit | 429 `quota_exceeded` |
+| `rate` | The minute's requests are at or above the RPM limit | 429 `rate_limit_exceeded`, `Retry-After: 60` |
+| `no_token` | The request reaches the interceptor without a bearer token | 401 `subject_not_verified` |
+| `token_unverified` | The token's signature, key ID, algorithm, or expiry does not verify against the pool's keys | 401 `subject_not_verified` |
+| `no_subject` | The token verifies and has no `sub` claim | 401 `subject_not_verified` |
+| `no_key_url` | The interceptor has no `JWKS_URL` | 503 `metering_unavailable`, `Retry-After: 60` |
+| `key_fetch` | The signing keys were needed and could not be read from `JWKS_URL` | 503 `metering_unavailable`, `Retry-After: 60` |
+| `no_table` | The interceptor has no `TABLE` | 503 `metering_unavailable`, `Retry-After: 60` |
+| `store` | The read of the quota state fails and the container's grace for that user is spent | 503 `metering_unavailable`, `Retry-After: 60` |
+| `body` | The body is absent or is not a JSON object | 400 `invalid_request_body` |
+| `internal` | Any other error in the interceptor (a stored policy value or a request field it cannot use, for example), or an event it cannot read | 500 `internal_error`, one fixed body with no error text |
+
+The model list and every other path are served as before in both modes: they
+need none of the above and are never refused.
+
+Before ENFORCE takes traffic, the metering table must exist and the interceptor
+must be able to read the user pool's signing keys over HTTPS. The stacks this
+sample deploys set both names; a deployment that changes them, removes the
+table, or blocks the function's outbound access gets `no_table`, `store`, or
+`key_fetch` refusals. There is no setting that keeps ENFORCE forwarding in
+those states: use OBSERVE for that.
+
 ### OBSERVE mode
 
-ENFORCE is the metering default. To evaluate decisions without denying for
-healthy over-limit/RPM reads, use the supported deploy flag:
+ENFORCE is the metering default. To evaluate decisions without refusing any
+request, use the supported deploy flag:
 
 ```bash
 ./deploy.sh --metering --metering-mode observe \
@@ -117,9 +153,15 @@ healthy over-limit/RPM reads, use the supported deploy flag:
 ```
 
 You can instead set `METERING_MODE=observe` in the ignored `.env` file and keep
-using `./deploy.sh --metering`. OBSERVE still writes RPM and reservation state;
-it changes healthy deny decisions to log-and-forward. The accepted values are
-`enforce` and `observe`.
+using `./deploy.sh --metering`. OBSERVE still writes RPM and reservation state
+for requests it can meter. Every decision ENFORCE would refuse on (each
+`Reason` above) is logged, counted on `DenyDecisions` with `Mode=OBSERVE`, and
+the request is forwarded; a request that could not be metered is forwarded
+exactly as it arrived. The accepted values are `enforce` and `observe`.
+
+`deploy.sh` and the Gateway stack always set the function's `ENFORCE_MODE`.
+The function refuses only when that variable is exactly `ENFORCE`; unset or
+any other value behaves as OBSERVE.
 
 ### Legacy console-GSI upgrade
 
@@ -293,9 +335,12 @@ until its manifest is cleaned up.
 
 | Mechanism or failure | What it proves or does | What it does not prove |
 |---|---|---|
-| Bad/unknown local JWT verification | Interceptor passes through and emits a degraded signal; AgentCore remains the upstream JWT authorizer | That an invalid JWT can bypass AgentCore |
-| DynamoDB read failure | Requests pass within the per-container grace budget; ENFORCE returns 429 after that local budget is exhausted | Permanent fail-open or one account-wide grace count |
-| Reservation/metric/filter failure | Logs/signals and normally preserves chat | Complete accounting for the affected request |
+| No locally verified subject (no token, no key URL, keys unreadable, token does not verify, no `sub`) | ENFORCE refuses (401 or 503 by cause); OBSERVE forwards and logs the decision; both emit `DenyDecisions` with the cause as `Reason`. AgentCore remains the upstream JWT authorizer | That the interceptor is the authorizer, or that a key-read outage leaves chat available in ENFORCE |
+| No metering table configured | ENFORCE refuses with 503; OBSERVE forwards and logs the decision | Availability of chat in ENFORCE without the table |
+| Body absent or not a JSON object | ENFORCE refuses with 400; OBSERVE forwards and logs the decision | Validation of the fields inside a JSON object |
+| DynamoDB read failure | Requests pass within the grace budget, which is per user and per container; ENFORCE returns 503 after that container's budget is exhausted; OBSERVE keeps forwarding | Permanent fail-open or one account-wide grace count |
+| Any other interceptor error | ENFORCE answers 500 with one fixed body and no error text; OBSERVE forwards and logs the decision | That the cause is visible to the caller; it is in the function's log |
+| Reservation write, pricing read, metric, or filter failure | Logs/signals and normally preserves chat, in both modes: a request admitted on a successful quota read is forwarded even when its estimate or RPM tick is not written | Complete accounting for the affected request |
 | Missing price | Admits and settles at $0, records tokens, emits coverage/traffic signals | Free inference or a hard pricing gate |
 | Block canary | Real Cognito auth (the canary client's `ADMIN_USER_PASSWORD_AUTH`, signed with the function's role) + real gateway Chat Completions path returns the expected quota 429 | Browser rendering or Responses/Messages blocking UX |
 | Capture canary | Synthetic EventBridge event reaches debit/counter settlement | Open WebUI filter health, real model usage, or estimate matching |
@@ -304,7 +349,9 @@ until its manifest is cleaned up.
 | Group stream rollup | Provides a low-cost advisory aggregate | Exactly-once team accounting under stream redelivery |
 
 The CloudWatch dashboard includes degraded checks, but the stack does not create
-a dedicated `DegradedChecks` alarm.
+a dedicated `DegradedChecks` alarm, and none on `DenyDecisions`. To tell
+requests that were not metered from requests over a limit, read `DenyDecisions`
+by its `Mode` and `Reason` dimensions.
 
 Each canary has two alarms. `…-block-canary` and `…-capture-canary` fire on a
 reported failure, which includes a run that ended in an error before its
@@ -367,7 +414,8 @@ shape. Verify `DuplicateSettles` and user counters after replay.
 ### Roll back enforcement
 
 Redeploy with `--metering --metering-mode observe`. This preserves resources
-and accounting while changing healthy over-limit decisions to log-and-forward.
+and accounting. Every decision ENFORCE refuses on is then logged, counted with
+`Mode=OBSERVE`, and forwarded.
 
 ### Disable capture only
 

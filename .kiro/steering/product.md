@@ -23,5 +23,5 @@ This repository is an AWS deployment sample for running the **unmodified officia
 - Preserve the unmodified upstream Open WebUI image model: no fork, no patches, no image build, obtained from the official distribution channel. The deployed version is operator-selected (`OPEN_WEBUI_IMAGE`, `--image`, or `--image-latest` for the latest official release; there is no default) and pinned as an immutable digest in the deployment's own configuration until the operator names another; do not reintroduce a hardcoded pin or add an image build without an explicit architecture change.
 - Keep model compatibility data separate from routing code and regenerate the capability matrix through `scripts/probe-model-capabilities.py`.
 - Preserve end-to-end per-user identity and private-network/security boundaries when changing authentication, gateway, or compute behavior.
-- Keep metering optional and preserve its explicit availability-first posture unless an architecture decision changes the enforcement contract.
+- Keep metering optional and preserve its enforcement contract unless an architecture decision changes it: in ENFORCE an inference request that cannot be metered is refused, and OBSERVE is the availability-first mode that never refuses.
 - Model and AgentCore availability is region-dependent; `us-east-1` is the documented default for the full three-lane experience.
