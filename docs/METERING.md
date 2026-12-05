@@ -376,6 +376,12 @@ a dedicated `DegradedChecks` alarm, and none on `DenyDecisions`. To tell
 requests that were not metered from requests over a limit, read `DenyDecisions`
 by its `Mode` and `Reason` dimensions.
 
+Each canary owns the policy row of its synthetic user, and the block canary
+that user's counter for the month: every run sets the policy's limits again
+and the block canary sets `used_usd` back to its pinned value, so an edit to a
+canary user's policy or counter through the admin API lasts until that
+canary's next run (the capture canary's counter is not written by its canary).
+
 Each canary has two alarms. `…-block-canary` and `…-capture-canary` fire on a
 reported failure, which includes a run that ended in an error before its
 verdict (Lambda retries such a run, and each failed attempt reports, so an

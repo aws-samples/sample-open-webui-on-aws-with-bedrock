@@ -2,16 +2,20 @@
 # SPDX-License-Identifier: MIT-0
 """The canaries run more than once.
 
-Each canary keeps one policy row for its synthetic user and creates it with a
-conditional write. The first run creates the row; every later run finds it.
-These tests call the handler twice against one stubbed table, the way the
-hourly schedule does, and hold that the second run reaches its verdict and
-reports it. They also hold what a run that cannot finish reports."""
+Each canary keeps one policy row for its synthetic user, and the block canary
+a counter pinned over that policy's limit. Every run sets them again: the
+first run creates the rows, a later run puts back whatever was changed since.
+These tests call the handler more than once against one stubbed table, the
+way the hourly schedule does, and hold that each run reaches its verdict from
+the rows it wrote, also when an operator edited them in between. They also
+hold what a run that cannot finish reports."""
 
 import base64
 import importlib.util
+import itertools
 import json
 import pathlib
+import re
 import time
 
 import botocore.exceptions
@@ -65,38 +69,51 @@ class _Idp:
 class _Table:
     """The DynamoDB calls the canary makes, on one in-memory table.
 
-    put_item honours the one condition the canary uses and refuses with the
-    client's own ConditionalCheckFailedException, as DynamoDB does."""
+    update_item applies the SET and REMOVE clauses of the expression it is
+    given, with if_not_exists and attribute name placeholders, as DynamoDB
+    does; anything else in an expression fails the test. So does a reserved
+    word written as an attribute name without a placeholder, which DynamoDB
+    refuses (only the words this table's attributes could meet are listed)."""
 
-    def __init__(self, exceptions):
-        self.exceptions = exceptions
+    RESERVED = {"state", "status", "name", "value", "user", "data", "counter", "timestamp", "ttl", "comment"}
+
+    def __init__(self):
         self.items = {}
-        self.puts = 0
-        self.refused_puts = 0
+        self.updated_keys = []
 
     @staticmethod
     def _key(key):
         return (key["pk"]["S"], key["sk"]["S"])
 
-    def put_item(self, TableName, Item, ConditionExpression=None):
+    def update_item(self, TableName, Key, UpdateExpression, ExpressionAttributeValues, ExpressionAttributeNames=None):
         assert TableName == "t"
-        assert ConditionExpression in (None, "attribute_not_exists(pk)")
-        self.puts += 1
-        key = self._key(Item)
-        if ConditionExpression and key in self.items:
-            self.refused_puts += 1
-            raise self.exceptions.ConditionalCheckFailedException(
-                {"Error": {"Code": "ConditionalCheckFailedException", "Message": "The conditional request failed"}},
-                "PutItem",
-            )
-        self.items[key] = dict(Item)
-        return {}
-
-    def update_item(self, TableName, Key, UpdateExpression, ExpressionAttributeValues):
-        assert TableName == "t"
-        assert UpdateExpression == "SET used_usd = if_not_exists(used_usd, :one)"
-        item = self.items.setdefault(self._key(Key), dict(Key))
-        item.setdefault("used_usd", ExpressionAttributeValues[":one"])
+        names = ExpressionAttributeNames or {}
+        clauses = re.fullmatch(r"SET (?P<set>.+?)(?: REMOVE (?P<remove>.+))?", UpdateExpression.strip())
+        assert clauses, UpdateExpression
+        key = self._key(Key)
+        self.updated_keys.append(key)
+        item = self.items.setdefault(key, dict(Key))
+        before = dict(item)
+        used_values = set()
+        for assignment in re.split(r",\s*(?![^(]*\))", clauses["set"]):
+            target, value = (part.strip() for part in assignment.split("=", 1))
+            assert target.lower() not in self.RESERVED, assignment
+            target = names.get(target, target)
+            assert re.fullmatch(r"\w+", target), assignment
+            kept = re.fullmatch(r"if_not_exists\((\w+),\s*(:\w+)\)", value)
+            if kept:
+                used_values.add(kept[2])
+                item[target] = before.get(kept[1], ExpressionAttributeValues[kept[2]])
+            else:
+                assert re.fullmatch(r":\w+", value), assignment
+                used_values.add(value)
+                item[target] = ExpressionAttributeValues[value]
+        for name in (clauses["remove"] or "").split(","):
+            if name.strip():
+                item.pop(names.get(name.strip(), name.strip()), None)
+        # DynamoDB refuses an expression value or name that is not used.
+        assert used_values == set(ExpressionAttributeValues)
+        assert all(placeholder in UpdateExpression for placeholder in names)
         return {}
 
     def get_item(self, TableName, Key, ConsistentRead=False):
@@ -136,7 +153,7 @@ def _load(monkeypatch, mode):
     canary = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(canary)
 
-    table = _Table(canary.ddb.exceptions)
+    table = _Table()
     metrics = []
     monkeypatch.setattr(canary, "idp", _Idp(canary.idp.exceptions))
     monkeypatch.setattr(canary, "ddb", table)
@@ -151,21 +168,135 @@ def _denied(token, url):
     return 429, {"error": {"code": "quota_exceeded"}}
 
 
+def _gateway(table):
+    """The gateway's admission, as gateway/metering-interceptor/index.py
+    (_admit) decides it from the rows of the table: the user's policy and this
+    month's counter. Over the hard limit is 429 quota_exceeded; anything else
+    is admitted and answered by the model."""
+    calls = []
+
+    def chat(token, url):
+        window = time.strftime("%Y-%m", time.gmtime())
+        counter = table.items.get((f"USE#{SUB}#{window}", "COUNTER"), {})
+        policy = table.items.get(POLICY_KEY, {})
+        used = float(counter.get("used_usd", {}).get("N", "0")) + max(
+            0.0, float(counter.get("est_usd", {}).get("N", "0"))
+        )
+        hard = float(policy.get("hard_limit_usd", {}).get("N", "25"))
+        refused = hard > 0 and used >= hard
+        calls.append(refused)
+        return _denied(token, url) if refused else (200, {"choices": []})
+
+    return chat, calls
+
+
+def _operator_edits_policy(table, hard_usd, until=None):
+    """PUT /policy/user/{sub} of the admin API: the whole row is replaced."""
+    now = int(time.time())
+    item = {
+        "pk": {"S": POLICY_KEY[0]},
+        "sk": {"S": POLICY_KEY[1]},
+        "hard_limit_usd": {"N": str(float(hard_usd))},
+        "soft_limit_usd": {"N": str(float(hard_usd))},
+        "rpm_limit": {"N": "30"},
+        "updated_by": {"S": "operator-sub"},
+        "updated_at": {"N": str(now)},
+        "state": {"S": "POLICY"},
+        "created_at": {"N": str(now - 7)},  # not the second the canary's next run reads
+    }
+    if until:
+        item["override_until"] = {"N": str(until)}
+    table.items[POLICY_KEY] = item
+
+
+def _operator_resets_counter(table, window):
+    """POST /counter/reset of the admin API."""
+    counter = table.items.setdefault((f"USE#{SUB}#{window}", "COUNTER"), {})
+    counter.update(
+        {
+            "used_usd": {"N": "0"},
+            "est_usd": {"N": "0"},
+            "alerted": {"S": ""},
+            "updated_at": {"N": str(int(time.time()))},
+            "w": {"S": window},
+        }
+    )
+
+
 def test_block_canary_reports_ok_on_its_second_run(monkeypatch):
     canary, table, metrics = _load(monkeypatch, "block")
-    monkeypatch.setattr(canary, "_chat", _denied)
+    chat, calls = _gateway(table)
+    monkeypatch.setattr(canary, "_chat", chat)
+    clock = itertools.count(1_700_000_000, 3600)  # no two readings alike
+    monkeypatch.setattr(canary.time, "time", lambda: next(clock))
 
     canary.handler({}, None)
     policy_after_first_run = dict(table.items[POLICY_KEY])
     canary.handler({}, None)
 
     assert metrics == ["BlockCanaryOK", "BlockCanaryOK"]
-    # The second run met the row of the first and left it as it was.
-    assert (table.puts, table.refused_puts) == (2, 1)
+    assert calls == [True, True]
+    # The second run wrote the row again and left it as the first made it,
+    # created_at included.
+    assert table.updated_keys.count(POLICY_KEY) == 2
     assert table.items[POLICY_KEY] == policy_after_first_run
-    assert policy_after_first_run["hard_limit_usd"] == {"N": "0.000001"}
+    assert policy_after_first_run == {
+        "pk": {"S": POLICY_KEY[0]},
+        "sk": {"S": POLICY_KEY[1]},
+        "hard_limit_usd": {"N": "0.000001"},
+        "soft_limit_usd": {"N": "0.000001"},
+        "rpm_limit": {"N": "60"},
+        "note": {"S": "metering block canary policy (managed by the canary Lambda)"},
+        "state": {"S": "POLICY"},
+        "created_at": policy_after_first_run["created_at"],
+    }
     # The user was made once, by the first run.
     assert canary.idp.users == {"metering-block-canary@example.invalid": "example-password"}
+
+
+def test_block_canary_is_refused_after_its_policy_was_raised_and_its_counter_reset(monkeypatch):
+    canary, table, metrics = _load(monkeypatch, "block")
+    chat, calls = _gateway(table)
+    monkeypatch.setattr(canary, "_chat", chat)
+    window = canary.time.strftime("%Y-%m", canary.time.gmtime())
+    counter_key = (f"USE#{SUB}#{window}", "COUNTER")
+
+    canary.handler({}, None)
+    policy_after_first_run = dict(table.items[POLICY_KEY])
+    _operator_edits_policy(table, 1000, until=int(time.time()) + 86400)
+    _operator_resets_counter(table, window)
+    # Where the edits stand, the gateway admits this user.
+    assert chat("token", "url")[0] == 200
+    edited_created_at = table.items[POLICY_KEY]["created_at"]
+    del calls[:]
+
+    canary.handler({}, None)
+
+    assert calls == [True]
+    assert metrics == ["BlockCanaryOK", "BlockCanaryOK"]
+    # The row is the canary's again: its limits and note, nothing of the edit.
+    assert table.items[POLICY_KEY] == {**policy_after_first_run, "created_at": edited_created_at}
+    assert table.items[counter_key]["used_usd"] == {"N": "1"}
+
+
+@pytest.mark.parametrize("edit", ["policy", "counter"])
+def test_block_canary_puts_back_each_of_the_two_rows(monkeypatch, edit):
+    """Either edit alone admits the user, so each row's write is held alone."""
+    canary, table, metrics = _load(monkeypatch, "block")
+    chat, calls = _gateway(table)
+    monkeypatch.setattr(canary, "_chat", chat)
+    window = canary.time.strftime("%Y-%m", canary.time.gmtime())
+
+    canary.handler({}, None)
+    if edit == "policy":
+        _operator_edits_policy(table, 1000)
+    else:
+        _operator_resets_counter(table, window)
+    assert chat("token", "url")[0] == 200
+    canary.handler({}, None)
+
+    assert calls == [True, False, True]
+    assert metrics == ["BlockCanaryOK", "BlockCanaryOK"]
 
 
 def test_block_canary_still_reports_a_gateway_that_admits_on_its_second_run(monkeypatch):
@@ -189,10 +320,35 @@ def test_capture_canary_reports_ok_on_its_second_run(monkeypatch):
     canary.handler({}, None)
 
     assert metrics == ["CaptureCanaryOK", "CaptureCanaryOK"]
-    assert (table.puts, table.refused_puts) == (2, 1)
     assert table.items[counter_key]["req_count"] == {"N": "2"}
     assert table.items[POLICY_KEY]["hard_limit_usd"] == {"N": "1000"}
+    # This canary writes its policy and nothing else: the counter is the
+    # pipeline's (here, the bus stub's), and holds only what settlement wrote.
+    assert table.updated_keys == [POLICY_KEY, POLICY_KEY]
+    assert set(table.items[counter_key]) == {"pk", "sk", "req_count"}
     assert [e["EventBusName"] for e in bus.entries] == ["b", "b"]
+
+
+def test_capture_canary_sets_its_policy_again_and_leaves_its_counter(monkeypatch):
+    canary, table, metrics = _load(monkeypatch, "capture")
+    window = canary.time.strftime("%Y-%m", canary.time.gmtime())
+    counter_key = (f"USE#{SUB}#{window}", "COUNTER")
+    monkeypatch.setattr(canary, "events", _Bus(table))
+
+    canary.handler({}, None)
+    _operator_edits_policy(table, 0.5, until=int(time.time()) + 86400)
+    _operator_resets_counter(table, window)
+    counter_after_reset = {k: v for k, v in table.items[counter_key].items() if k != "req_count"}
+    canary.handler({}, None)
+
+    assert metrics == ["CaptureCanaryOK", "CaptureCanaryOK"]
+    policy = table.items[POLICY_KEY]
+    assert policy["hard_limit_usd"] == policy["soft_limit_usd"] == {"N": "1000"}
+    assert policy["note"] == {"S": "metering capture canary policy (managed by the canary Lambda)"}
+    assert not {"override_until", "updated_by", "updated_at"} & set(policy)
+    # The reset counter is as the operator left it, but for the settled request.
+    assert {k: v for k, v in table.items[counter_key].items() if k != "req_count"} == counter_after_reset
+    assert table.updated_keys == [POLICY_KEY, POLICY_KEY]
 
 
 def test_capture_canary_reports_failure_when_the_event_never_settles(monkeypatch):
@@ -207,16 +363,16 @@ def test_capture_canary_reports_failure_when_the_event_never_settles(monkeypatch
     assert metrics == ["CaptureCanaryFailure", "CaptureCanaryFailure"]
 
 
-def test_any_other_refused_policy_write_is_a_failed_run(monkeypatch):
+def test_a_refused_policy_write_is_a_failed_run(monkeypatch):
     canary, table, metrics = _load(monkeypatch, "block")
     monkeypatch.setattr(canary, "_chat", _denied)
 
     def throttled(**kwargs):
         raise botocore.exceptions.ClientError(
-            {"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "slow down"}}, "PutItem"
+            {"Error": {"Code": "ProvisionedThroughputExceededException", "Message": "slow down"}}, "UpdateItem"
         )
 
-    monkeypatch.setattr(table, "put_item", throttled)
+    monkeypatch.setattr(table, "update_item", throttled)
 
     with pytest.raises(botocore.exceptions.ClientError):
         canary.handler({}, None)

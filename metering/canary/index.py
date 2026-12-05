@@ -100,34 +100,32 @@ def _sub(token: str) -> str:
     return claims["sub"]
 
 
-def _ensure_policy(sub: str, hard_usd: str):
-    """Create the canary user's policy row once; every later run finds it.
+def _set_policy(sub: str, hard_usd: str):
+    """Set the canary user's policy row to the canary's own values, every run.
 
-    The write is conditional so a run never moves the row's created_at (the
-    console's policy list is ordered by it). From the second run on the
-    condition fails, and that is the expected outcome, not an error.
+    The row is this function's: a run does not depend on what an earlier run,
+    or anyone else, left in it. The limits and the note are written again, and
+    what an edit through the admin API adds (a time box, who edited and when)
+    is removed, so the row a run leaves is the row a first run creates.
+    created_at is written once and kept (the console's policy list shows it).
     """
-    try:
-        _put_policy(sub, hard_usd)
-    except ddb.exceptions.ConditionalCheckFailedException:
-        pass
-
-
-def _put_policy(sub: str, hard_usd: str):
-    ddb.put_item(
+    ddb.update_item(
         TableName=TABLE,
-        Item={
-            "pk": {"S": f"POLICY#USER#{sub}"},
-            "sk": {"S": "POLICY"},
-            "hard_limit_usd": {"N": hard_usd},
-            "soft_limit_usd": {"N": hard_usd},
-            "rpm_limit": {"N": "60"},
-            "note": {"S": f"metering {MODE} canary policy (managed by the canary Lambda)"},
+        Key={"pk": {"S": f"POLICY#USER#{sub}"}, "sk": {"S": "POLICY"}},
+        UpdateExpression=(
+            "SET hard_limit_usd = :limit, soft_limit_usd = :limit, rpm_limit = :rpm, #note = :note, "
             # estimates-GSI stamp: the console's policy list queries state=POLICY
-            "state": {"S": "POLICY"},
-            "created_at": {"N": str(int(time.time()))},
+            "#state = :policy, created_at = if_not_exists(created_at, :now) "
+            "REMOVE override_until, updated_by, updated_at"
+        ),
+        ExpressionAttributeNames={"#state": "state", "#note": "note"},
+        ExpressionAttributeValues={
+            ":limit": {"N": hard_usd},
+            ":rpm": {"N": "60"},
+            ":note": {"S": f"metering {MODE} canary policy (managed by the canary Lambda)"},
+            ":policy": {"S": "POLICY"},
+            ":now": {"N": str(int(time.time()))},
         },
-        ConditionExpression="attribute_not_exists(pk)",
     )
 
 
@@ -184,13 +182,15 @@ def _counter(sub: str, window: str) -> dict:
 
 
 def run_block(sub: str, token: str):
-    # pin the canary over its limit so EVERY call must be denied
+    # Pin the canary over its limit so EVERY call must be denied. Both rows
+    # are set on every run, not only created: a policy that was raised or a
+    # counter that was reset since the last run is put back before the call.
     window = time.strftime("%Y-%m", time.gmtime())
-    _ensure_policy(sub, "0.000001")
+    _set_policy(sub, "0.000001")
     ddb.update_item(
         TableName=TABLE,
         Key={"pk": {"S": f"USE#{sub}#{window}"}, "sk": {"S": "COUNTER"}},
-        UpdateExpression="SET used_usd = if_not_exists(used_usd, :one)",
+        UpdateExpression="SET used_usd = :one",
         ExpressionAttributeValues={":one": {"N": "1"}},
     )
     status, body = _chat(token, _gateway_url())
@@ -204,7 +204,9 @@ def run_block(sub: str, token: str):
 
 
 def run_capture(sub: str, token: str):
-    _ensure_policy(sub, "1000")
+    # The policy is set each run; the counter is the pipeline's to write and
+    # this canary only reads it.
+    _set_policy(sub, "1000")
     window = time.strftime("%Y-%m", time.gmtime())
     before = int(_counter(sub, window).get("req_count", {}).get("N", "0"))
     events.put_events(
