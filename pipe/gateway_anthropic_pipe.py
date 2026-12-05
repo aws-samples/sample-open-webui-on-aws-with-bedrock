@@ -4,7 +4,7 @@
 title: Claude via AgentCore Gateway
 id: gateway_anthropic
 description: Anthropic Claude models (Messages-API-only on Amazon Bedrock's OpenAI-compatible endpoint) served through the AgentCore inference gateway with the logged-in user's own OAuth identity.
-version: 1.0.0
+version: 1.1.0
 license: MIT-0
 """
 
@@ -20,7 +20,7 @@ license: MIT-0
 # Configuration comes from the ECS task environment (set by the CDK compute
 # stack): GATEWAY_INFERENCE_URL and MANTLE_REGION. Valves override per install.
 
-__pipe_version__ = "1.0.0"
+__pipe_version__ = "1.1.0"
 
 import json
 import logging
@@ -38,6 +38,7 @@ from pydantic import BaseModel, Field
 log = logging.getLogger(__name__)
 
 ANTHROPIC_BEDROCK_VERSION = "bedrock-2023-05-31"
+_INPUT_SIDE_COUNTS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 
 
 class Pipe:
@@ -292,11 +293,39 @@ class Pipe:
                     "finish_reason": "tool_calls" if tool_calls else self._finish(data.get("stop_reason")),
                 }
             ],
-            "usage": {
-                "prompt_tokens": usage.get("input_tokens", 0),
-                "completion_tokens": usage.get("output_tokens", 0),
-                "total_tokens": usage.get("input_tokens", 0) + usage.get("output_tokens", 0),
-            },
+            "usage": self._openai_usage(usage),
+        }
+
+    @staticmethod
+    def _count(value) -> int:
+        try:
+            return max(0, int(value or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    @classmethod
+    def _openai_usage(cls, usage: dict) -> dict:
+        """A Messages usage in the Chat Completions shape.
+
+        The Messages API counts cache reads and cache writes beside
+        `input_tokens`; Chat Completions counts them inside `prompt_tokens`
+        and names them in `prompt_tokens_details`. Open WebUI adds the details
+        map over the model calls of a turn on every version, the top-level
+        Anthropic fields only on newer ones, and the metering filter reads the
+        details first. So the input here is the whole input (plain, read and
+        written), with the reads and the writes inside it.
+        """
+        read = cls._count(usage.get("cache_read_input_tokens"))
+        written = cls._count(usage.get("cache_creation_input_tokens"))
+        whole = cls._count(usage.get("input_tokens")) + read + written
+        output = cls._count(usage.get("output_tokens"))
+        return {
+            "prompt_tokens": whole,
+            "completion_tokens": output,
+            "total_tokens": whole + output,
+            "input_tokens": whole,
+            "output_tokens": output,
+            "prompt_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
         }
 
     # ------------------------------------------------------------------ #
@@ -349,7 +378,9 @@ class Pipe:
         cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
 
         async def generate():
-            input_tokens = 0
+            # Input-side counts: message_start holds them; message_delta's usage
+            # is cumulative and, where it holds one of them too, is the later word.
+            input_usage = {}
             tool_index = -1
             try:
                 yield self._chunk(cid, model_id, {"role": "assistant", "content": ""})
@@ -364,7 +395,7 @@ class Pipe:
                     etype = event.get("type", "")
 
                     if etype == "message_start":
-                        input_tokens = (event.get("message", {}).get("usage", {}) or {}).get("input_tokens", 0)
+                        input_usage = dict((event.get("message", {}) or {}).get("usage", {}) or {})
                     elif etype == "content_block_start":
                         block = event.get("content_block", {}) or {}
                         if block.get("type") == "tool_use":
@@ -401,19 +432,16 @@ class Pipe:
                         if stop_reason:
                             yield self._chunk(cid, model_id, {}, self._finish(stop_reason))
                         if self.valves.EMIT_USAGE and usage.get("output_tokens") is not None:
+                            for name in _INPUT_SIDE_COUNTS:
+                                if usage.get(name) is not None:
+                                    input_usage[name] = usage[name]
                             yield {
                                 "id": cid,
                                 "object": "chat.completion.chunk",
                                 "created": int(time.time()),
                                 "model": model_id,
                                 "choices": [],
-                                "usage": {
-                                    "prompt_tokens": input_tokens,
-                                    "completion_tokens": usage.get("output_tokens", 0),
-                                    "total_tokens": input_tokens + usage.get("output_tokens", 0),
-                                    "input_tokens": input_tokens,
-                                    "output_tokens": usage.get("output_tokens", 0),
-                                },
+                                "usage": self._openai_usage({**input_usage, "output_tokens": usage["output_tokens"]}),
                             }
             finally:
                 await session.close()

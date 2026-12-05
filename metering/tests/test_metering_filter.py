@@ -125,7 +125,9 @@ def _drops(caplog):
 
 # ── the event built from each usage shape ───────────────────────────────────
 
+# Chat Completions counts the cached tokens inside the input and names them in a map.
 OPENAI = {"prompt_tokens": 120, "completion_tokens": 30, "prompt_tokens_details": {"cached_tokens": 100}}
+# The Messages API counts them beside the input.
 ANTHROPIC = {"input_tokens": 70, "output_tokens": 9, "cache_read_input_tokens": 50}
 
 
@@ -133,7 +135,7 @@ ANTHROPIC = {"input_tokens": 70, "output_tokens": 9, "cache_read_input_tokens": 
     "usage, expected",
     [
         (OPENAI, (120, 30, 100)),
-        (ANTHROPIC, (70, 9, 50)),
+        (ANTHROPIC, (120, 9, 50)),  # sent whole: the reads are added to the input
         ({"prompt_tokens": 5, "completion_tokens": 0}, (5, 0, 0)),
         ({"input_tokens": 0, "output_tokens": 4}, (0, 4, 0)),
         # Open WebUI sums input_tokens and output_tokens over a turn's model
@@ -149,6 +151,63 @@ def test_token_counts_of_each_usage_shape(usage, expected):
     _run_outlet(_filter(events), _body(usage))
     (detail,) = events.calls[0]
     assert (detail["input_tokens"], detail["output_tokens"], detail["cached_tokens"]) == expected
+
+
+def _counts(detail):
+    return detail["input_tokens"], detail["cached_tokens"], detail["cache_write_tokens"]
+
+
+@pytest.mark.parametrize(
+    "usage, expected",
+    [
+        # Chat Completions: reads and writes inside the input, named in prompt_tokens_details
+        ({"prompt_tokens": 1000, "completion_tokens": 5,
+          "prompt_tokens_details": {"cached_tokens": 900, "cache_write_tokens": 80}}, (1000, 900, 80)),
+        ({"prompt_tokens": 1000, "completion_tokens": 5,
+          "prompt_tokens_details": {"cache_write_tokens": 80}}, (1000, 0, 80)),
+        # Responses: named in input_tokens_details, which Open WebUI copies to
+        # prompt_tokens_details. One count held twice, never their sum
+        ({"input_tokens": 1000, "output_tokens": 5,
+          "input_tokens_details": {"cached_tokens": 900, "cache_write_tokens": 80},
+          "prompt_tokens_details": {"cached_tokens": 900, "cache_write_tokens": 80}}, (1000, 900, 80)),
+        ({"input_tokens": 1000, "output_tokens": 5,
+          "input_tokens_details": {"cached_tokens": 900, "cache_write_tokens": 80}}, (1000, 900, 80)),
+        # the two maps differ: the larger of each count
+        ({"input_tokens": 1000, "output_tokens": 5,
+          "input_tokens_details": {"cached_tokens": 900, "cache_write_tokens": 10},
+          "prompt_tokens_details": {"cached_tokens": 400, "cache_write_tokens": 80}}, (1000, 900, 80)),
+        ({"input_tokens": 1000, "output_tokens": 5,
+          "input_tokens_details": None, "prompt_tokens_details": {"cached_tokens": None}}, (1000, 0, 0)),
+        # the Messages names, beside the input: added to it
+        ({"input_tokens": 20, "output_tokens": 5,
+          "cache_read_input_tokens": 900, "cache_creation_input_tokens": 80}, (1000, 900, 80)),
+        ({"input_tokens": 20, "output_tokens": 5, "cache_creation_input_tokens": 80}, (100, 0, 80)),
+        ({"input_tokens": 20, "output_tokens": 5,
+          "cache_read_input_tokens": None, "cache_creation_input_tokens": 0}, (20, 0, 0)),
+        # a map with no cache count in it does not keep the Messages names from being read
+        ({"input_tokens": 20, "output_tokens": 5, "prompt_tokens_details": {"cached_tokens": 0},
+          "cache_read_input_tokens": 900}, (920, 900, 0)),
+        # a map holds a cache count: the input is whole already, and the
+        # Messages names beside it are the same tokens under another name
+        ({"input_tokens": 1000, "output_tokens": 5, "prompt_tokens_details": {"cached_tokens": 900},
+          "cache_read_input_tokens": 900, "cache_creation_input_tokens": 80}, (1000, 900, 0)),
+        ({"input_tokens": 1000, "output_tokens": 5, "input_tokens_details": {"cache_write_tokens": 80},
+          "cache_read_input_tokens": 900}, (1000, 0, 80)),
+    ],
+)  # fmt: skip
+def test_the_input_is_sent_whole_with_its_cache_reads_and_writes(usage, expected):
+    events = Events()
+    _run_outlet(_filter(events), _body(usage))
+    (detail,) = events.calls[0]
+    assert _counts(detail) == expected
+
+
+def test_a_usage_of_cache_tokens_alone_is_an_event():
+    """Nothing but the Messages cache names: the input they add up to is sent."""
+    events = Events()
+    _run_outlet(_filter(events), _body({"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 900}))
+    (detail,) = events.calls[0]
+    assert _counts(detail) == (900, 900, 0)
 
 
 def test_the_whole_event():
@@ -171,6 +230,7 @@ def test_the_whole_event():
         "input_tokens": 120,
         "output_tokens": 30,
         "cached_tokens": 100,
+        "cache_write_tokens": 0,
         "usage_scope": "message",
         "source": "FILTER",
     }
@@ -183,7 +243,7 @@ def test_the_whole_event():
 TOOL_TURN = {
     "input_tokens": 3700, "output_tokens": 430, "total_tokens": 1800,
     "prompt_tokens": 1500, "completion_tokens": 300,
-    "prompt_tokens_details": {"cached_tokens": 2000},
+    "prompt_tokens_details": {"cached_tokens": 2000, "cache_write_tokens": 700},
 }
 # A reply of 1000/400, continued on the same message by a call of 1450/250.
 CONTINUED_FROM_0_12_5 = {  # the continuation starts from the message's stored usage
@@ -207,6 +267,7 @@ def _detail_of(usage, version, monkeypatch):
 def test_a_turn_with_tool_calls_is_sent_as_the_sum_of_its_model_calls(monkeypatch):
     detail = _detail_of(TOOL_TURN, "0.13.5", monkeypatch)
     assert (detail["input_tokens"], detail["output_tokens"], detail["cached_tokens"]) == (3700, 430, 2000)
+    assert detail["cache_write_tokens"] == 700
 
 
 @pytest.mark.parametrize(
@@ -640,7 +701,7 @@ def test_an_event_still_refused_is_logged_whole_on_one_line(caplog):
     # ids, group names, the model and token counts: nothing a person wrote
     assert set(drop["detail"]) == {
         "sub", "user_id", "groups", "model", "lane", "chat_id", "message_id", "response_id",
-        "input_tokens", "output_tokens", "cached_tokens", "usage_scope", "source", "ts",
+        "input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "usage_scope", "source", "ts",
     }  # fmt: skip
     for private in ("THE PROMPT TEXT", "THE REPLY TEXT", "person@example.com", "A Person", "must not carry"):
         assert private not in line

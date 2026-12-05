@@ -328,6 +328,90 @@ they are in the message's next event if the reply is continued; a stopped
 reply that is never continued is closed by the sweeper like any other request
 with no usage event.
 
+### How each token count is priced
+
+A usage event holds four counts. `input_tokens` is the whole input of the
+calls it sums. Two parts of it have rates of their own: `cached_tokens`, the
+tokens read from a prompt cache, and `cache_write_tokens`, the tokens written
+to one. `output_tokens` is the output.
+
+| Count | Catalog rate | Where a row has no such rate |
+|---|---|---|
+| Input less the reads and the writes | `input` | The model is unpriced |
+| Cache reads (`cached_tokens`) | `cache_read` | `input` |
+| Cache writes (`cache_write_tokens`) | `cache_write_5m` for a Claude model (a catalog id that starts with `anthropic.`), `cache_write_30m` for any other | `cache_write`, the write rate without a lifetime, then `input` |
+| Output | `output` | The model is unpriced |
+
+A cache rate is looked up only for an event that holds that count. A cache
+count charged at the `input` rate sets `rate_fallback` on the ledger row, as
+a rate taken from another tier or routing does; a write charged at the rate
+without a lifetime does not, since that is the rate the catalog holds for it.
+An operator override is followed before the published rates. A cache count
+the override does not name is charged at the override's `cache_write` where
+it is a write and the override sets one, otherwise at the override's `input`
+where it sets one (flagged `rate_fallback`): the published cache rates are
+not mixed into a model whose input rate the operator set. With neither, the
+published rate applies. The row's `price_source` is that of its input and
+output rates.
+
+The ledger row keeps the whole input in `tokens_in`, the reads in
+`tokens_cached` and the writes in `tokens_cache_write`, with `rate_in`,
+`rate_out` and, for a count the row charged, `rate_cache_read` and
+`rate_cache_write`. The monthly counter's input count stays the whole input.
+
+An event whose reads and writes together exceed its input cannot be split.
+Its whole input is charged at the `input` rate, its row holds no cache count,
+and the debit function logs one line that starts `cache counts exceed the
+input`.
+
+Where the filter takes the counts from:
+
+- Chat Completions and Responses report the cache counts inside the input,
+  in `prompt_tokens_details` or `input_tokens_details` (Open WebUI copies the
+  second to the first, and adds the maps up over the calls of a turn). The
+  filter takes the larger of the two for each count, never their sum.
+- The Messages API reports them beside the input
+  (`cache_read_input_tokens`, `cache_creation_input_tokens`). The Claude pipe
+  (1.1.0 and later) hands Open WebUI the whole input with both counts in
+  `prompt_tokens_details`, taken from the stream's `message_delta` where it
+  holds them and from `message_start` otherwise. For a usage that still
+  carries the Messages names and no cache count in either map, the filter
+  adds them to the input, so the event is whole either way.
+
+From which version:
+
+- Cache reads are priced from the debit function released with filter 1.3.0
+  and pipe 1.1.0, whatever filter sent the event: every filter sends
+  `cached_tokens`. Before it, the whole input was charged at the `input`
+  rate. One exception: a filter before 1.3.0 sent the reads of a usage in
+  the Messages names beside the input, not inside it, so such an event (a
+  dropped one sent again, a ledger row of before) is read as holding less
+  plain input than it had. The Claude pipe before 1.1.0 reported no cache
+  count, so no reply through this sample's lanes is such an event.
+- Cache writes are priced once the filter is 1.3.0 as well, which is the
+  first to send `cache_write_tokens`. An event of an earlier filter holds no
+  write count, and its writes are charged at the `input` rate, inside the
+  input.
+- A Claude reply holds cache counts once the pipe is 1.1.0. Earlier pipes
+  dropped them and reported the input without them. The pipe does not ask
+  for caching: it sends no `cache_control`, so a Claude request through it
+  reads and writes no cache today.
+- Nothing is recomputed. A ledger row of before has no `tokens_cache_write`
+  and no cache rate, and its `tokens_cached` was charged at the `input` rate.
+
+Not measured on a deployment:
+
+- where `cache_write_tokens` sits in the usage of Chat Completions on the
+  endpoint. The filter reads it from the details maps, which is where the
+  Responses API documents it;
+- whether GPT-5.4 and GPT-5.5 report `cached_tokens` above zero through the
+  gateway; and
+- whether the open-weight models of the Chat Completions lane report cached
+  tokens at all.
+
+A model that reports no cache count is charged as before: its whole input at
+the `input` rate.
+
 ### Settlement
 
 The debit Lambda prices the event and attempts one DynamoDB transaction that:
@@ -363,9 +447,13 @@ An event with `usage_scope` `message` and a chat and message ID is a running
 sum, and is settled against a record of what has been charged for it,
 `DEBITED#<digest>`, instead of an idempotency row; its response ID is not
 used. The record is one per subject, chat ID, message ID, canonical model and
-routing, and holds the input, output and cached token counts charged so far.
+routing, and holds the input, output, cache-read and cache-write token counts
+charged so far.
 For each count the charge is the event's sum less the record, never below
-zero, and the record becomes the larger of the two. So a reply of 1000/400
+zero, and the record becomes the larger of the two. The reads and the writes
+are parts of the input: of the input now due, the reads take their own
+difference, the writes theirs from what is left, and the rest is charged at
+the `input` rate, so no event is charged more input than its sum adds. So a reply of 1000/400
 continued by a call of 1450/250 is two events, 1000/400 and 2450/650, and two
 ledger rows, 1000/400 and 1450/250. A ledger row of a sum has
 `usage_scope` `message`; its token counts and USD are what that one debit
@@ -390,6 +478,11 @@ A turn with tool calls passes admission once per model call, so it holds one
 estimate per call. Its one usage event closes the oldest of them; the sweeper
 closes the others (refunded, or in `settle` mode debited in addition to the
 usage, as for [any estimate with no usage event](#orphaned-estimates-and-direct-callers)).
+
+A record written before cache counts were priced is read as it is: it holds
+the reads the earlier events named and no writes. A reply continued after the
+upgrade is charged only its further tokens, each at its rate; what the record
+holds was charged at the `input` rate and stays so.
 
 Nothing is recomputed for requests settled earlier. A reply that was settled
 without a record and is continued once events are `message` sums is charged
@@ -911,21 +1004,44 @@ says so.
 the settled ledger rows and the tokens Cost Explorer reports, as a percentage
 of the billed tokens and without its sign, for each model and for all of them
 (`Model` `ALL`), where at least the volume floor was billed. The
-billed side is every page of one Cost Explorer query, limited to:
+billed side is every page of one Cost Explorer query, grouped by Region and
+usage type and limited to the account the reconciler runs in (the linked
+account). In an account that pays for others, the usage of the other accounts
+is left out. Of that, the reconciler compares:
 
-- the account the reconciler runs in (the linked account). In an account that
-  pays for others, the usage of the other accounts is left out;
-- the Region of the metering stack, which is the Region the gateway calls
-  as the stacks are wired (a gateway stack given another `mantleRegion` would
-  need the reconciler's `MANTLE_REGION` set to it). Cost Explorer reports a
-  Region for these usage types, so the query filters on it. Usage of the
-  same models in another Region is left out; and
-- the input and output usage types of the gateway's endpoint:
-  `…-mantle-input-tokens-<tier>` and `…-mantle-output-tokens-<tier>`, where
-  the tier is one or more lower-case words. Measured forms are `standard`
+- what is under the Region of the metering stack, which is the Region the
+  gateway calls as the stacks are wired (a gateway stack given another
+  `mantleRegion` needs the reconciler's `MANTLE_REGION` set to it). Cost
+  Explorer reports a Region for these usage types. Usage of the endpoint
+  under any other Region is not compared: it is reported under
+  `left_out.other_region`, by Region and usage type. Read that key when a
+  model is metered above its billed side: if `other_region` holds that model
+  for the same day, the model was called in that Region. Setting
+  `MANTLE_REGION` to it is the fix only when that is the Region the gateway
+  calls; usage there from anything else is not this deployment's; and
+- the token usage types of the gateway's endpoint, each against its count
+  of the settled ledger rows:
+
+  | Direction | Usage types | Ledger side |
+  |---|---|---|
+  | `input` | `…-mantle-input-tokens-<tier>` | `tokens_in` less `tokens_cached` less `tokens_cache_write` |
+  | `output` | `…-mantle-output-tokens-<tier>` | `tokens_out` |
+  | `cache_read` | `…-mantle-cache-read-tokens-<tier>` | `tokens_cached` |
+  | `cache_write` | `…-mantle-cache-write-tokens-<tier>`, and the same with a lifetime before the tier (`-1h-`, `-30m-`, `-5m-`), all added | `tokens_cache_write` |
+
+  The tier is one or more lower-case words. Measured forms are `standard`
   and, for a model called through a global cross-Region profile,
-  `global-standard`. All tiers of a model are added: a model called both
-  ways on one day has one billed side.
+  `global-standard`; measured lifetimes of a write are none, `-1h-` and
+  `-30m-`, and `-5m-` is the form the price list names. All tiers of a model
+  are added: a model called both ways on one day has one billed side.
+
+A model's drift is that of its four directions together. The report holds
+each direction's two sides under the model's `directions`, so cache tokens
+that were metered as plain input (an event of a filter before 1.3.0, a lane
+that reports no cache count) show there as input metered above its bill and
+a cache direction billed with nothing metered, while the model's drift stays
+level. A ledger row of before the cache counts were priced is read the same
+way: its `tokens_cached` is taken out of its input.
 
 Usage types of the endpoint (those that hold `-mantle-`) that are not compared
 are not dropped. The reconciler's report, which is its return value and its
@@ -934,18 +1050,11 @@ gives (thousands of tokens for a token type):
 
 | `left_out` key | Usage types | Why not compared |
 |---|---|---|
-| `cache` | `…-mantle-cache-read-tokens-<tier>`, `…-mantle-cache-write-tokens-<tier>` (a write may name its lifetime, as in `-1h-global-standard`) | A ledger row holds one cached count (`tokens_cached`), not reads and writes apart, and the reconciler does not read it: there is nothing to compare each with |
-| `not_recognised` | Any other usage type that holds `-mantle-` | Its form is not one the reconciler knows; read the entry before trusting the drift of that model |
+| `not_recognised` | Any other usage type under the gateway's Region that holds `-mantle-` | Its form is not one the reconciler knows; read the entry before trusting the drift of that model |
+| `other_region` | Every usage type that holds `-mantle-` under any other Region, by Region, whatever its form | The ledger does not say which Region a request was served in; see the Region item above |
 
 Neither key has a metric or an alarm. To read the report, open the
 reconciler's log group and take the last JSON line.
-
-With a prompt cache, expect drift. The billed side holds only input and output
-tokens, and the bill counts cached tokens under the cache usage types. On a
-lane whose reported input count includes the cached tokens, the ledger holds
-more input than the billed side by that amount, so the model, and `ALL`, show
-drift that is not a metering fault. `left_out.cache` for the same day shows how
-much was cached.
 
 The two sides are joined on the model's name. The ledger holds the id the
 request named, without its routing scope (`global.`, `us.`, …); the bill's
@@ -1113,8 +1222,9 @@ REPLAY
 Running it twice, or for a line whose event had arrived after all, changes
 nothing: the debit function settles one event once (`DuplicateSettles` counts
 the rest), and the event time in `detail` is the one the first send carried,
-so the ledger row lands on that day. A line of filter 1.2.0 carries its
-`usage_scope` and is settled as the event would have been: a `message` sum
+so the ledger row lands on that day. A line of filter 1.2.0 or later carries its
+`usage_scope` and is settled as the event would have been (a line of 1.3.0
+with its cache writes, [priced as such](#how-each-token-count-is-priced)): a `message` sum
 whose message has since been continued and settled is already inside that
 later charge, and adds nothing. A line of filter 1.1.0 has no `usage_scope`
 and is settled whole. As with a redrive, in the default
@@ -1217,9 +1327,12 @@ stack does not delete the metering table (above).
   batch whose write fails part-way is retried from its first failed record.
   A ledger row it cannot read is logged and left out of the group counter.
 - Reconciliation is D-2 and covers the stack's account and Region, not the
-  deployment: it is not an invoice subsystem, and its billed side holds only the
-  endpoint's input and output usage types, so cached tokens are not compared
+  deployment: it is not an invoice subsystem, and usage of the endpoint under
+  another Region is reported, not compared
   ([what it compares](#what-the-reconciliation-compares)).
+- The Claude pipe does not ask for prompt caching, and three points of
+  [how cache counts are reported](#how-each-token-count-is-priced) are not
+  measured on a deployment.
 - Policy expiry is manual.
 - No browser test in this repository proves all-lane quota-error presentation.
 - The base sample's metering-off isolation is implemented through conditional

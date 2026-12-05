@@ -7,27 +7,39 @@ Runs at ~06:00 UTC comparing day D-2 (Cost Explorer needs ~24h; D-2 avoids
 false drift on slow days):
 
   metered = Σ settled ledger tokens by (model, direction) for day D
-  billed  = CE GetCostAndUsage(DAILY, USAGE_TYPE) mantle usage types × 1000
-            (unit live-confirmed: 1K tokens/unit), every page, filtered to
-            this function's account and the gateway's Region — query includes both
+  billed  = CE GetCostAndUsage(DAILY, by REGION and USAGE_TYPE) mantle usage
+            types × 1000 (unit live-confirmed: 1K tokens/unit), every page,
+            filtered to this function's account — query includes both
             "Amazon Bedrock" and any Anthropic legal-entity service names,
             because Claude-on-Bedrock can invoice under the marketplace entity.
 
-Compared, summed under the model: the input and output usage types of the
-endpoint, `…-mantle-input-tokens-<tier>` and `…-mantle-output-tokens-<tier>`,
-whatever the tier's words (`standard`, `global-standard`, …). A model billed
-under two tiers on one day has one billed side.
+Compared, summed under the model, the endpoint's usage types under the
+gateway's Region, whatever the tier's words (`standard`, `global-standard`, …):
+
+  input        `…-mantle-input-tokens-<tier>`, against the ledger's input
+               without its cache counts (`tokens_in` less `tokens_cached` less
+               `tokens_cache_write`)
+  output       `…-mantle-output-tokens-<tier>`, against `tokens_out`
+  cache_read   `…-mantle-cache-read-tokens-<tier>`, against `tokens_cached`
+  cache_write  `…-mantle-cache-write-tokens-<tier>` and the same with a
+               lifetime before the tier (`-1h-`, `-30m-`, `-5m-`), all summed,
+               against `tokens_cache_write`
+
+A model billed under two tiers on one day has one billed side. The model's
+drift is that of the four directions together; the report also holds each
+direction's two sides (`directions`). A ledger row written before the cache
+counts were priced holds the reads it was told of and no writes.
 
 Left out, and named in the report with their quantities (`left_out`), never
 dropped without a trace:
 
-  cache           `…-mantle-cache-read-tokens-…` and `…-mantle-cache-write-tokens-…`.
-                  A ledger row holds one cached count (`tokens_cached`), not
-                  reads and writes apart, so there is nothing to compare each
-                  with; a deployment whose requests use a prompt cache shows
-                  drift from it (docs/METERING.md, "What the reconciliation
-                  compares").
-  not_recognised  any other usage type that holds `-mantle-`.
+  not_recognised  any other usage type under the gateway's Region that holds
+                  `-mantle-`.
+  other_region    every usage type that holds `-mantle-` under any other
+                  Region, by Region, whatever its form. Not compared: a model
+                  metered above its billed side on a day when this holds that
+                  model was called in that Region (docs/METERING.md, "What the
+                  reconciliation compares").
 
 The ledger's model is the id the request named, without its routing scope; the
 bill's is the model without a version suffix. A ledger id that is not billed
@@ -73,12 +85,19 @@ ddb = boto3.client("dynamodb")
 ce = boto3.client("ce", region_name="us-east-1")
 cw = boto3.client("cloudwatch")
 
-# Compared: input and output tokens of the endpoint, any tier of one or more words.
+DIRECTIONS = ("input", "output", "cache_read", "cache_write")
+# Compared: input and output tokens of the endpoint, any tier of one or more
+# words, and its cache reads and cache writes. A write may name its lifetime
+# before the tier: the two measured, and the one the price list names.
 USAGE_RE = re.compile(
-    r"^[A-Z0-9]+-(?P<model>.+)-mantle-(?P<direction>input|output)-tokens-(?P<tier>[a-z]+(?:-[a-z]+)*)$")
-# Known and left out: cache reads and writes (a write may name its lifetime: `-1h-`).
-CACHE_RE = re.compile(r"^[A-Z0-9]+-.+-mantle-cache-(?:read|write)-tokens-[a-z0-9]+(?:-[a-z0-9]+)*$")
+    r"^[A-Z0-9]+-(?P<model>.+)-mantle-"
+    r"(?:(?P<direction>input|output|cache-read)-tokens|(?P<write>cache-write)-tokens(?:-(?:1h|30m|5m))?)"
+    r"-(?P<tier>[a-z]+(?:-[a-z]+)*)$")
 ENDPOINT_MARK = "-mantle-"
+
+
+def _no_tokens() -> dict:
+    return {d: 0 for d in DIRECTIONS}
 
 
 def _ledger_sums(day: str) -> dict:
@@ -95,8 +114,15 @@ def _ledger_sums(day: str) -> dict:
             state = it.get("state", {}).get("S", "")
             model = it.get("model", {}).get("S", "unknown")
             if state in ("SETTLED", "SETTLED_AT_ESTIMATE"):
-                agg = sums.setdefault(model, {"input": 0, "output": 0})
-                agg["input"] += int(it.get("tokens_in", {}).get("N", "0"))
+                agg = sums.setdefault(model, _no_tokens())
+                # tokens_in is the whole input; the two cache counts are parts
+                # of it (never more than it, whatever a row says)
+                whole = int(it.get("tokens_in", {}).get("N", "0"))
+                read = min(whole, max(0, int(it.get("tokens_cached", {}).get("N", "0"))))
+                written = min(whole - read, max(0, int(it.get("tokens_cache_write", {}).get("N", "0"))))
+                agg["input"] += whole - read - written
+                agg["cache_read"] += read
+                agg["cache_write"] += written
                 agg["output"] += int(it.get("tokens_out", {}).get("N", "0"))
             else:
                 unsettled_usd += float(it.get("usd", {}).get("N", "0"))
@@ -118,44 +144,52 @@ def _billed_sums(day: str, account: str) -> dict:
         "TimePeriod": {"Start": day, "End": end},
         "Granularity": "DAILY",
         "Metrics": ["UsageQuantity"],
-        "GroupBy": [{"Type": "DIMENSION", "Key": "USAGE_TYPE"}],
+        "GroupBy": [{"Type": "DIMENSION", "Key": "REGION"}, {"Type": "DIMENSION", "Key": "USAGE_TYPE"}],
         # Only what this deployment can have caused: its own account (a payer
-        # account's credentials see every member's usage) and the Region the
-        # gateway calls. Cost Explorer fills REGION for the mantle usage types
+        # account's credentials see every member's usage). Cost Explorer fills
+        # REGION for the mantle usage types; what is under the Region the
+        # gateway calls is compared, what is under another is reported
         # (docs/METERING.md, "What the reconciliation compares").
         # No SERVICE filter: Anthropic-entity line items must not silently
         # exit the comparison (FinOps review #1). The usage-type regex is the
         # mantle selector.
-        "Filter": {
-            "And": [
-                {"Dimensions": {"Key": "LINKED_ACCOUNT", "Values": [account]}},
-                {"Dimensions": {"Key": "REGION", "Values": [REGION]}},
-            ]
-        },
+        "Filter": {"Dimensions": {"Key": "LINKED_ACCOUNT", "Values": [account]}},
     }
     billed: dict = {}
-    left_out: dict = {"cache": {}, "not_recognised": {}}
+    not_recognised: dict = {}
+    other_region: dict = {}
     while True:
         resp = ce.get_cost_and_usage(**kwargs)
         for r in resp.get("ResultsByTime", []):
             for g in r.get("Groups", []):
-                usage_type = g["Keys"][0]
+                region, usage_type = g["Keys"]
+                if ENDPOINT_MARK not in usage_type:
+                    continue
                 amount = float(g["Metrics"]["UsageQuantity"]["Amount"])
+                # Not compared is reported as Cost Explorer counts it
+                # (thousands of tokens for a token type).
+                if region != REGION:
+                    under = other_region.setdefault(region, {})
+                    under[usage_type] = under.get(usage_type, 0.0) + amount
+                    continue
                 m = USAGE_RE.match(usage_type)
                 if m:
-                    agg = billed.setdefault(m["model"], {"input": 0, "output": 0})
-                    agg[m["direction"]] += round(amount * 1000)
-                elif ENDPOINT_MARK in usage_type:
-                    # The endpoint's, and not compared: reported, as Cost
-                    # Explorer counts it (thousands of tokens for a token type).
-                    kind = "cache" if CACHE_RE.match(usage_type) else "not_recognised"
-                    left_out[kind][usage_type] = left_out[kind].get(usage_type, 0.0) + amount
+                    direction = "cache_write" if m["write"] else m["direction"].replace("-", "_")
+                    billed.setdefault(m["model"], _no_tokens())[direction] += round(amount * 1000)
+                else:
+                    not_recognised[usage_type] = not_recognised.get(usage_type, 0.0) + amount
         token = resp.get("NextPageToken")
         if not token:
             break
         kwargs["NextPageToken"] = token
-    for kind in left_out:
-        left_out[kind] = {k: round(v, 6) for k, v in sorted(left_out[kind].items())}
+
+    def _in_order(quantities: dict) -> dict:
+        return {k: round(v, 6) for k, v in sorted(quantities.items())}
+
+    left_out = {
+        "not_recognised": _in_order(not_recognised),
+        "other_region": {region: _in_order(under) for region, under in sorted(other_region.items())},
+    }
     return {"models": billed, "left_out": left_out}
 
 
@@ -172,9 +206,9 @@ def _metered_under_billed_names(ledger_models: dict, billed: dict) -> tuple[dict
     joined: dict = {}
     for model, sums in ledger_models.items():
         name = next((a for a in id_aliases(model) if a in billed), model)
-        agg = metered.setdefault(name, {"input": 0, "output": 0})
-        agg["input"] += sums["input"]
-        agg["output"] += sums["output"]
+        agg = metered.setdefault(name, _no_tokens())
+        for direction in DIRECTIONS:
+            agg[direction] += sums.get(direction, 0)
         joined.setdefault(name, []).append(model)
     return metered, {n: sorted(ids) for n, ids in joined.items() if ids != [n]}
 
@@ -200,13 +234,20 @@ def handler(event, context):
     report = {"day": day, "account": account, "region": REGION, "models": {}, "unsettled_usd": round(ledger["unsettled_usd"], 6)}
     total_metered, total_billed = 0, 0
     for model in sorted(set(metered) | set(billed)):
-        m = metered.get(model, {"input": 0, "output": 0})
-        b = billed.get(model, {"input": 0, "output": 0})
-        mt, bt = m["input"] + m["output"], b["input"] + b["output"]
+        m = metered.get(model) or _no_tokens()
+        b = billed.get(model) or _no_tokens()
+        mt, bt = sum(m.values()), sum(b.values())
         total_metered += mt
         total_billed += bt
         drift = None if bt == 0 else round(100.0 * (bt - mt) / bt, 2)
-        report["models"][model] = {"metered": mt, "billed": bt, "drift_pct": drift}
+        report["models"][model] = {
+            "metered": mt, "billed": bt, "drift_pct": drift,
+            # each direction that has a side: a cache count metered as plain
+            # input (or the reverse) shows here and not in the model's drift
+            "directions": {
+                d: {"metered": m[d], "billed": b[d]} for d in DIRECTIONS if m[d] or b[d]
+            },
+        }
         if model in joined:
             report["models"][model]["ledger_models"] = joined[model]
         if bt >= FLOOR_TOKENS and drift is not None:

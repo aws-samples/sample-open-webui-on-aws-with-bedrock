@@ -130,6 +130,7 @@ def test_model_normalization_and_routing_derivation():
 # sends, so the tests read what a settle leaves behind: rows and the counter.
 
 import copy  # noqa: E402
+import logging  # noqa: E402
 import re  # noqa: E402
 
 import pytest  # noqa: E402
@@ -210,11 +211,18 @@ class _FakeTable:
             return row is None
         if cond == "#s = :open":
             return bool(row) and row.get("state") == op["ExpressionAttributeValues"][":open"]
-        if cond == "tokens_in = :s0 AND tokens_out = :s1 AND tokens_cached = :s2":
+        if cond and cond.startswith("tokens_in = :s0 AND "):
+            # the record is still what was read: each count it held, and no count it did not
             v = op["ExpressionAttributeValues"]
-            return bool(row) and all(
-                int(row[a]["N"]) == int(v[f":s{i}"]["N"])
-                for i, a in enumerate(("tokens_in", "tokens_out", "tokens_cached")))
+            for part in cond.split(" AND "):
+                held = re.fullmatch(r"(\w+) = (:s\d)", part)
+                absent = re.fullmatch(r"attribute_not_exists\((\w+)\)", part)
+                assert held or absent, part
+                if held and not (row and held.group(1) in row and int(row[held.group(1)]["N"]) == int(v[held.group(2)]["N"])):
+                    return False
+                if absent and not (row and absent.group(1) not in row):
+                    return False
+            return True
         assert cond is None, cond
         return True
 
@@ -1046,3 +1054,372 @@ def test_message_sums_estimate_of_the_events_month_is_one_counter_update(table):
     (tx,) = table.transactions
     (update,) = _counter_updates(tx)
     assert "est_usd" in update["UpdateExpression"] and table.counter()["est_usd"] == pytest.approx(0.0)
+
+
+# ── cache reads and cache writes at their own rates ─────────────────────────
+# The input of an event is whole; `cached_tokens` of it were read from a cache
+# and `cache_write_tokens` written to one. USD per 1M tokens:
+
+CLAUDE_CACHE_ROW = _grid_row(MODEL, {"in_region": {"standard": {"default": {
+    "input": 2.2, "output": 11.0, "cache_read": 0.22, "cache_write": 2.75, "cache_write_1h": 4.4}}}})
+GPT = "openai.gpt-5.6"
+GPT_CACHE_ROW = _grid_row(GPT, {"in_region": {"standard": {"default": {
+    "input": 1.0, "output": 8.0, "cache_read": 0.1, "cache_write": 9.0,
+    "cache_write_5m": 7.0, "cache_write_30m": 1.25}}}})
+R_IN, R_OUT, R_READ, R_WRITE = 2.2e-06, 1.1e-05, 2.2e-07, 2.75e-06
+CACHED = {"input_tokens": 1000, "output_tokens": 100, "cached_tokens": 600, "cache_write_tokens": 300}
+
+
+def _row(table, n=0):
+    return table.rows[table.ledger()[n]]
+
+
+def _split(row):
+    """(whole input, read, written, output) of a ledger row."""
+    return tuple(int(row[a]["N"]) for a in ("tokens_in", "tokens_cached", "tokens_cache_write", "tokens_out"))
+
+
+def _full_records(table):
+    return [{a: int(v["N"]) for a, v in r.items() if a.startswith("tokens_")}
+            for k, r in table.rows.items() if k[1] == "DEBITED"]
+
+
+def test_each_part_of_the_input_is_charged_at_its_own_rate(table):
+    table.put(CLAUDE_CACHE_ROW)
+    debit.handler(_usage(**CACHED), None)
+    usd = round(100 * R_IN + 600 * R_READ + 300 * R_WRITE + 100 * R_OUT, 8)
+    assert usd == 0.002277  # the same counts all at the input rate: 0.0033
+    # the whole ledger row
+    assert _row(table) == {
+        "pk": {"S": "LEDGER#2026-07-15"},
+        "sk": {"S": f"{TS}#resp#resp-1"},
+        "idem": {"S": "resp#resp-1"},
+        "sub": {"S": "alice"},
+        "billing_group": {"S": "unassigned"},
+        "groups": {"SS": ["unassigned"]},
+        "model": {"S": MODEL},
+        "lane": {"S": "unknown"},
+        "tier": {"S": "standard"},
+        "tokens_in": {"N": "1000"},  # the whole input
+        "tokens_out": {"N": "100"},
+        "tokens_cached": {"N": "600"},
+        "tokens_cache_write": {"N": "300"},
+        "rate_in": {"N": "2.2e-06"},
+        "rate_out": {"N": "1.1e-05"},
+        "rate_cache_read": {"N": "2.2e-07"},
+        "rate_cache_write": {"N": "2.75e-06"},
+        "price_map_version": {"S": "20260728133434"},
+        "price_source": {"S": "aws-published"},
+        "routing": {"S": "in_region"},
+        "usd": {"N": "0.002277"},
+        "unpriced": {"BOOL": False},
+        "state": {"S": "SETTLED"},
+        "source": {"S": "FILTER"},
+        "ttl": {"N": str(TS + 15 * 30 * 24 * 3600)},
+    }
+    c = table.counter()
+    # the counter's input stays the whole input
+    assert (c["used_in"], c["used_out"], c["used_usd"]) == (1000, 100, pytest.approx(usd))
+
+
+@pytest.mark.parametrize("counts, usd", [
+    ({"cached_tokens": 600}, 400 * R_IN + 600 * R_READ),
+    ({"cache_write_tokens": 300}, 700 * R_IN + 300 * R_WRITE),
+    ({"cached_tokens": 1000}, 1000 * R_READ),
+    ({"cached_tokens": 700, "cache_write_tokens": 300}, 700 * R_READ + 300 * R_WRITE),
+    ({}, 1000 * R_IN),
+    ({"cached_tokens": None, "cache_write_tokens": 0}, 1000 * R_IN),
+    # a count below nothing is none
+    ({"cached_tokens": -5, "cache_write_tokens": -1}, 1000 * R_IN),
+])
+def test_the_three_rates_of_the_input(table, counts, usd):
+    table.put(CLAUDE_CACHE_ROW)
+    debit.handler(_usage(input_tokens=1000, output_tokens=0, **counts), None)
+    row = _row(table)
+    assert float(row["usd"]["N"]) == pytest.approx(usd, abs=1e-12)
+    read, written = max(0, counts.get("cached_tokens") or 0), max(0, counts.get("cache_write_tokens") or 0)
+    assert _split(row) == (1000, read, written, 0)
+    # a rate is on the row of a count it charged, and on no other
+    assert ("rate_cache_read" in row, "rate_cache_write" in row) == (read > 0, written > 0)
+    assert "rate_fallback" not in row
+
+
+def test_an_event_of_before_the_write_count_is_charged_its_reads_at_the_read_rate(table):
+    """An older filter's event: `cached_tokens` and no `cache_write_tokens`."""
+    table.put(CLAUDE_CACHE_ROW)
+    debit.handler(_usage(input_tokens=1000, output_tokens=100, cached_tokens=600), None)
+    assert float(_row(table)["usd"]["N"]) == pytest.approx(400 * R_IN + 600 * R_READ + 100 * R_OUT, abs=1e-12)
+    assert _row(table)["tokens_cache_write"] == {"N": "0"}
+
+
+def test_a_cache_direction_is_resolved_only_for_a_count_that_is_charged(table, monkeypatch):
+    table.put(CLAUDE_CACHE_ROW)
+    asked = []
+    resolve = debit.resolve_rate
+
+    def spy(entry, direction, **where):
+        asked.append(direction)
+        return resolve(entry, direction, **where)
+
+    monkeypatch.setattr(debit, "resolve_rate", spy)
+    debit.handler(_usage(response_id="r1"), None)
+    debit.handler(_usage(response_id="r2", cached_tokens=10), None)
+    debit.handler(_usage(response_id="r3", cache_write_tokens=10), None)
+    # a write also asks for the undated rate, which an override may hold for its lifetime
+    assert asked == ["input", "output", "input", "output", "cache_read",
+                     "input", "output", "cache_write_5m", "cache_write"]
+
+
+@pytest.mark.parametrize("model, row, rate", [
+    # a Claude model writes with the Messages default of 5 minutes: priced here
+    # from the undated write rate, never from the one-hour rate
+    (MODEL, CLAUDE_CACHE_ROW, 2.75e-06),
+    # any other model: 30 minutes, which this row holds beside other lifetimes
+    (GPT, GPT_CACHE_ROW, 1.25e-06),
+    (MODEL, _grid_row(MODEL, {"in_region": {"standard": {"default": {
+        "input": 2.2, "output": 11.0, "cache_write": 2.75, "cache_write_5m": 2.5, "cache_write_30m": 9.0}}}}), 2.5e-06),
+])
+def test_a_write_is_priced_at_the_lifetime_its_lane_writes_with(table, model, row, rate):
+    table.put(row)
+    debit.handler(_usage(model=f"bedrock/{model}", input_tokens=1000, output_tokens=0, cache_write_tokens=1000), None)
+    ledger = _row(table)
+    assert ledger["rate_cache_write"] == {"N": str(rate)}
+    assert float(ledger["usd"]["N"]) == pytest.approx(1000 * rate, abs=1e-12)
+    # a lifetime priced from the undated write rate is that rate, no substitution
+    assert "rate_fallback" not in ledger
+
+
+@pytest.mark.parametrize("counts", [{"cached_tokens": 600}, {"cache_write_tokens": 300}])
+def test_a_cache_count_priced_from_the_input_rate_is_flagged_on_the_row(table, counts):
+    """The catalog row holds no cache rate: the resolver's chain ends at `input`."""
+    debit.handler(_usage(**counts), None)
+    row = _row(table)
+    assert row["usd"] == {"N": str(USD)} and row["rate_fallback"] == {"BOOL": True}
+    rate = row["rate_cache_read"] if "cached_tokens" in counts else row["rate_cache_write"]
+    assert rate == row["rate_in"]
+    assert "PricingRoutingFallback" not in table.metrics and "PricingTierFallback" not in table.metrics
+
+
+def test_a_cache_rate_under_another_routing_is_not_taken_before_the_in_region_input_rate(table):
+    table.put(_grid_row(MODEL, {
+        "in_region": {"standard": {"default": {"input": 2.2, "output": 11.0}}},
+        "global": {"standard": {"default": {"input": 2.0, "output": 10.0, "cache_read": 0.2}}},
+    }))
+    debit.handler(_usage(cached_tokens=600), None)
+    row = _row(table)
+    # the resolver's order: the in-Region cell's own chain (ending at `input`) comes first
+    assert row["rate_cache_read"] == row["rate_in"] == {"N": "2.2e-06"} and row["rate_fallback"] == {"BOOL": True}
+    assert "PricingRoutingFallback" not in table.metrics
+
+
+def test_a_claude_model_called_through_a_profile_writes_with_the_claude_lifetime(table):
+    """The lifetime goes by the catalog id, whatever routing the call names."""
+    table.put(_grid_row(MODEL, {"global": {"standard": {"default": {
+        "input": 2.0, "output": 10.0, "cache_write_5m": 2.5, "cache_write_30m": 9.0}}}}))
+    debit.handler(_usage(model=f"global.{MODEL}", input_tokens=1000, output_tokens=0, cache_write_tokens=1000), None)
+    assert _row(table)["rate_cache_write"] == {"N": "2.5e-06"}
+
+
+def _override(rates):
+    return {"pk": {"S": f"PRICING#{MODEL}"}, "sk": {"S": "OVERRIDE"}, "_UNIT": {"S": "USD/1M-tokens"},
+            "scope": {"S": "ALL"}, "rates": {"M": {d: {"N": str(r)} for d, r in rates.items()}},
+            "updated_at": {"N": "1785000000"}}
+
+
+@pytest.mark.parametrize("override, published, read, write, flagged", [
+    # the operator set the input and no cache rate: the cache counts take the
+    # operator's input rate, not the published cache rates
+    ({"input": 1.0, "output": 5.0}, CLAUDE_CACHE_ROW, 1e-06, 1e-06, True),
+    # … also with no published row at all: priced, not free
+    ({"input": 1.0, "output": 5.0}, None, 1e-06, 1e-06, True),
+    # the operator's undated write rate is the rate of a lifetime
+    ({"input": 1.0, "output": 5.0, "cache_read": 0.1, "cache_write": 1.25}, CLAUDE_CACHE_ROW, 1e-07, 1.25e-06, False),
+    ({"input": 1.0, "output": 5.0, "cache_write_5m": 1.5, "cache_write": 1.25}, CLAUDE_CACHE_ROW, 1e-06, 1.5e-06, True),
+    # only cache rates are the operator's: the input stays published, and so does a cache rate it did not set
+    ({"cache_read": 0.1}, CLAUDE_CACHE_ROW, 1e-07, 2.75e-06, False),
+    # the operator's undated write rate is a lifetime's whether or not the input is the operator's
+    ({"cache_write": 1.25}, CLAUDE_CACHE_ROW, 2.2e-07, 1.25e-06, False),
+    ({"output": 5.0, "cache_write": 1.25}, CLAUDE_CACHE_ROW, 2.2e-07, 1.25e-06, False),
+])
+def test_an_override_of_the_input_is_the_rate_of_a_cache_count_it_does_not_name(
+        table, override, published, read, write, flagged):
+    table.rows.pop((f"PRICING#{MODEL}", "PUBLISHED"))
+    if published:
+        table.put(published)
+    table.put(_override(override))
+    debit.handler(_usage(**CACHED), None)
+    row = _row(table)
+    assert float(row["rate_cache_read"]["N"]) == pytest.approx(read, rel=1e-9)
+    assert float(row["rate_cache_write"]["N"]) == pytest.approx(write, rel=1e-9)
+    rin, rout = float(row["rate_in"]["N"]), float(row["rate_out"]["N"])
+    assert float(row["usd"]["N"]) == pytest.approx(100 * rin + 600 * read + 300 * write + 100 * rout, abs=1e-12)
+    assert row["unpriced"] == {"BOOL": False} and ("rate_fallback" in row) == flagged
+
+
+def test_cache_counts_of_a_model_with_no_price_row_settle_unpriced(table):
+    debit.handler(_usage(model="vendor.never-published", **CACHED), None)
+    row = _row(table)
+    assert row["unpriced"] == {"BOOL": True} and float(row["usd"]["N"]) == 0.0
+    assert _split(row) == (1000, 600, 300, 100)
+    assert (row["rate_cache_read"], row["rate_cache_write"]) == ({"N": "0"}, {"N": "0"})
+
+
+@pytest.mark.parametrize("ids", [{}, SUM])
+def test_cache_counts_above_the_input_charge_the_whole_input_at_the_input_rate_with_one_line(table, caplog, ids):
+    table.put(CLAUDE_CACHE_ROW)
+    with caplog.at_level(logging.WARNING):
+        debit.handler(_usage(input_tokens=1000, output_tokens=100, cached_tokens=900, cache_write_tokens=101, **ids), None)
+    row = _row(table)
+    assert row["usd"] == {"N": str(USD)} and _split(row) == (1000, 0, 0, 100)
+    assert "rate_cache_read" not in row and "rate_cache_write" not in row and "rate_fallback" not in row
+    lines = [r.getMessage() for r in caplog.records if "cache counts exceed the input" in r.getMessage()]
+    assert len(lines) == 1 and "900 read + 101 written > 1000" in lines[0] and MODEL in lines[0]
+
+
+def test_cache_counts_that_are_the_whole_input_are_not_above_it(table, caplog):
+    table.put(CLAUDE_CACHE_ROW)
+    with caplog.at_level(logging.WARNING):
+        debit.handler(_usage(input_tokens=1000, output_tokens=0, cached_tokens=900, cache_write_tokens=100), None)
+    assert _split(_row(table)) == (1000, 900, 100, 0)
+    assert not [r for r in caplog.records if "cache counts exceed" in r.getMessage()]
+
+
+def test_a_continued_reply_is_charged_what_each_part_of_its_sum_adds(table):
+    """1000 in (600 read, 300 written) and 400 out, then the message continued
+    by a call of 1450 in (1200 read, none written) and 250 out."""
+    table.put(CLAUDE_CACHE_ROW)
+    debit.handler(_usage(**SUM, input_tokens=1000, output_tokens=400, cached_tokens=600, cache_write_tokens=300), None)
+    debit.handler(_usage(ts=TS + 60, **SUM, input_tokens=2450, output_tokens=650, cached_tokens=1800,
+                         cache_write_tokens=300), None)
+
+    first, second = _row(table, 0), _row(table, 1)
+    assert _split(first) == (1000, 600, 300, 400) and _split(second) == (1450, 1200, 0, 250)
+    assert float(first["usd"]["N"]) == pytest.approx(100 * R_IN + 600 * R_READ + 300 * R_WRITE + 400 * R_OUT, abs=1e-12)
+    assert float(second["usd"]["N"]) == pytest.approx(250 * R_IN + 1200 * R_READ + 250 * R_OUT, abs=1e-12)
+    assert "rate_cache_write" not in second  # no write was charged by it
+    assert (second["sum_in"], second["sum_out"]) == ({"N": "2450"}, {"N": "650"})
+    assert _full_records(table) == [
+        {"tokens_in": 2450, "tokens_out": 650, "tokens_cached": 1800, "tokens_cache_write": 300}]
+    c = table.counter()
+    assert (c["used_in"], c["used_out"]) == (2450, 650)
+    assert c["used_usd"] == pytest.approx(
+        350 * R_IN + 1800 * R_READ + 300 * R_WRITE + 650 * R_OUT)
+
+    # either event again: nothing
+    before = copy.deepcopy(table.rows)
+    debit.handler(_usage(ts=TS + 90, **SUM, input_tokens=2450, output_tokens=650, cached_tokens=1800,
+                         cache_write_tokens=300), None)
+    debit.handler(_usage(ts=TS + 95, **SUM, input_tokens=1000, output_tokens=400, cached_tokens=600,
+                         cache_write_tokens=300), None)
+    assert table.rows == before
+
+
+def _old_record(table, tin, tout, tcached):
+    """The record as the debit wrote it before the cache writes were counted."""
+    debit.handler(_usage(**SUM, input_tokens=tin, output_tokens=tout, cached_tokens=tcached), None)
+    (key,) = [k for k in table.rows if k[1] == "DEBITED"]
+    del table.rows[key]["tokens_cache_write"]
+    for ledger in table.ledger():
+        del table.rows[ledger]
+    table.rows.pop(COUNTER)
+    table.transactions.clear()
+    return key
+
+
+def test_a_record_of_before_the_upgrade_is_read_as_it_is(table):
+    """No backfill: the reply was charged 1000 in (all at the input rate; the
+    record says 900 of them were cached) and 400 out. Continued after the
+    upgrade to 2500 in (2200 read, 100 written) and 650 out, it is charged its
+    further 1500 in: 1300 read, 100 written, 100 at the input rate."""
+    table.put(CLAUDE_CACHE_ROW)
+    key = _old_record(table, 1000, 400, 900)
+
+    debit.handler(_usage(ts=TS + 60, **SUM, input_tokens=2500, output_tokens=650, cached_tokens=2200,
+                         cache_write_tokens=100), None)
+
+    row = _row(table)
+    assert _split(row) == (1500, 1300, 100, 250)
+    assert float(row["usd"]["N"]) == pytest.approx(100 * R_IN + 1300 * R_READ + 100 * R_WRITE + 250 * R_OUT, abs=1e-12)
+    assert _full_records(table) == [
+        {"tokens_in": 2500, "tokens_out": 650, "tokens_cached": 2200, "tokens_cache_write": 100}]
+    # written on the condition that the record was still the old one, whole
+    (tx,) = table.transactions
+    assert tx[0]["Update"]["ConditionExpression"] == (
+        "tokens_in = :s0 AND tokens_out = :s1 AND tokens_cached = :s2 AND attribute_not_exists(tokens_cache_write)")
+    assert ":s3" not in tx[0]["Update"]["ExpressionAttributeValues"]
+
+
+def test_a_record_of_before_the_upgrade_sent_its_own_event_again_is_charged_nothing(table):
+    table.put(CLAUDE_CACHE_ROW)
+    _old_record(table, 1000, 400, 900)
+    before = copy.deepcopy(table.rows)
+    debit.handler(_usage(ts=TS + 60, **SUM, input_tokens=1000, output_tokens=400, cached_tokens=900), None)
+    assert table.rows == before and table.transactions == []
+
+
+def test_a_record_of_before_the_upgrade_that_moves_under_the_settle_is_read_again(table):
+    """Two events of the message settled at once, the first on the old record:
+    the one refused reads the new record and charges what is left."""
+    table.put(CLAUDE_CACHE_ROW)
+    _old_record(table, 1000, 400, 900)
+    later = _usage(ts=TS + 60, **SUM, input_tokens=2500, output_tokens=650, cached_tokens=2200, cache_write_tokens=100)
+    last = _usage(ts=TS + 61, **SUM, input_tokens=2600, output_tokens=700, cached_tokens=2200, cache_write_tokens=150)
+    table.between.append(lambda: debit.handler(later, None))
+
+    debit.handler(last, None)
+
+    assert sorted(_split(table.rows[k]) for k in table.ledger()) == [(100, 0, 50, 50), (1500, 1300, 100, 250)]
+    assert _full_records(table) == [
+        {"tokens_in": 2600, "tokens_out": 700, "tokens_cached": 2200, "tokens_cache_write": 150}]
+    assert table.metrics.count("MessageSumRaces") == 1
+
+
+@pytest.mark.parametrize("first, second", [
+    # the same sum with another split adds no input: nothing is charged twice
+    ({"cached_tokens": 0}, {"cached_tokens": 900}),
+    ({"cached_tokens": 900}, {"cached_tokens": 0}),
+    ({"cache_write_tokens": 300}, {"cached_tokens": 300}),
+])
+def test_a_sum_that_only_splits_its_input_otherwise_charges_nothing(table, first, second):
+    table.put(CLAUDE_CACHE_ROW)
+    debit.handler(_usage(**SUM, input_tokens=1000, output_tokens=400, **first), None)
+    before = copy.deepcopy(table.rows)
+    debit.handler(_usage(ts=TS + 60, **SUM, input_tokens=1000, output_tokens=400, **second), None)
+    assert table.rows == before and table.metrics.count("DuplicateSettles") == 1
+
+
+@pytest.mark.parametrize("second, split", [
+    # the parts say more than the input the sum adds: the reads first, the
+    # writes from what is left, and never more input than was added
+    ({"input_tokens": 1100, "cached_tokens": 900, "cache_write_tokens": 200}, (100, 100, 0, 0)),
+    ({"input_tokens": 1100, "cached_tokens": 450, "cache_write_tokens": 500}, (100, 50, 50, 0)),
+    ({"input_tokens": 1100, "cached_tokens": 400, "cache_write_tokens": 130}, (100, 0, 30, 0)),
+    # output alone is added: no part of the input is charged again
+    ({"input_tokens": 1000, "output_tokens": 450, "cached_tokens": 700, "cache_write_tokens": 300}, (0, 0, 0, 50)),
+])
+def test_no_event_is_charged_more_input_than_its_sum_adds(table, second, split):
+    table.put(CLAUDE_CACHE_ROW)
+    debit.handler(_usage(**SUM, input_tokens=1000, output_tokens=400, cached_tokens=400, cache_write_tokens=100), None)
+    debit.handler(_usage(ts=TS + 60, **SUM, **{"output_tokens": 400, **second}), None)
+    assert _split(_row(table, 1)) == split
+    (record,) = _full_records(table)
+    assert record["tokens_in"] == second["input_tokens"]
+    assert record["tokens_cached"] == max(400, second["cached_tokens"])
+    assert record["tokens_cache_write"] == max(100, second["cache_write_tokens"])
+
+
+def test_the_record_keeps_the_larger_of_each_cache_count(table):
+    """A later sum that names fewer cache tokens (its counts exceeded its
+    input, so it was charged whole) does not lower what the record holds: the
+    sum after it is charged its further writes only."""
+    table.put(CLAUDE_CACHE_ROW)
+    debit.handler(_usage(**SUM, input_tokens=1000, output_tokens=400, cached_tokens=600, cache_write_tokens=300), None)
+    debit.handler(_usage(ts=TS + 30, **SUM, input_tokens=1200, output_tokens=500, cached_tokens=100,
+                         cache_write_tokens=50), None)
+    (key,) = [k for k in table.rows if k[1] == "DEBITED"]
+    assert {a: int(table.rows[key][a]["N"]) for a in ("tokens_in", "tokens_cached", "tokens_cache_write")} == {
+        "tokens_in": 1200, "tokens_cached": 600, "tokens_cache_write": 300}
+    debit.handler(_usage(ts=TS + 60, **SUM, input_tokens=1500, output_tokens=600, cached_tokens=600,
+                         cache_write_tokens=400), None)
+    rows = sorted((table.rows[k] for k in table.ledger()), key=lambda r: int(r["tokens_in"]["N"]))
+    assert [_split(r) for r in rows] == [(200, 0, 0, 100), (300, 0, 100, 100), (1000, 600, 300, 400)]

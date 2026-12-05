@@ -33,6 +33,11 @@ made under its message id, not one call's counts. It is settled against a
 record of what was already charged (DEBITED#<digest> / DEBITED) instead of an
 idempotency row: the charge is the sum less the record (_settle_message_sum).
 
+The input of an event is whole. Two parts of it have rates of their own: the
+tokens read from a prompt cache (`cached_tokens`) and those written to one
+(`cache_write_tokens`). The rest is charged at the input rate (_input_classes,
+_charge).
+
 Environment: TABLE (single-table name), SNS_TOPIC (threshold alerts),
 SOFT_DEFAULT/HARD_DEFAULT. Rates come from the DynamoDB pricing catalog
 through the shared resolver — no bundled snapshot (Requirement 8.2).
@@ -207,7 +212,28 @@ SCOPE_MESSAGE = "message"
 # event is retried: each lost round means another event of the same message
 # was settled in between.
 _RECORD_MAX_ROUNDS = 5
-_RECORD_COUNTS = ("tokens_in", "tokens_out", "tokens_cached")
+_RECORD_COUNTS = ("tokens_in", "tokens_out", "tokens_cached", "tokens_cache_write")
+
+
+def _event_count(detail: dict, name: str) -> int:
+    return max(0, int(detail.get(name) or 0))
+
+
+def _input_classes(detail: dict) -> tuple[int, int, int]:
+    """(whole input, read from a cache, written to a cache) of an event. The
+    two cache counts are parts of the whole. An event whose cache counts
+    exceed its input cannot be split: its whole input is charged at the input
+    rate, and one line says so."""
+    whole = _event_count(detail, "input_tokens")
+    read = _event_count(detail, "cached_tokens")
+    written = _event_count(detail, "cache_write_tokens")
+    if read + written > whole:
+        log.warning(
+            f"cache counts exceed the input ({read} read + {written} written > {whole}) for model "
+            f"{str(detail.get('model', 'unknown'))[:128]}; the whole input is charged at the input rate"
+        )
+        return whole, 0, 0
+    return whole, read, written
 
 
 def _settle(detail: dict):
@@ -218,12 +244,8 @@ def _settle(detail: dict):
     if detail.get("usage_scope") == SCOPE_MESSAGE and detail.get("chat_id") and detail.get("message_id"):
         _settle_message_sum(detail)
         return
-    _charge(
-        detail,
-        int(detail.get("input_tokens", 0)),
-        int(detail.get("output_tokens", 0)),
-        int(detail.get("cached_tokens", 0)),
-    )
+    whole, read, written = _input_classes(detail)
+    _charge(detail, whole, _event_count(detail, "output_tokens"), read, written)
 
 
 def _settle_message_sum(detail: dict):
@@ -239,7 +261,13 @@ def _settle_message_sum(detail: dict):
     The key is a digest: the ids are the client's, of any length and content.
 
     Per count the charge is max(0, sum - record) and the record becomes the
-    larger of the two. Nothing to charge writes nothing and consumes no
+    larger of the two. The cache reads and the cache writes are parts of the
+    input, so of the input now due the reads take their own difference, the
+    writes theirs from what is left, and the rest is charged at the input
+    rate: no event is charged more input than its sum adds, whatever it says
+    of the parts. A record written before the parts were priced is read as it
+    is, so a reply continued since is charged only its further tokens, each
+    at its rate. Nothing to charge writes nothing and consumes no
     estimate: a redelivery, a redrive, or an event that arrives after a later
     one of the same message. The record is written in the debit's transaction
     on the condition that it is still what was read, so of two events settled
@@ -252,15 +280,19 @@ def _settle_message_sum(detail: dict):
     ]
     digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     record_key = {"pk": {"S": f"DEBITED#{digest}"}, "sk": {"S": "DEBITED"}}
+    whole, read, written = _input_classes(detail)
     sums = {
-        "tokens_in": int(detail.get("input_tokens", 0)),
-        "tokens_out": int(detail.get("output_tokens", 0)),
-        "tokens_cached": int(detail.get("cached_tokens", 0)),
+        "tokens_in": whole,
+        "tokens_out": _event_count(detail, "output_tokens"),
+        "tokens_cached": read,
+        "tokens_cache_write": written,
     }
     for _ in range(_RECORD_MAX_ROUNDS):
         seen = ddb.get_item(TableName=TABLE, Key=record_key, ConsistentRead=True).get("Item")
         charged = {a: int((seen or {}).get(a, {}).get("N", "0")) for a in _RECORD_COUNTS}
         due = {a: max(0, sums[a] - charged[a]) for a in _RECORD_COUNTS}
+        due["tokens_cached"] = min(due["tokens_cached"], due["tokens_in"])
+        due["tokens_cache_write"] = min(due["tokens_cache_write"], due["tokens_in"] - due["tokens_cached"])
         if due["tokens_in"] == 0 and due["tokens_out"] == 0:
             log.info(f"nothing left to charge for message sum {digest[:16]}")
             _metric("DuplicateSettles")
@@ -268,22 +300,59 @@ def _settle_message_sum(detail: dict):
         record = {
             "key": record_key,
             "digest": digest,
-            "seen": charged if seen else None,
+            "seen": _record_counts(seen),
             "now": {a: max(sums[a], charged[a]) for a in _RECORD_COUNTS},
             "chat_id": str(detail["chat_id"]),
             "message_id": str(detail["message_id"]),
             "ttl": int((seen or {}).get("ttl", {}).get("N", "0")),
         }
-        if _charge(detail, due["tokens_in"], due["tokens_out"], due["tokens_cached"], record):
+        if _charge(
+            detail, due["tokens_in"], due["tokens_out"], due["tokens_cached"], due["tokens_cache_write"], record
+        ):
             return
         _metric("MessageSumRaces")
     raise RuntimeError(f"message sum {digest[:16]} changed under {_RECORD_MAX_ROUNDS} settles; the event is retried")
 
 
-def _charge(detail: dict, tin: int, tout: int, tcached: int, record: dict | None = None) -> bool:
-    """Price the counts and write the debit in one transaction. With `record`
-    (a message sum) returns False, having written nothing, when the record is
-    no longer what the caller read; otherwise True."""
+def _record_counts(item: dict | None) -> dict | None:
+    """The counts a record holds; None for a count it was written without."""
+    if not item:
+        return None
+    return {a: int(item[a]["N"]) if a in item else None for a in _RECORD_COUNTS}
+
+
+def _cache_rate(entry: dict, direction: str, res_in, **where):
+    """(rate result, priced from the input rate) of a cache direction.
+
+    The resolver's chain: the direction, for a write lifetime the undated
+    write rate, then `input`. An operator's override is flat per direction and
+    the resolver reads it for the asked direction alone, so a lifetime would
+    not take the operator's undated write rate, and a model whose input is
+    overridden and whose cache direction is not would take the published
+    cache rate, or none at all. The chain is therefore followed in the
+    override first: a cache count the override does not name is charged at
+    the override's undated write rate where it is a write and there is one,
+    otherwise at the override's input rate where there is one.
+    """
+    res = resolve_rate(entry, direction, **where)
+    if res.source != "override":
+        if direction.startswith("cache_write_"):
+            undated = resolve_rate(entry, "cache_write", **where)
+            if undated.source == "override":
+                return undated, False
+        if res_in.source == "override":
+            return res_in, True
+    return res, res.matched_direction == "input"
+
+
+def _charge(
+    detail: dict, tin: int, tout: int, tcached: int, twritten: int, record: dict | None = None
+) -> bool:
+    """Price the counts and write the debit in one transaction. `tin` is the
+    whole input; `tcached` of it was read from a cache and `twritten` written
+    to one, and each of the three parts has its rate. With `record` (a message
+    sum) returns False, having written nothing, when the record is no longer
+    what the caller read; otherwise True."""
     sub = detail.get("sub", "unknown")
     ts = int(detail.get("ts", time.time()))
     window = _month_window(ts)
@@ -300,21 +369,41 @@ def _charge(detail: dict, tin: int, tout: int, tcached: int, record: dict | None
     res_in = resolve_rate(entry, "input", tier=tier, routing=routing, context=context)
     res_out = resolve_rate(entry, "output", tier=tier, routing=routing, context=context)
     rin, rout = res_in.per_token(), res_out.per_token()
-    unpriced = rin is None or rout is None
-    usd = 0.0 if unpriced else round(tin * rin + tout * rout, 8)
+    # A cache direction is resolved only for a count that is charged. A write
+    # is priced at the lifetime the lane writes with: 5 minutes for a Claude
+    # model (the Messages API's default), 30 minutes for any other. A lifetime
+    # the catalog does not hold takes the undated write rate, which is that
+    # rate and no substitution; a cache count priced at the input rate is one.
+    where = {"tier": tier, "routing": routing, "context": context}
+    used = [res_in, res_out]
+    from_input = False
+    rread = rwrite = None
+    if tcached:
+        res_read, at_input = _cache_rate(entry, "cache_read", res_in, **where)
+        rread, from_input = res_read.per_token(), from_input or at_input
+        used.append(res_read)
+    if twritten:
+        write_direction = "cache_write_5m" if model.startswith("anthropic.") else "cache_write_30m"
+        res_write, at_input = _cache_rate(entry, write_direction, res_in, **where)
+        rwrite, from_input = res_write.per_token(), from_input or at_input
+        used.append(res_write)
+    unpriced = any(res.per_token() is None for res in used)
+    tplain = tin - tcached - twritten
+    usd = 0.0 if unpriced else round(
+        tplain * rin + tcached * (rread or 0) + twritten * (rwrite or 0) + tout * rout, 8)
     # pricing source drives the ledger's price_source (override|aws-published|unpriced)
     price_source = "unpriced" if unpriced else (
         res_in.source if res_in.source == res_out.source else res_in.source or res_out.source)
     # the version stamp is the offer version of the row that supplied the rate
     # (or the override stamp) — truthful provenance per row (Requirement 8.3)
     price_version = (res_in.version or res_out.version or "none") if not unpriced else "none"
-    rate_fallback = bool(res_in.fallback or res_out.fallback)
+    rate_fallback = bool(from_input or any(res.routing_fallback or res.tier_fallback for res in used))
     if unpriced:
         _metric("UnpricedModel", dims={"Model": model[:64]})
     else:
-        if res_in.routing_fallback or res_out.routing_fallback:
+        if any(res.routing_fallback for res in used):
             _metric("PricingRoutingFallback", dims={"Model": model[:64]})
-        if res_in.tier_fallback or res_out.tier_fallback:
+        if any(res.tier_fallback for res in used):
             _metric("PricingTierFallback", dims={"Model": model[:64]})
 
     # A message sum's ledger row is named by its record and the sums after
@@ -376,6 +465,7 @@ def _charge(detail: dict, tin: int, tout: int, tcached: int, record: dict | None
         "tokens_in": {"N": str(tin)},
         "tokens_out": {"N": str(tout)},
         "tokens_cached": {"N": str(tcached)},
+        "tokens_cache_write": {"N": str(twritten)},
         "rate_in": {"N": str(rin or 0)},
         "rate_out": {"N": str(rout or 0)},
         "price_map_version": {"S": price_version},
@@ -387,8 +477,14 @@ def _charge(detail: dict, tin: int, tout: int, tcached: int, record: dict | None
         "source": {"S": detail.get("source", "FILTER")},
         "ttl": {"N": str(ts + 15 * 30 * 24 * 3600)},  # ~15 months
     }
+    # the rate each cache count of this row was charged at
+    if tcached:
+        ledger_item["rate_cache_read"] = {"N": str(rread or 0)}
+    if twritten:
+        ledger_item["rate_cache_write"] = {"N": str(rwrite or 0)}
     if rate_fallback:
-        # tier/routing/context substitution occurred — auditable (Req 7.9)
+        # tier/routing/context substitution occurred, or a cache count was
+        # charged at the input rate — auditable (Req 7.9)
         ledger_item["rate_fallback"] = {"BOOL": True}
         matched = res_in.matched_routing or res_out.matched_routing
         if matched and matched != routing:
@@ -479,18 +575,22 @@ def _charge(detail: dict, tin: int, tout: int, tcached: int, record: dict | None
         # does not bring that forward).
         seen = record["seen"]
         record_values = {f":n{i}": {"N": str(record["now"][a])} for i, a in enumerate(_RECORD_COUNTS)}
-        if seen:
-            record_values.update({f":s{i}": {"N": str(seen[a])} for i, a in enumerate(_RECORD_COUNTS)})
+        # still what was read: each count the record held, and no count it did
+        # not hold (a record of before the cache writes were counted)
+        unchanged = []
+        for i, a in enumerate(_RECORD_COUNTS):
+            if seen and seen[a] is not None:
+                record_values[f":s{i}"] = {"N": str(seen[a])}
+                unchanged.append(f"{a} = :s{i}")
+            elif seen:
+                unchanged.append(f"attribute_not_exists({a})")
         idem_put = {
             "Update": {
                 "TableName": TABLE,
                 "Key": record["key"],
-                "UpdateExpression": "SET tokens_in = :n0, tokens_out = :n1, tokens_cached = :n2, "
-                                    "chat_id = :chat, message_id = :message, updated_at = :now, #ttl = :ttl",
-                "ConditionExpression": (
-                    "tokens_in = :s0 AND tokens_out = :s1 AND tokens_cached = :s2" if seen
-                    else "attribute_not_exists(pk)"
-                ),
+                "UpdateExpression": "SET " + ", ".join(f"{a} = :n{i}" for i, a in enumerate(_RECORD_COUNTS))
+                                    + ", chat_id = :chat, message_id = :message, updated_at = :now, #ttl = :ttl",
+                "ConditionExpression": " AND ".join(unchanged) if seen else "attribute_not_exists(pk)",
                 "ExpressionAttributeNames": {"#ttl": "ttl"},
                 "ExpressionAttributeValues": {
                     **record_values,
@@ -551,8 +651,7 @@ def _charge(detail: dict, tin: int, tout: int, tcached: int, record: dict | None
             # was swept or settled (the charge still lands, without it).
             def _record_moved() -> bool:
                 item = ddb.get_item(TableName=TABLE, Key=record["key"], ConsistentRead=True).get("Item")
-                now = {a: int(item[a]["N"]) for a in _RECORD_COUNTS} if item else None
-                return now != record["seen"]
+                return _record_counts(item) != record["seen"]
 
             if _record_moved():
                 return False
