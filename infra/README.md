@@ -5,8 +5,8 @@
 
 This directory contains the TypeScript AWS CDK v2 application. Consumers should
 deploy from the repository root with `./deploy.sh`; bare CDK does not perform
-image resolution, dependency vendoring, output collection, Cognito secret and
-callback reconciliation, or the final ECS environment update.
+image resolution, dependency vendoring, output collection, Cognito callback
+reconciliation, or the final ECS environment update.
 
 ## Composition
 
@@ -17,7 +17,7 @@ the corresponding stack files under [`lib/`](lib/).
 |---|---|---|
 | `OpenWebUI-Network` | VPC, two-AZ public/private subnets, NAT gateways, endpoints, security groups | — |
 | `OpenWebUI-Data` | Aurora PostgreSQL Serverless v2/pgvector, ElastiCache Redis, S3 uploads | Network |
-| `OpenWebUI-Auth` | Cognito user pool, app client, Managed Login, role groups | — |
+| `OpenWebUI-Auth` | Cognito user pool, app client and its secret in Secrets Manager, Managed Login, role groups | — |
 | `OpenWebUI-Gateway` | AgentCore gateway, interceptor, target custom resource, optional capability refresher | Auth |
 | `OpenWebUI-Metering` | Optional table, settlement/recovery/pricing/assurance, admin API, console | Gateway |
 | `OpenWebUI-Compute` | Fargate, internal ALB, CloudFront VPC origin, application secrets and runtime assets | Data, Auth, Gateway, Metering when enabled; consumes Network resources |

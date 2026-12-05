@@ -676,24 +676,6 @@ load_env_file
 
 log ".env updated with infrastructure values"
 
-# ── Sync Cognito client secret to Secrets Manager ──────────
-header "Syncing Cognito Client Secret"
-
-CLIENT_SECRET=$(aws_cmd cognito-idp describe-user-pool-client \
-  --user-pool-id "$USER_POOL_ID" \
-  --client-id "$CLIENT_ID" \
-  --query 'UserPoolClient.ClientSecret' \
-  --output text)
-
-if [[ -n "$CLIENT_SECRET" && "$CLIENT_SECRET" != "None" ]]; then
-  aws_cmd secretsmanager put-secret-value \
-    --secret-id "open-webui/cognito-client-secret" \
-    --secret-string "$CLIENT_SECRET" >/dev/null
-  log "Cognito client secret synced to Secrets Manager"
-else
-  warn "No client secret found"
-fi
-
 # ── Update ECS environment variables from .env ──────────────
 header "Updating ECS Environment Variables"
 

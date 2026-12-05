@@ -106,7 +106,7 @@ cp .env.example .env
 ./deploy.sh
 ```
 
-The script selects the AWS profile/region, bootstraps CDK when needed, resolves the Open WebUI release, deploys the stacks, reconciles Cognito callbacks and secrets, updates the ECS task, and prints the application URL.
+The script selects the AWS profile/region, bootstraps CDK when needed, resolves the Open WebUI release, deploys the stacks, reconciles Cognito callbacks, updates the ECS task, and prints the application URL.
 
 For a non-interactive test deployment:
 

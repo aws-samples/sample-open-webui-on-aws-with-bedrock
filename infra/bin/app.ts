@@ -106,6 +106,7 @@ const authStack = new AuthStack(app, `${prefix}Auth`, {
     : ['https://localhost/auth'],
   cognitoDomainPrefix,
   selfSignUp,
+  environmentPrefix: envConfig?.environment,
 });
 
 // Gateway Stack — AgentCore inference gateway fronting bedrock-mantle, trusting
@@ -157,6 +158,7 @@ const computeStack = new ComputeStack(app, `${prefix}Compute`, {
   userPool: authStack.userPool,
   userPoolClient: authStack.userPoolClient,
   userPoolDomainName: `${cognitoDomainPrefix}.auth.${env.region}.amazoncognito.com`,
+  appClientSecret: authStack.appClientSecret,
   domainName,
   certificateArn,
   openWebuiImage,

@@ -214,10 +214,17 @@ The supported script:
 5. resolves the selected Open WebUI image reference;
 6. runs `cdk deploy --all` with the selected feature/sizing contexts;
 7. reads stack outputs and writes non-secret local `.env` state;
-8. synchronizes the Cognito app-client secret into Secrets Manager;
-9. reconciles final Cognito callback/logout URLs; and
-10. registers/updates the ECS task definition with application environment
-    values and waits for the service deployment.
+8. reconciles final Cognito callback/logout URLs; and
+9. registers/updates the ECS task definition with application environment
+   values and waits for the service deployment.
+
+The Cognito app-client secret needs no step: the Auth stack stores it in
+Secrets Manager as `open-webui/app-client-secret`
+(`open-webui/<environment>-app-client-secret` when an environment is set) and
+the task definition reads it from there. The Compute stack's earlier
+`open-webui/cognito-client-secret` is no longer written or read by a new task
+definition; it stays for one release so that an ECS rollback to an earlier
+task-definition revision still starts.
 
 A bare `npx cdk deploy --all` does not reproduce all of those steps and is a
 maintainer primitive, not an equivalent consumer deployment path.
@@ -230,7 +237,7 @@ The base application has five stacks; metering adds a sixth:
 |---|---|---|
 | `OpenWebUI-Network` | — | VPC, subnets, NAT, endpoints, security groups |
 | `OpenWebUI-Data` | Network | Aurora, Redis, upload bucket |
-| `OpenWebUI-Auth` | — | Cognito user pool/client/domain/groups |
+| `OpenWebUI-Auth` | — | Cognito user pool/client/domain/groups, app-client secret |
 | `OpenWebUI-Gateway` | Auth | AgentCore gateway, interceptor, target, optional model refresh |
 | `OpenWebUI-Metering` | Gateway | Optional table, settlement/recovery/pricing/assurance, API, console |
 | `OpenWebUI-Compute` | Data, Auth, Gateway, and Metering when enabled; also consumes Network resources | Fargate, internal ALB, CloudFront, application secrets/runtime wiring |

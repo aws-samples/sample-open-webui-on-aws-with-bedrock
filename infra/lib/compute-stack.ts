@@ -44,6 +44,11 @@ export interface ComputeStackProps extends cdk.StackProps {
   userPool: cognito.UserPool;
   userPoolClient: cognito.UserPoolClient;
   userPoolDomainName: string;
+  /**
+   * The app client's secret, held by the Auth stack and set there by
+   * CloudFormation. The task definition's OAUTH_CLIENT_SECRET reads it.
+   */
+  appClientSecret: secretsmanager.ISecret;
   /** Custom domain name (e.g., "oui.example.com"). If omitted, uses CloudFront default domain. */
   domainName?: string;
   /** ARN of an ACM certificate in us-east-1 for the custom domain. Required if domainName is set. */
@@ -120,6 +125,12 @@ export class ComputeStack extends cdk.Stack {
       },
     });
 
+    // No longer read by the task definition: OAUTH_CLIENT_SECRET comes from
+    // the Auth stack's secret (props.appClientSecret). This one and the
+    // execution role's read of it (below) stay for one release, because a
+    // task-definition revision registered before this change still names it,
+    // and an ECS rollback to such a revision fails at provisioning if the
+    // secret or the read is gone.
     const cognitoClientSecret = new secretsmanager.Secret(this, 'CognitoClientSecret', {
       secretName: `open-webui/${envPrefix}cognito-client-secret`,
       description: 'Cognito User Pool Client Secret',
@@ -152,7 +163,8 @@ export class ComputeStack extends cdk.Stack {
     }));
     uploadBucket.grantReadWrite(taskRole);
     webuiSecret.grantRead(taskRole);
-    cognitoClientSecret.grantRead(taskRole);
+    // The task role reads no client secret: ECS injects OAUTH_CLIENT_SECRET
+    // with the execution role, and nothing in the container fetches it.
     taskRole.addToPolicy(new iam.PolicyStatement({
       actions: ['logs:CreateLogGroup', 'logs:CreateLogStream', 'logs:PutLogEvents'],
       resources: ['*'],
@@ -326,7 +338,7 @@ export class ComputeStack extends cdk.Stack {
       },
       secrets: {
         WEBUI_SECRET_KEY: ecs.Secret.fromSecretsManager(webuiSecret, 'WEBUI_SECRET_KEY'),
-        OAUTH_CLIENT_SECRET: ecs.Secret.fromSecretsManager(cognitoClientSecret),
+        OAUTH_CLIENT_SECRET: ecs.Secret.fromSecretsManager(props.appClientSecret),
         DATABASE_PASSWORD: ecs.Secret.fromSecretsManager(auroraCluster.secret!, 'password'),
       },
       healthCheck: {
@@ -342,6 +354,10 @@ export class ComputeStack extends cdk.Stack {
     // task-definition revisions that still declare the secret fail at
     // provisioning if the role loses the grant.
     auroraCluster.secret!.grantRead(taskDefinition.executionRole!);
+    // The same for the client secret of earlier revisions (see
+    // CognitoClientSecret above). The read of the Auth stack's secret is
+    // granted by the `secrets` entry itself.
+    cognitoClientSecret.grantRead(taskDefinition.executionRole!);
 
     // =====================
     // Internal ALB (private subnets — not internet-facing)
