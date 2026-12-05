@@ -756,14 +756,15 @@ afterwards. A reset does not clear it. Until that month ends, admission's
 condition on open estimates (`est_usd` below the room that recorded spend
 leaves under the hard limit) leaves that much of the user's open estimates
 uncounted. The check on recorded spend is not affected (it counts a negative
-`est_usd` as 0), and the next month's counter is new. No writer of this
-version makes `est_usd` negative: a settlement takes the estimate it matched
-off the counter of the month the estimate was admitted in, as the sweeper and
-the reset do, also when the reply ends in the next month (the charge and its
-ledger row are the next month's). Earlier versions took it off the counter of
-the month of the usage event, which never held it, and left it on the old
-month's. A counter they left below 0 this way stays so until its month ends,
-as in the reset's case above.
+`est_usd` as 0), nor are the soft-limit warning in Open WebUI and the admin
+API's totals, which count it as 0 too; the next month's counter is new. No
+writer of this version makes `est_usd` negative: a settlement takes the
+estimate it matched off the counter of the month the estimate was admitted in,
+as the sweeper and the reset do, also when the reply ends in the next month
+(the charge and its ledger row are the next month's). Earlier versions took it
+off the counter of the month of the usage event, which never held it, and left
+it on the old month's. A counter they left below 0 this way stays so until its
+month ends, as in the reset's case above.
 
 The reset reads the OPEN estimates of every user (they share one index
 partition) to the end before it writes anything, with no page bound: a read

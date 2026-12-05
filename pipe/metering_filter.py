@@ -329,7 +329,11 @@ class Filter:
                 raise
             if not item:
                 return body
-            used = float(item.get("used_usd", {}).get("N", "0")) + float(item.get("est_usd", {}).get("N", "0"))
+            # A negative est_usd (left by an earlier version; docs/METERING.md,
+            # Counter reset) counts as 0, as in the gateway's check on recorded
+            # spend and the admin API's totals.
+            est = max(0.0, float(item.get("est_usd", {}).get("N", "0")))
+            used = float(item.get("used_usd", {}).get("N", "0")) + est
             soft = float(item.get("soft_limit_usd", {}).get("N", "0"))
             hard = float(item.get("hard_limit_usd", {}).get("N", "0"))
             if soft > 0 and used >= soft:
