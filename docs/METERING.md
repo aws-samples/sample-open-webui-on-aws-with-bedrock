@@ -833,14 +833,49 @@ billed side is every page of one Cost Explorer query, limited to:
   need the reconciler's `MANTLE_REGION` set to it). Cost Explorer reports a
   Region for these usage types, so the query filters on it. Usage of the
   same models in another Region is left out; and
-- the on-demand input and output usage types of the gateway's endpoint that
-  end in `-standard` (`…-mantle-input-tokens-standard`,
-  `…-mantle-output-tokens-standard`). Left out of the billed side: usage
-  routed across Regions globally (`…-tokens-global-standard`) and every
-  other tier suffix with a hyphen, and the cache read and cache write usage
-  types. A model billed only under those has no billed side: its drift is not
-  published, and in the `ALL` figure its ledger tokens count as metered with
-  nothing billed against them.
+- the input and output usage types of the gateway's endpoint:
+  `…-mantle-input-tokens-<tier>` and `…-mantle-output-tokens-<tier>`, where
+  the tier is one or more lower-case words. Measured forms are `standard`
+  and, for a model called through a global cross-Region profile,
+  `global-standard`. All tiers of a model are added: a model called both
+  ways on one day has one billed side.
+
+Usage types of the endpoint (those that hold `-mantle-`) that are not compared
+are not dropped. The reconciler's report, which is its return value and its
+one JSON log line, names each under `left_out` with the quantity Cost Explorer
+gives (thousands of tokens for a token type):
+
+| `left_out` key | Usage types | Why not compared |
+|---|---|---|
+| `cache` | `…-mantle-cache-read-tokens-<tier>`, `…-mantle-cache-write-tokens-<tier>` (a write may name its lifetime, as in `-1h-global-standard`) | A ledger row holds one cached count (`tokens_cached`), not reads and writes apart, and the reconciler does not read it: there is nothing to compare each with |
+| `not_recognised` | Any other usage type that holds `-mantle-` | Its form is not one the reconciler knows; read the entry before trusting the drift of that model |
+
+Neither key has a metric or an alarm. To read the report, open the
+reconciler's log group and take the last JSON line.
+
+With a prompt cache, expect drift. The billed side holds only input and output
+tokens, and the bill counts cached tokens under the cache usage types. On a
+lane whose reported input count includes the cached tokens, the ledger holds
+more input than the billed side by that amount, so the model, and `ALL`, show
+drift that is not a metering fault. `left_out.cache` for the same day shows how
+much was cached.
+
+The two sides are joined on the model's name. The ledger holds the id the
+request named, without its routing scope (`global.`, `us.`, …); the bill's
+usage type holds the model without a version suffix. A ledger id that is not
+billed under its own name is compared under the first of its shorter forms
+that is. The shorter forms are those the pricing catalog uses
+(`id_aliases` in `metering/pricing/identity.py`): a trailing `:N` or `:N:tag`,
+then `-vN`, then `-YYYYMMDD`, then a release counter after a size (`…120b-1`),
+one removed at a time. A number that is part of the model's name (`…-4-7`) is
+never removed. Two ledger ids that shorten to one billed name are added under
+it. The report lists the ledger ids under that model as `ledger_models`. An id with no billed
+form keeps its name and has no billed side: its drift is not published, and in
+`ALL` its ledger tokens count as metered with nothing billed against them.
+
+Not measured: the usage type of a model called through a geographic
+cross-Region profile (`us.`, `eu.`, …). If its tier is lower-case words it is
+compared like the others; if not, it appears under `not_recognised`.
 
 The comparison is not limited to this deployment. Anything else in the same
 account and Region that calls the same endpoint is billed under the same usage
@@ -853,6 +888,11 @@ organization.
 Before this scope, the query had no account or Region limit and read one page:
 drift recorded then, in a payer account or with the models used in several
 Regions, was measured against more usage than this deployment's.
+
+Before the comparison took every tier, only usage types ending in one word
+(`-standard`) were billed usage. Drift recorded then left global cross-Region
+usage out: a model called only through a global profile published no drift,
+and `ALL` compared all metered tokens with part of the bill.
 
 ## Enable and validate
 
@@ -1091,7 +1131,7 @@ stack does not delete the metering table (above).
   A ledger row it cannot read is logged and left out of the group counter.
 - Reconciliation is D-2 and covers the stack's account and Region, not the
   deployment: it is not an invoice subsystem, and its billed side holds only the
-  `-standard` input and output usage types
+  endpoint's input and output usage types, so cached tokens are not compared
   ([what it compares](#what-the-reconciliation-compares)).
 - Policy expiry is manual.
 - No browser test in this repository proves all-lane quota-error presentation.

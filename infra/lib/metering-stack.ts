@@ -426,7 +426,10 @@ export class MeteringStack extends cdk.Stack {
       functionName: `${envPrefix}open-webui-metering-reconciler`,
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: 'index.handler',
-      code: lambda.Code.fromAsset(path.join(__dirname, '..', '..', 'metering', 'reconciler')),
+      // With the pricing package: the reconciler joins a ledger model id to
+      // the bill's model name through pricing/identity.py.
+      code: lambda.Code.fromAsset(stageWithPricing(
+        'metering-reconciler-', path.join(__dirname, '..', '..', 'metering', 'reconciler'))),
       timeout: cdk.Duration.minutes(5),
       memorySize: 512,
       environment: {

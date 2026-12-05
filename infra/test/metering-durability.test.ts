@@ -17,6 +17,7 @@
 //  4. The reconciler is told which Region's billed usage it compares.
 //  5. A pricing refresh the admin API starts is one run: the refresher's
 //     asynchronous invocations are not retried.
+//  6. The reconciler's package holds the pricing module it imports.
 //
 // Credential-free, the same way as `npm run synth:offline`.
 
@@ -45,7 +46,12 @@ type Resource = {
   Properties: Record<string, any>;
   DeletionPolicy?: string;
   UpdateReplacePolicy?: string;
+  Metadata?: Record<string, any>;
 };
+
+// The files of each function's packaged code, by logical id, read before the
+// synthesis directory is removed.
+const packagedFiles: Record<string, string[]> = {};
 
 function synthMetering(): Record<string, Resource> {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-metering-test-'));
@@ -55,7 +61,18 @@ function synthMetering(): Record<string, Resource> {
       ['cdk', 'synth', '--quiet', '--output', outDir, ...OFFLINE_ARGS, '-c', 'metering=on'],
       { cwd: INFRA_DIR, stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000 },
     );
-    return JSON.parse(fs.readFileSync(path.join(outDir, 'OpenWebUI-Metering.template.json'), 'utf-8')).Resources;
+    const found: Record<string, Resource> = JSON.parse(
+      fs.readFileSync(path.join(outDir, 'OpenWebUI-Metering.template.json'), 'utf-8'),
+    ).Resources;
+    for (const [id, r] of Object.entries(found)) {
+      const asset = r.Type === 'AWS::Lambda::Function' ? r.Metadata?.['aws:asset:path'] : undefined;
+      if (typeof asset === 'string' && fs.statSync(path.join(outDir, asset)).isDirectory()) {
+        packagedFiles[id] = (fs.readdirSync(path.join(outDir, asset), { recursive: true }) as string[]).map((f) =>
+          f.split(path.sep).join('/'),
+        );
+      }
+    }
+    return found;
   } finally {
     fs.rmSync(outDir, { recursive: true, force: true });
   }
@@ -178,6 +195,24 @@ describe('what the metering stack must not lose', () => {
     );
     expect(reconciler).toHaveLength(1);
     expect(reconciler[0][1].Properties.Environment.Variables.MANTLE_REGION).toEqual({ Ref: 'AWS::Region' });
+  });
+
+  // 6. metering/reconciler/index.py imports pricing.identity: a package
+  //    without it fails at import, on every nightly run.
+  test('the reconciler is packaged with the pricing module it imports', () => {
+    const reconciler = ofType('AWS::Lambda::Function').filter(
+      ([, r]) => r.Properties.FunctionName === 'open-webui-metering-reconciler',
+    );
+    expect(reconciler).toHaveLength(1);
+    expect(packagedFiles[reconciler[0][0]]).toEqual(
+      expect.arrayContaining([
+        'index.py',
+        'pricing/__init__.py',
+        'pricing/identity.py',
+        'pricing/offers.py',
+        'pricing/resolver.py',
+      ]),
+    );
   });
 
   test('a pricing refresh asked for once runs once', () => {

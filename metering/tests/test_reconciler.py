@@ -1,10 +1,13 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
 """Reconciler tests: every Cost Explorer page, the account and Region filter,
-the ledger sums and the drift metrics. Offline: the clients are doubles."""
+the usage types compared and the ones reported as left out, the join of the
+ledger's model ids to the bill's names, the ledger sums and the drift metrics.
+Offline: the clients are doubles."""
 
 import datetime
 import importlib.util
+import json
 import pathlib
 import types
 
@@ -100,7 +103,7 @@ def test_billed_sums_follow_next_page_token_to_the_end(load):
                _group("EUC1-model-b-mantle-input-tokens-standard", 7)], token="p3"),
         _page([_group("EUC1-model-b-mantle-output-tokens-standard", 3)]),
     ])
-    billed = mod._billed_sums("2026-01-10", ACCOUNT)
+    billed = mod._billed_sums("2026-01-10", ACCOUNT)["models"]
     # 1K tokens per unit; a usage type on two pages is added, not replaced
     assert billed == {"model-a": {"input": 101_000, "output": 20_000},
                       "model-b": {"input": 7_000, "output": 3_000}}
@@ -205,16 +208,173 @@ def test_a_total_under_the_floor_publishes_no_drift(load):
     assert [m[0] for m in mod.cw.metrics] == ["UnsettledEstimateUSD"]
 
 
-def test_only_standard_input_and_output_usage_types_are_billed_usage(load):
-    # What docs/METERING.md, "What the reconciliation compares", says is left out.
+# The endings after `-mantle-` of one measured day of one account, and how many
+# units each test group bills.
+COMPARED_ENDINGS = {
+    "input-tokens-standard": 1,
+    "output-tokens-standard": 2,
+    "input-tokens-global-standard": 10,
+    "output-tokens-global-standard": 20,
+}
+CACHE_ENDINGS = {
+    "cache-read-tokens-global-standard": 100,
+    "cache-write-tokens-global-standard": 200,
+    "cache-write-tokens-1h-global-standard": 400,
+}
+
+
+def _seven_endings(model="vendor.model-a"):
+    return [_group(f"EUC1-{model}-mantle-{ending}", units)
+            for ending, units in {**COMPARED_ENDINGS, **CACHE_ENDINGS}.items()]
+
+
+def test_input_and_output_of_every_tier_are_summed_under_the_model(load):
+    mod = load()
+    mod.ce = FakeCE([_page(_seven_endings())])
+    bill = mod._billed_sums("2026-01-10", ACCOUNT)
+    # standard and global-standard of one model on one day: one billed side,
+    # and no cache tokens in it
+    assert bill["models"] == {"vendor.model-a": {"input": 11_000, "output": 22_000}}
+
+
+@pytest.mark.parametrize("ending", sorted(COMPARED_ENDINGS))
+def test_each_compared_ending_alone_is_billed_usage(load, ending):
+    mod = load()
+    mod.ce = FakeCE([_page([_group(f"EUC1-vendor.model-a-mantle-{ending}", 3)])])
+    bill = mod._billed_sums("2026-01-10", ACCOUNT)
+    direction = ending.split("-")[0]
+    other = "output" if direction == "input" else "input"
+    assert bill["models"] == {"vendor.model-a": {direction: 3_000, other: 0}}
+    assert bill["left_out"] == {"cache": {}, "not_recognised": {}}
+
+
+def test_cache_usage_types_are_left_out_and_named_with_their_quantities(load):
+    mod = load()
+    mod.ce = FakeCE([
+        _page(_seven_endings(), token="p2"),
+        # a left-out type on a second page is added, like a compared one
+        _page([_group("EUC1-vendor.model-a-mantle-cache-read-tokens-global-standard", 0.5),
+               _group("EUC1-vendor.model-b-mantle-cache-write-tokens-30m-standard", 7)]),
+    ])
+    bill = mod._billed_sums("2026-01-10", ACCOUNT)
+    assert bill["left_out"] == {
+        "cache": {
+            "EUC1-vendor.model-a-mantle-cache-read-tokens-global-standard": 100.5,
+            "EUC1-vendor.model-a-mantle-cache-write-tokens-1h-global-standard": 400.0,
+            "EUC1-vendor.model-a-mantle-cache-write-tokens-global-standard": 200.0,
+            "EUC1-vendor.model-b-mantle-cache-write-tokens-30m-standard": 7.0,
+        },
+        "not_recognised": {},
+    }
+    # a model billed for cache writes only has no billed side
+    assert "vendor.model-b" not in bill["models"]
+
+
+def test_an_unknown_ending_of_the_endpoint_is_reported_as_not_recognised(load):
     mod = load()
     mod.ce = FakeCE([_page([
-        _group("EUC1-model-a-mantle-input-tokens-standard", 1),
-        _group("EUC1-model-a-mantle-output-tokens-standard", 2),
-        _group("EUC1-model-b-mantle-input-tokens-global-standard", 5),
-        _group("EUC1-model-b-mantle-output-tokens-global-standard", 5),
-        _group("EUC1-model-a-mantle-cache-read-input-token-count", 5),
-        _group("EUC1-model-a-mantle-cache-write-input-token-count", 5),
-        _group("EUC1-model-a-input-tokens", 5),
+        _group("EUC1-vendor.model-a-mantle-input-tokens-standard", 1),
+        _group("EUC1-vendor.model-a-mantle-reasoning-tokens-standard", 9),
+        # a tier is lower-case words: no upper case, no digit
+        _group("EUC1-vendor.model-a-mantle-input-tokens-Global", 4),
+        _group("EUC1-vendor.model-a-mantle-output-tokens-1h-standard", 6),
+        # input or output comes directly after the endpoint's mark
+        _group("EUC1-vendor.model-a-mantle-priority-input-tokens-standard", 8),
+        # a cache type in a form not seen is not taken for a known one
+        _group("EUC1-vendor.model-a-mantle-cache-read-input-token-count", 5),
+        # not the endpoint's: not compared and not reported
+        _group("EUC1-vendor.model-a-input-tokens", 5),
+        _group("EUC1-BoxUsage:t3.micro", 24),
     ])])
-    assert mod._billed_sums("2026-01-10", ACCOUNT) == {"model-a": {"input": 1_000, "output": 2_000}}
+    bill = mod._billed_sums("2026-01-10", ACCOUNT)
+    assert bill["models"] == {"vendor.model-a": {"input": 1_000, "output": 0}}
+    assert bill["left_out"] == {"cache": {}, "not_recognised": {
+        "EUC1-vendor.model-a-mantle-cache-read-input-token-count": 5.0,
+        "EUC1-vendor.model-a-mantle-input-tokens-Global": 4.0,
+        "EUC1-vendor.model-a-mantle-output-tokens-1h-standard": 6.0,
+        "EUC1-vendor.model-a-mantle-priority-input-tokens-standard": 8.0,
+        "EUC1-vendor.model-a-mantle-reasoning-tokens-standard": 9.0,
+    }}
+
+
+def test_quantities_are_whole_tokens_and_left_out_ones_rounded_and_in_order(load):
+    mod = load()
+    mod.ce = FakeCE([
+        _page([_group("EUC1-vendor.model-a-mantle-input-tokens-standard", "1.001"),
+               _group("EUC1-vendor.model-b-mantle-cache-read-tokens-standard", "0.1"),
+               _group("EUC1-vendor.model-a-mantle-cache-read-tokens-standard", "0.1")], token="p2"),
+        _page([_group("EUC1-vendor.model-a-mantle-cache-read-tokens-standard", "0.2")]),
+    ])
+    bill = mod._billed_sums("2026-01-10", ACCOUNT)
+    # 1.001 thousand is 1,001 tokens, not the 1,000 a float's floor gives
+    assert bill["models"] == {"vendor.model-a": {"input": 1_001, "output": 0}}
+    # 0.1 + 0.2 as floats is 0.30000000000000004
+    assert list(bill["left_out"]["cache"].items()) == [
+        ("EUC1-vendor.model-a-mantle-cache-read-tokens-standard", 0.3),
+        ("EUC1-vendor.model-b-mantle-cache-read-tokens-standard", 0.1),
+    ]
+
+
+def test_handler_reports_and_logs_what_was_left_out_and_publishes_nothing_for_it(load, caplog):
+    mod = load(floor="1000")
+    mod.ddb = FakeDDB([{"Items": [_ledger("vendor.model-a", 11_000, 22_000)]}])
+    mod.ce = FakeCE([_page(_seven_endings() + [_group("EUC1-vendor.model-a-mantle-reasoning-tokens-standard", 9)])])
+    mod.cw = FakeCW()
+    with caplog.at_level("INFO"):
+        report = mod.handler({}, CONTEXT)
+    # the model called through both routings has a whole billed side: no drift
+    assert report["models"] == {"vendor.model-a": {"metered": 33_000, "billed": 33_000, "drift_pct": 0.0}}
+    assert report["total"] == {"metered": 33_000, "billed": 33_000, "drift_pct": 0.0}
+    assert report["left_out"] == {
+        "cache": {f"EUC1-vendor.model-a-mantle-{e}": float(u) for e, u in sorted(CACHE_ENDINGS.items())},
+        "not_recognised": {"EUC1-vendor.model-a-mantle-reasoning-tokens-standard": 9.0},
+    }
+    # the log line is the report
+    logged = [json.loads(r.getMessage()) for r in caplog.records if r.getMessage().startswith("{")]
+    assert logged == [report]
+    # no metric of its own for what was left out
+    assert sorted({m[0] for m in mod.cw.metrics}) == ["ReconciliationDriftPct", "UnsettledEstimateUSD"]
+
+
+def test_a_ledger_id_with_a_version_suffix_meets_the_bills_model_name(load):
+    mod = load(floor="1000")
+    mod.ddb = FakeDDB([{"Items": [
+        _ledger("vendor.model-a-20250929-v1:0", 600, 0),
+        _ledger("vendor.model-a", 300, 0),
+        # billed under its own name: never moved to a shorter one
+        _ledger("vendor.model-b-v2", 500, 0),
+        # no alias of it is billed: keeps its name, no billed side
+        _ledger("vendor.model-c-20250101-v1:0", 50, 0),
+        # two ids of one billed name, and the name itself not in the ledger
+        _ledger("vendor.model-d-20250101-v1:0", 40, 0),
+        _ledger("vendor.model-d-20250601-v2:0", 60, 0),
+    ]}])
+    mod.ce = FakeCE([_page([
+        _group("EUC1-vendor.model-a-mantle-input-tokens-global-standard", 1),
+        _group("EUC1-vendor.model-b-mantle-input-tokens-standard", 9),
+        _group("EUC1-vendor.model-b-v2-mantle-input-tokens-standard", 0.5),
+        _group("EUC1-vendor.model-d-mantle-input-tokens-standard", 0.1),
+    ])])
+    mod.cw = FakeCW()
+    report = mod.handler({}, CONTEXT)
+    assert report["models"] == {
+        "vendor.model-a": {"metered": 900, "billed": 1000, "drift_pct": 10.0,
+                           "ledger_models": ["vendor.model-a", "vendor.model-a-20250929-v1:0"]},
+        "vendor.model-b": {"metered": 0, "billed": 9000, "drift_pct": 100.0},
+        "vendor.model-b-v2": {"metered": 500, "billed": 500, "drift_pct": 0.0},
+        "vendor.model-c-20250101-v1:0": {"metered": 50, "billed": 0, "drift_pct": None},
+        "vendor.model-d": {"metered": 100, "billed": 100, "drift_pct": 0.0,
+                           "ledger_models": ["vendor.model-d-20250101-v1:0", "vendor.model-d-20250601-v2:0"]},
+    }
+    assert ("ReconciliationDriftPct", "vendor.model-a", 10.0) in mod.cw.metrics
+    assert report["total"] == {"metered": 1550, "billed": 10_600, "drift_pct": 85.38}
+
+
+def test_a_version_number_in_the_name_is_not_peeled_to_meet_another_model(load):
+    # `-4-7` is the model, not a suffix: its tokens must not land on `…-4`.
+    mod = load()
+    metered, joined = mod._metered_under_billed_names(
+        {"vendor.model-opus-4-7": {"input": 5, "output": 1}},
+        {"vendor.model-opus-4": {"input": 9, "output": 9}})
+    assert metered == {"vendor.model-opus-4-7": {"input": 5, "output": 1}}
+    assert joined == {}
