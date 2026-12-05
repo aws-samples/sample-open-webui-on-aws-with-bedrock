@@ -44,6 +44,7 @@ FARGATE_MEMORY=2048
 METERING=off
 METERING_MODE=enforce
 METERING_GSI_PHASE=""
+SELF_SIGNUP=off
 SKIP_CDK_BOOTSTRAP=false
 SKIP_CDK_DEPLOY=false
 ENV_ONLY=false
@@ -82,6 +83,8 @@ Options:
   --metering-mode MODE  Metering decision mode: enforce (default) or observe
   --metering-gsi-phase N
                         Metering upgrade phase: 1 adds only the first console GSI
+  --self-signup        Let people register their own Cognito account (default: off,
+                        an administrator creates each account)
   --yes                Skip confirmation prompts
   --help               Show this help
 
@@ -118,6 +121,7 @@ while [[ $# -gt 0 ]]; do
     --metering)      METERING=on; CLI_SET+=" METERING"; shift;;
     --metering-mode) METERING_MODE="$2"; CLI_SET+=" METERING_MODE"; shift 2;;
     --metering-gsi-phase) METERING_GSI_PHASE="$2"; CLI_SET+=" METERING_GSI_PHASE"; shift 2;;
+    --self-signup)   SELF_SIGNUP=on; CLI_SET+=" SELF_SIGNUP"; shift;;
     --yes)           SKIP_CONFIRM=true; shift;;
     --help)          usage 0;;
     *) err "Unknown option: $1"; usage 1;;
@@ -158,7 +162,12 @@ AWS_REGION="${AWS_REGION:-${BEDROCK_REGION:-us-east-1}}"
 METERING="${METERING:-off}"
 METERING_MODE="${METERING_MODE:-enforce}"
 METERING_GSI_PHASE="${METERING_GSI_PHASE:-}"
+SELF_SIGNUP="${SELF_SIGNUP:-off}"
 
+if [[ "$SELF_SIGNUP" != "on" && "$SELF_SIGNUP" != "off" ]]; then
+  err "SELF_SIGNUP must be 'on' or 'off' (got '$SELF_SIGNUP')."
+  exit 1
+fi
 if [[ "$METERING" != "on" && "$METERING" != "off" ]]; then
   err "METERING must be 'on' or 'off' (got '$METERING')."
   exit 1
@@ -426,6 +435,7 @@ echo -e "  Mode:           ${BOLD}Env update only (no CDK, no build)${NC}"
 else
 echo -e "  Fargate CPU:    ${BOLD}$FARGATE_CPU${NC}"
 echo -e "  Fargate Memory: ${BOLD}${FARGATE_MEMORY} MiB${NC}"
+echo -e "  Self sign-up:   ${BOLD}$SELF_SIGNUP${NC}"
 echo -e "  Skip Bootstrap: ${BOLD}$SKIP_CDK_BOOTSTRAP${NC}"
 echo -e "  Skip CDK:       ${BOLD}$SKIP_CDK_DEPLOY${NC}"
 fi
@@ -559,10 +569,14 @@ if [[ "$SKIP_CDK_DEPLOY" != "true" ]]; then
     [[ -n "$METERING_GSI_PHASE" ]] && info "Metering GSI upgrade phase: $METERING_GSI_PHASE"
   fi
 
+  # Cognito self-registration is always passed explicitly, like metering, so
+  # the deployed pool follows this run's setting and not an earlier one.
+  SIGNUP_CTX=(-c "selfSignUp=${SELF_SIGNUP}")
+
   # ${arr[@]+...} expansion: bash <4.4 treats an empty array as unset under
   # set -u, so a bare "${REFRESH_CTX[@]}" would abort default deploys on macOS.
   CDK_DEFAULT_ACCOUNT="$ACCOUNT_ID" CDK_DEFAULT_REGION="$AWS_REGION" \
-    $CDK deploy --all "${METERING_CTX[@]}" ${REFRESH_CTX[@]+"${REFRESH_CTX[@]}"} "${IMAGE_CTX[@]}" "${SIZE_CTX[@]}" ${CDK_PROFILE_ARGS[@]+"${CDK_PROFILE_ARGS[@]}"} --require-approval "$([ "$SKIP_CONFIRM" = "true" ] && echo never || echo broadening)"
+    $CDK deploy --all "${METERING_CTX[@]}" "${SIGNUP_CTX[@]}" ${REFRESH_CTX[@]+"${REFRESH_CTX[@]}"} "${IMAGE_CTX[@]}" "${SIZE_CTX[@]}" ${CDK_PROFILE_ARGS[@]+"${CDK_PROFILE_ARGS[@]}"} --require-approval "$([ "$SKIP_CONFIRM" = "true" ] && echo never || echo broadening)"
   log "CDK deploy complete"
 fi
 
@@ -800,6 +814,9 @@ QUICK_COMMON=(--region "$AWS_REGION")
 QUICK_TOPOLOGY=(--cpu "$FARGATE_CPU" --memory "$FARGATE_MEMORY")
 if [[ "$METERING" == "on" ]]; then
   QUICK_TOPOLOGY+=(--metering --metering-mode "$METERING_MODE")
+fi
+if [[ "$SELF_SIGNUP" == "on" ]]; then
+  QUICK_TOPOLOGY+=(--self-signup)
 fi
 QUICK_ENV=$(printf '%q ' ./deploy.sh --env-only "${QUICK_COMMON[@]}")
 QUICK_REDEPLOY=$(printf '%q ' ./deploy.sh --skip-bootstrap "${QUICK_COMMON[@]}" "${QUICK_TOPOLOGY[@]}")

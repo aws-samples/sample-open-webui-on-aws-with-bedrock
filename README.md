@@ -114,7 +114,7 @@ For a non-interactive test deployment:
 ./deploy.sh --profile YOUR_PROFILE --region us-east-1 --yes
 ```
 
-After deployment, create/register a test Cognito user, add the initial operator to `admin`, sign in, and validate one non-sensitive request in each non-empty lane. Follow the [deployment guide](docs/AWS_DEPLOYMENT_GUIDE.md) for prerequisites, model probing, custom domains, validation, troubleshooting, retained data, and account/region-bound cleanup.
+After deployment, create the initial operator's Cognito account (self-registration is off unless you deploy with `--self-signup`), add it to `admin`, sign in, and validate one non-sensitive request in each non-empty lane. Follow the [deployment guide](docs/AWS_DEPLOYMENT_GUIDE.md) for prerequisites, model probing, custom domains, validation, troubleshooting, retained data, and account/region-bound cleanup.
 
 ## Stay upstream—do not own a fork
 

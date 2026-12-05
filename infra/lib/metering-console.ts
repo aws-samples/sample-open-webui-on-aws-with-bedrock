@@ -188,7 +188,7 @@ function handler(event) {
       // auth flows (USER_SRP/USER_PASSWORD) — this public client never
       // authenticates outside the hosted redirect, so leaving them off keeps
       // its attack surface to the redirect flow (review L3). The headless
-      // canary/CLI uses its own separate client for direct auth.
+      // canary uses its own separate client (admin flow, gateway-stack.ts).
       oAuth: {
         flows: { authorizationCodeGrant: true },
         scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],

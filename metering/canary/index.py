@@ -78,9 +78,12 @@ def _ensure_user() -> None:
 
 
 def _token() -> str:
-    resp = idp.initiate_auth(
+    # The canary client offers only the admin flow: this call is signed with the
+    # function's role (cognito-idp:AdminInitiateAuth on the pool).
+    resp = idp.admin_initiate_auth(
+        UserPoolId=USER_POOL_ID,
         ClientId=CLIENT_ID,
-        AuthFlow="USER_PASSWORD_AUTH",
+        AuthFlow="ADMIN_USER_PASSWORD_AUTH",
         AuthParameters={"USERNAME": USERNAME, "PASSWORD": _password()},
     )
     return resp["AuthenticationResult"]["AccessToken"]

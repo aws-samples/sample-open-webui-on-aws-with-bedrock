@@ -60,7 +60,7 @@ export class GatewayStack extends cdk.Stack {
    * (GetFunctionConfiguration) for the gateway↔pricing coverage join.
    */
   public meteringInterceptorFn?: lambda.Function;
-  /** Canary app client (USER_PASSWORD_AUTH), only when metering is on. */
+  /** Canary app client (ADMIN_USER_PASSWORD_AUTH only), only when metering is on. */
   public canaryClient?: cognito.UserPoolClient;
 
   constructor(scope: Construct, id: string, props: GatewayStackProps) {
@@ -91,14 +91,27 @@ export class GatewayStack extends cdk.Stack {
     let interceptor: lambda.Function;
     if (props.metering) {
       // Canary app client: the metering canaries authenticate as REAL pool
-      // users via USER_PASSWORD_AUTH (the main app client is SRP+secret,
-      // unusable headlessly). Added to the gateway's AllowedClients below so
-      // canary JWTs pass inbound auth like any user's.
+      // users (the main app client is SRP+secret, unusable headlessly). Added
+      // to the gateway's AllowedClients below so canary JWTs pass inbound auth
+      // like any user's.
+      //
+      // Every client in AllowedClients must be one that only this deployment
+      // can sign in through (infra/test/sign-in-surface.test.ts). This one
+      // offers a single flow, ADMIN_USER_PASSWORD_AUTH: Cognito serves it only
+      // through AdminInitiateAuth, a SigV4 call that needs
+      // cognito-idp:AdminInitiateAuth on this pool, which the canary functions
+      // hold. No public flow (USER_PASSWORD_AUTH, SRP) and no Managed Login
+      // (disableOAuth): the canary never uses a browser.
+      // generateSecret stays false on purpose: it is create-only, so changing
+      // it would replace the client, and the client id is exported to the
+      // metering stack, which blocks that replacement in an existing
+      // deployment.
       this.canaryClient = new cognito.UserPoolClient(this, 'MeteringCanaryClient', {
         userPool: props.userPool,
         userPoolClientName: `${envPrefix}metering-canary`,
         generateSecret: false,
-        authFlows: { userPassword: true },
+        authFlows: { adminUserPassword: true },
+        disableOAuth: true,
         accessTokenValidity: cdk.Duration.minutes(60),
       });
 

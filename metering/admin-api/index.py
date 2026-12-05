@@ -1161,7 +1161,7 @@ def handler(event, context):
             "is_admin": is_admin,
         }
         # Don't disclose which groups confer admin to non-admins — the pool
-        # allows self-signup, so this would be reconnaissance (review L2).
+        # may allow self-signup, so this would be reconnaissance (review L2).
         if is_admin:
             cfg["admin_groups"] = sorted(ADMIN_GROUPS)
         return _resp(200, cfg)

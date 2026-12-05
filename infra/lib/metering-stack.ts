@@ -28,9 +28,10 @@ export interface MeteringStackProps extends cdk.StackProps {
   userPool: cognito.UserPool;
   userPoolClient: cognito.UserPoolClient;
   /**
-   * The gateway stack's canary app client (USER_PASSWORD_AUTH, no secret,
+   * The gateway stack's canary app client (ADMIN_USER_PASSWORD_AUTH only,
    * allow-listed on the gateway). The main app client is SRP+secret and
-   * cannot authenticate headlessly — the canaries MUST use this one.
+   * cannot authenticate headlessly — the canaries MUST use this one, through
+   * AdminInitiateAuth with their own role.
    */
   canaryClient: cognito.UserPoolClient;
   /** Gateway id (dashboard links + canary target). */
@@ -303,7 +304,7 @@ export class MeteringStack extends cdk.Stack {
       gatewayUrlParam.grantRead(fn);
       fn.addToRolePolicy(new iam.PolicyStatement({
         actions: ['cognito-idp:AdminGetUser', 'cognito-idp:AdminCreateUser',
-                  'cognito-idp:AdminSetUserPassword', 'cognito-idp:InitiateAuth'],
+                  'cognito-idp:AdminSetUserPassword', 'cognito-idp:AdminInitiateAuth'],
         resources: [props.userPool.userPoolArn],
       }));
       fn.addToRolePolicy(metricsPolicy);
@@ -579,9 +580,10 @@ export class MeteringStack extends cdk.Stack {
     const authorizer = new apigwv2Authorizers.HttpJwtAuthorizer(
       'CognitoJwt',
       `https://cognito-idp.${cdk.Aws.REGION}.amazonaws.com/${props.userPool.userPoolId}`,
-      // Three app clients: OWUI (real admins hold its tokens), canary/CLI
-      // (headless operators + verification tooling), and the console's PKCE
-      // client. Group membership — not client choice — gates admin routes.
+      // Three app clients: OWUI (real admins hold its tokens), canary
+      // (headless verification tooling that holds cognito-idp:AdminInitiateAuth
+      // on the pool), and the console's PKCE client. Group membership — not
+      // client choice — gates admin routes.
       {
         jwtAudience: [
           props.userPoolClient.userPoolClientId,

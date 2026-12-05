@@ -140,16 +140,38 @@ installations that need the first staged GSI pass use
 `--metering-gsi-phase 1`; follow the metering guide and remove that flag on the
 second pass.
 
-### 4. Review self-registration and groups
+### 4. Review registration and groups
 
-The Cognito pool enables email self-sign-up by default and creates `admin`,
-`user`, `power-users`, and `basic-users` groups. The application permits the
-configured role groups. Decide whether open self-registration is acceptable in
-your test environment and change it before exposing the URL if it is not.
+Self-registration is a deployment setting and is off by default: the Cognito
+pool accepts only accounts an administrator creates, and Managed Login shows no
+sign-up link. The pool creates `admin`, `user`, `power-users`, and
+`basic-users` groups, and the application permits the configured role groups.
 
-For reliable initial administration, register/create the operator and add that
-identity to `admin` before its first application session. Do not rely on
-upstream first-user promotion as the role-management plan.
+To let people register their own account, add `--self-signup` to every full
+deploy (or set `SELF_SIGNUP=on` in `.env`; bare CDK: `-c selfSignUp=on`). A
+full deploy without it closes registration again. `deploy.sh` sets
+`DEFAULT_USER_ROLE=pending` and reads roles from the Cognito groups, so the
+intent is that a registered account has no access until an administrator adds
+it to a permitted group; group membership, not an approval inside the
+application, is what lasts across sign-ins. Verify that behaviour on the Open
+WebUI version you run, and decide whether open registration is acceptable
+before exposing the URL.
+
+The first administrator is made by the operator, not by registering first:
+create the operator's account and add it to `admin` before its first
+application session ([Establish an administrator](#2-establish-an-administrator)).
+Do not rely on upstream first-user promotion as the role-management plan, and
+with `--self-signup` do not expose the URL before that administrator exists.
+
+A deployment made before this setting existed has registration open. Its next
+full deploy closes it unless `--self-signup` is passed; the pool is updated in
+place and confirmed accounts keep working. With metering on, the same deploy
+changes the canary's app client in place (same client id, same canary users) to
+the single sign-in flow the canary functions use; nothing else may sign in
+through that client afterwards. The Gateway stack updates before the Metering
+stack, so a canary run in between can fail once. Sessions issued earlier
+through a client last until their tokens expire; to end one sooner, run
+`aws cognito-idp admin-user-global-sign-out` for the user.
 
 ## Deploy
 
@@ -241,8 +263,21 @@ Do not publish these deployment-specific URLs or identifiers in screenshots.
 
 ### 2. Establish an administrator
 
-The pool supports self-registration. After the operator exists, add it to the
-`admin` Cognito group in the console or with the CLI:
+With self-registration off (the default), create the operator's account in the
+Cognito console or with the CLI. Cognito emails a temporary password that is
+replaced at the first sign-in:
+
+```bash
+aws cognito-idp admin-create-user \
+  --user-pool-id YOUR_USER_POOL_ID \
+  --username operator@example.com \
+  --user-attributes Name=email,Value=operator@example.com Name=email_verified,Value=true \
+  --desired-delivery-mediums EMAIL \
+  --profile YOUR_PROFILE --region us-east-1
+```
+
+Create every other account the same way, or deploy with `--self-signup` and
+let people register. Then add the operator to the `admin` Cognito group:
 
 ```bash
 aws cognito-idp admin-add-user-to-group \
@@ -344,7 +379,10 @@ architecture rather than describing the default as compliant.
 - The Fargate task role has scoped bucket/secret access plus Mantle discovery
   permissions and log permissions.
 - AgentCore Policy and Bedrock Guardrails are not deployed by default.
-- Cognito self-sign-up is enabled; decide whether to keep it.
+- Cognito self-sign-up is off unless the deployment passes `--self-signup`.
+- With metering, the canary app client that the gateway also trusts offers only
+  the administrative password flow: signing in through it takes
+  `cognito-idp:AdminInitiateAuth` on the pool, which the canary functions hold.
 
 ### Data protection and retention
 
@@ -364,7 +402,7 @@ Before any use outside a disposable evaluation environment:
   gateway JWT handling, IAM, network transport, admin API/console, data stores,
   logs, and deployment-script mutations;
 - pin and test an Open WebUI digest you own operationally;
-- disable or govern self-registration;
+- keep self-registration off, or govern it;
 - narrow permissions where the current service authorization surface permits;
 - define backups, restore tests, retention, deletion, and privacy handling;
 - test Bedrock throttling, gateway/interceptor failure, database failover,
@@ -412,7 +450,7 @@ image, gateway, stack, or metering-topology change.
 
 ```bash
 ./deploy.sh --skip-bootstrap --profile YOUR_PROFILE --region us-east-1
-# retain --metering when the deployment uses it
+# retain --metering and --self-signup when the deployment uses them
 ```
 
 With `OPEN_WEBUI_IMAGE` unset, every full deploy re-resolves the latest official

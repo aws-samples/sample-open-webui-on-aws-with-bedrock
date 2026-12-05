@@ -8,6 +8,13 @@ export interface AuthStackProps extends cdk.StackProps {
   callbackUrls?: string[];
   logoutUrls?: string[];
   cognitoDomainPrefix?: string;
+  /**
+   * Whether people may register their own account in the pool (Managed Login
+   * "Sign up" and the SignUp API). Default false: an administrator creates
+   * each account (docs/AWS_DEPLOYMENT_GUIDE.md, "Review registration and
+   * groups"). Set from `-c selfSignUp=on` / `deploy.sh --self-signup`.
+   */
+  selfSignUp?: boolean;
 }
 
 export class AuthStack extends cdk.Stack {
@@ -21,7 +28,7 @@ export class AuthStack extends cdk.Stack {
     // Cognito User Pool
     this.userPool = new cognito.UserPool(this, 'OpenWebUIUserPool', {
       userPoolName: 'open-webui-users',
-      selfSignUpEnabled: true,
+      selfSignUpEnabled: props?.selfSignUp ?? false,
       signInAliases: {
         email: true,
       },

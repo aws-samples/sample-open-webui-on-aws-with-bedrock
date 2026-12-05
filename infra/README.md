@@ -32,7 +32,8 @@ From the repository root:
 ```bash
 cp .env.example .env
 ./deploy.sh --profile YOUR_PROFILE --region us-east-1
-# add --metering only when the optional module is intended
+# add --metering only when the optional module is intended;
+# --self-signup only when people may register their own account
 ```
 
 See the [deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md). Do not present
@@ -55,6 +56,7 @@ contract. Not every CDK context key has a shell flag.
 | `metering` | `off` | `on` creates Metering and switches Gateway/Compute integration. Consumer flag: `--metering`. |
 | `meteringMode` | `enforce` | `observe` logs healthy deny decisions but still writes admission state. Consumer flag: `--metering-mode`. |
 | `meteringGsiPhase` | unset | One-time staged GSI rollout for older metering tables. Consumer flag: `--metering-gsi-phase 1`. |
+| `selfSignUp` | `off` | `on` lets people register their own Cognito account; otherwise an administrator creates each one. Consumer flag: `--self-signup`. |
 | `enableModelRefresh` | `false` | Adds scheduled probe, collapse guard, target refresh, and SNS diff. Consumer `.env`: `ENABLE_MODEL_REFRESH=true`. |
 | `modelRefreshRateHours` | `24` | Refresher cadence when enabled. |
 | `domainName` / `certificateArn` | unset | Custom CloudFront domain/certificate; consumer flags persist them locally. |
@@ -84,6 +86,11 @@ or bare CDK. See the [upgrade runbook](../docs/UPGRADE_RUNBOOK.md).
 - Redis TLS and the Redis WebSocket manager share Socket.IO state across tasks.
 - Cognito group claims drive Open WebUI role/group synchronization.
 - The gateway validates the user's JWT; its execution role invokes Mantle.
+- Every app client the gateway trusts is one only the deployment can sign in
+  through: the application client needs its secret, and the metering canary
+  client offers only `ADMIN_USER_PASSWORD_AUTH` (an IAM-authorized call) with
+  Managed Login off. `test/sign-in-surface.test.ts` holds this on the
+  synthesized templates.
 - Metering wiring is conditional. With `metering=off`, no Metering stack or
   metering runtime assets/environment are synthesized.
 

@@ -287,7 +287,7 @@ until its manifest is cleaned up.
 | DynamoDB read failure | Requests pass within the per-container grace budget; ENFORCE returns 429 after that local budget is exhausted | Permanent fail-open or one account-wide grace count |
 | Reservation/metric/filter failure | Logs/signals and normally preserves chat | Complete accounting for the affected request |
 | Missing price | Admits and settles at $0, records tokens, emits coverage/traffic signals | Free inference or a hard pricing gate |
-| Block canary | Real Cognito auth + real gateway Chat Completions path returns the expected quota 429 | Browser rendering or Responses/Messages blocking UX |
+| Block canary | Real Cognito auth (the canary client's `ADMIN_USER_PASSWORD_AUTH`, signed with the function's role) + real gateway Chat Completions path returns the expected quota 429 | Browser rendering or Responses/Messages blocking UX |
 | Capture canary | Synthetic EventBridge event reaches debit/counter settlement | Open WebUI filter health, real model usage, or estimate matching |
 | Disable seeded filter | Stops new Open WebUI usage events while chat continues | Capture canary failure—the canary bypasses the filter |
 | Nightly reconciliation | Compares D-2 ledger token totals with matching account Cost Explorer usage types above a volume floor | Deployment/project-isolated invoice accuracy |
@@ -316,7 +316,8 @@ After deployment:
 8. test each enabled lane with non-sensitive prompts while inspecting ledger
    rows and reservations.
 
-Keep `--metering` on every full deploy that should retain the integration.
+Keep `--metering` on every full deploy that should retain the integration
+(and `--self-signup` where the deployment uses it).
 Omitting it removes metering wiring from newly synthesized Gateway/Compute
 resources but does not automatically delete an already-existing metering stack.
 

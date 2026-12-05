@@ -40,6 +40,10 @@ const environment = app.node.tryGetContext('environment') as string | undefined;
 // five stacks are unaffected.
 const meteringEnabled = (getConfig('metering') ?? 'off') === 'on';
 
+// Self-registration in the Cognito pool. OFF unless -c selfSignUp=on
+// (deploy.sh --self-signup): an administrator creates each account.
+const selfSignUp = (getConfig('selfSignUp') ?? 'off') === 'on';
+
 let envConfig: EnvironmentConfig | undefined;
 if (environment === 'dev') {
   envConfig = getDevConfig();
@@ -94,6 +98,7 @@ const authStack = new AuthStack(app, `${prefix}Auth`, {
     ? [`${effectiveAppUrl}/auth`]
     : ['https://localhost/auth'],
   cognitoDomainPrefix,
+  selfSignUp,
 });
 
 // Gateway Stack — AgentCore inference gateway fronting bedrock-mantle, trusting
