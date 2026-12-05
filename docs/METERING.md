@@ -61,9 +61,6 @@ Do **not** treat it as:
 ![Optional metering lifecycle showing real-time admission, asynchronous settlement, pricing coverage, estimate recovery, operator controls, and assurance signals.](images/metering-flow-dark.svg#gh-dark-mode-only)
 
 The editable source is [`diagrams/metering-flow.mmd`](diagrams/metering-flow.mmd).
-The picture draws the estimate and the RPM tick as a step after the decision.
-They are the decision: one conditional write, described under
-[What happens before a request](#what-happens-before-a-request).
 This is a mechanism sequence; the canonical system topology remains in the
 [gateway guide](GATEWAY_INTEGRATION_GUIDE.md#canonical-architecture).
 
