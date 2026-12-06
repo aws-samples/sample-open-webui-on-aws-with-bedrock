@@ -14,10 +14,11 @@ per request (docs/METERING.md, "Enforcement contract"):
                             2. read the user's counter and policy (one
                                consistent BatchGetItem)
                             3. admit and reserve in one transaction: the
-                               estimate row, the counter (only while it is
-                               under the hard limit) and the RPM bucket (only
-                               while it is under the rate) are written
-                               together or not at all
+                               request's own estimate row, the counter (only
+                               while it is under the hard limit) and the RPM
+                               bucket (only while it is under the rate) are
+                               written together or not at all; no request is
+                               forwarded on another request's estimate
                             4. not admitted → 429 short-circuit
                             5. else: clamp per-lane max tokens, force
                                stream_options.include_usage (chat lane), inject
@@ -615,8 +616,9 @@ def _rpm_tick(sub: str, minute: str, now: int, rpm_limit: int, limits: bool) -> 
 
 def _admission_tx(est_item: dict, counter: dict, hard: decimal.Decimal, rpm_limit: int,
                   now: int, limits: bool) -> list:
-    """The admission as one transaction, in this order: the estimate row (new
-    only), the counter (plus the estimate) and the RPM bucket (plus one).
+    """The admission as one transaction, in this order: the request's own
+    estimate row (new only), the counter (plus the estimate) and the RPM
+    bucket (plus one).
 
     With limits, the counter is written only if it is still what `counter`
     shows for recorded spend and its open estimates are below the room that
@@ -662,12 +664,6 @@ def _rate_error(rpm_limit: int) -> dict:
     }
 
 
-def _error_code(e: Exception) -> str:
-    resp = getattr(e, "response", None)
-    err = resp.get("Error") if isinstance(resp, dict) else None
-    return str(err.get("Code", "")) if isinstance(err, dict) else ""
-
-
 def _backoff(attempt: int) -> None:
     """The wait after a conflict; none after the last try."""
     if attempt + 1 < ADMIT_ATTEMPTS:
@@ -684,15 +680,15 @@ def _reserve(est_item: dict, counter: dict, hard: decimal.Decimal, rpm_limit: in
     one's write holds only if the counter is still under the hard limit and
     the bucket under the rate. A write that another write to the counter got
     ahead of is tried again on the counter as it now is, ADMIT_ATTEMPTS times
-    in all. A gateway retry of an admitted request (its estimate row exists)
-    is admitted on that estimate: nothing is added to the counter, and the
-    bucket is counted in a step of its own.
+    in all. Every request reserves for itself: the estimate row's key is the
+    request's own (_est_key), so a body sent again, by the caller or by the
+    gateway retrying this function, is one more row and one more estimate on
+    the counter, under the same two conditions.
 
     StoreError: the write failed for a cause that is not one of its own
     conditions. Contended: other writes to the same counter got ahead of
-    every try; nothing was written."""
-    sub = est_item["sub"]["S"]
-    minute = time.strftime("%Y%m%d%H%M", time.gmtime(now))
+    every try, or every try found a row under this request's key; nothing
+    was written."""
     for attempt in range(ADMIT_ATTEMPTS):
         if limits and _over(counter, hard):
             return _quota_error("resets on the 1st")
@@ -719,18 +715,11 @@ def _reserve(est_item: dict, counter: dict, hard: decimal.Decimal, rpm_limit: in
             return _rate_error(rpm_limit)
         if codes[0] != "ConditionalCheckFailed":
             raise StoreError("TransactionCanceled:" + ",".join(codes))
-        # only the estimate row's key failed: a gateway retry, estimate in force
-        try:
-            ddb.update_item(**_rpm_tick(sub, minute, now, rpm_limit, limits))
-        except ddb.exceptions.ConditionalCheckFailedException:
-            return _rate_error(rpm_limit)
-        except Exception as e:  # noqa: BLE001
-            if _error_code(e) == "TransactionConflictException":
-                # another request's admission holds the bucket: wait, try again
-                _backoff(attempt)
-                continue
-            raise StoreError(e.__class__.__name__) from None
-        return None
+        # Only the estimate row's key failed: a row is there under a key made
+        # at random for this request. No request is admitted on a row it did
+        # not write, so this one is tried again like any other try that did
+        # not hold, and is refused after the last.
+        _backoff(attempt)
     raise Contended()
 
 
@@ -743,11 +732,17 @@ def _billing_group(groups: list) -> str:
     return "unassigned"
 
 
-def _est_item(sub: str, groups: list, est_usd: float, model_raw: str, lane: str, body_hash: str, now: int) -> dict:
-    """The OPEN estimate row. Its key is the subject, the body and the minute,
-    so a gateway retry of the same request names the same row."""
-    minute = time.strftime("%Y%m%d%H%M", time.gmtime(now))
-    est_key = hashlib.sha256(f"{sub}#{body_hash}#{minute}".encode()).hexdigest()[:32]
+def _est_key() -> str:
+    """The key of one request's estimate row: 128 random bits, made once per
+    invocation. It is not derived from the request. The gateway's event
+    carries no identifier of the request, so a retry by the gateway cannot be
+    told from the caller sending the same body again, and a key both would
+    share let every repeat be forwarded on the first one's estimate."""
+    return os.urandom(16).hex()
+
+
+def _est_item(sub: str, groups: list, est_usd: float, model_raw: str, lane: str, est_key: str, now: int) -> dict:
+    """The OPEN estimate row of one request, under that request's own key."""
     return {
         "pk": {"S": f"EST#est#{est_key}"},
         "sk": {"S": "EST"},
@@ -854,7 +849,6 @@ def _handle(event):
         return _refuse("output_tokens", req, path, sub)
 
     body_bytes = len(json.dumps(parsed).encode())
-    body_hash = hashlib.sha256(json.dumps(parsed, sort_keys=True).encode()).hexdigest()[:16]
     now = int(time.time())
     window = time.strftime("%Y-%m", time.gmtime(now))
 
@@ -867,7 +861,7 @@ def _handle(event):
         counter = items.get(f"USE#{sub}#{window}", {})
         hard, rpm_limit = _policy(items, sub)
         est_usd = _estimate(parsed, body_bytes, out_tokens)
-        est_item = _est_item(sub, groups, est_usd, str(parsed.get("model", "")), lane, body_hash, now)
+        est_item = _est_item(sub, groups, est_usd, str(parsed.get("model", "")), lane, _est_key(), now)
         # Build what is forwarded before anything is written: a request that
         # cannot be rewritten is refused (outermost handler) and leaves no
         # estimate behind.
@@ -884,7 +878,8 @@ def _handle(event):
             _reserve(est_item, counter, hard, rpm_limit, now, limits=False)
     except Contended:
         # the caller's own requests (or their settlements) kept the counter
-        # busy: not a store failure, so no grace. Refused, nothing written.
+        # busy, or a row stood under this request's key at every try: not a
+        # store failure, so no grace. Refused, nothing written.
         return _refuse("contention", req, path, sub)
     except StoreError as e:  # quota-store degradation: forwarded within the grace budget
         win = int(time.time() // 300)

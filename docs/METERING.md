@@ -46,9 +46,8 @@ Do **not** treat it as:
 - a monthly or daily token-quota engine;
 - enforced group/team quota policy;
 - a zero-overshoot hard limit (a request that fits is admitted whole, so the
-  counter can pass the limit by one request's estimate; a body repeated within
-  the minute is forwarded on its one estimate, so spend can pass it by up to
-  the request rate times a call's cost);
+  counter can pass the limit by one request's estimate, whether the requests
+  differ or one body is sent again and again);
 - mid-stream cutoff;
 - guaranteed capture for every model/API/upstream release;
 - durable billing for direct-to-gateway callers under the default refund mode;
@@ -82,7 +81,7 @@ Default interceptor values are:
 
 | Control | Default | Semantics |
 |---|---:|---|
-| Hard limit | USD 5 per user/month | A request is denied when previously recorded `used_usd + max(est_usd, 0)` is already at or above the limit. The check and the request's own estimate are one write, so of requests that arrive together only those that find room are admitted. For requests with distinct bodies the counter can pass the limit by at most one request's estimate. A body the same user repeats within a UTC minute is forwarded on the one estimate each time, so for that case settled spend can pass the limit by up to the request rate (30 a minute by default) times a call's cost; with the request rate disabled, nothing bounds it within the minute. |
+| Hard limit | USD 5 per user/month | A request is denied when previously recorded `used_usd + max(est_usd, 0)` is already at or above the limit. The check and the request's own estimate are one write, so of requests that arrive together only those that find room are admitted. Every admitted request holds an estimate of its own, a body the same user sends again included, so the counter can pass the limit by at most one request's estimate, with the request rate on or disabled. |
 | Soft limit | USD 4 | The seeded Open WebUI filter can show a throttled warning toast from the user's counter snapshot. |
 | Request rate | 30 requests/minute | Per-user UTC-minute bucket. The bucket is counted only while it is under the rate, in the same write as the estimate: requests that arrive together cannot pass it. |
 | Output clamp | 8,192 tokens | Applied to the lane's output-token field (`max_tokens`; `max_output_tokens` on Responses) before forwarding. An absent or `null` field is set to the clamp and a larger value is lowered to it. A whole number written as `256.0` is forwarded as `256`. A value that is not a positive integer is refused (`output_tokens` below). The estimate is priced at the value that is forwarded. |
@@ -107,8 +106,8 @@ interceptor:
    user and default policies;
 4. estimates input tokens from serialized request bytes and output tokens from
    the clamped request limit, at the current model rates from DynamoDB;
-5. admits and reserves in one DynamoDB transaction: the OPEN estimate (new
-   key only), the counter plus the estimate (only if recorded spend is what
+5. admits and reserves in one DynamoDB transaction: the request's own OPEN
+   estimate (new key only), the counter plus the estimate (only if recorded spend is what
    was read and the open estimates leave room under the hard limit) and the
    RPM bucket plus one (only while it is under the rate). All three are
    written, or none; and
@@ -119,9 +118,9 @@ The decision uses what is **already recorded**: a request that crosses the
 limit is admitted, and the next request sees the updated counter and is
 denied. Requests that arrive together are decided one after another by the
 store, so those that find no room, or no place in the minute's bucket, get the
-429. For requests with distinct bodies the overshoot is at most one request's
-estimate; for a body repeated within the minute it is given below. The
-estimate is conservative bookkeeping, not provider tokenization.
+429. The overshoot is at most one request's estimate, for distinct bodies and
+for one body sent again alike (below). The estimate is conservative
+bookkeeping, not provider tokenization.
 
 When another write to the same counter (another admission, a settlement, the
 sweeper) gets in between, the transaction is tried again on the counter as it
@@ -138,21 +137,39 @@ random wait (a stamp still refused is left to that user's next settlement), a
 settlement fails its invocation so that Lambda sends the event again, and the
 sweeper leaves the estimate OPEN for its next run.
 
-The estimate is keyed by subject, body and UTC minute. A request with the same
-three is taken for a gateway retry of the one already admitted and names the
-same estimate: nothing is added to the counter, the bucket is counted in a
-step of its own, and the request is forwarded, unless the counter is by then
-at the limit or the bucket full. A user who sends the same body again within
-the minute is counted the same way: one estimate, one more in the bucket, and
-each call's actual usage settled when it is reported. Each repeat is forwarded
-on the one estimate, so for a repeated body spend can pass the hard limit by
-up to the request rate (30 a minute by default) times a call's cost, not by
-one estimate; with the request rate disabled, nothing bounds it within the
-minute.
+Each admission reserves for itself. The estimate row's key is made at random
+for the request (128 bits, once per invocation of the function) and is not
+derived from the request, so no request is forwarded on another's estimate. A
+user who sends the same body again, in the same minute or after the first
+call has settled, is admitted like any other request: a row of their own, one
+more estimate on the counter and one more in the bucket, or the 429 when the
+counter is at the limit or the bucket full. The bound for a repeated body is
+therefore the bound for distinct bodies, one request's estimate over the hard
+limit, and it does not depend on the request rate: it holds with `rpm_limit`
+at 0.
+
+The gateway may run the interceptor a second time for one request (AWS asks
+that an interceptor be idempotent because the gateway "may retry on
+failures"), and the event it sends carries no identifier of the request, so a
+retry cannot be told from the caller sending the same body again. A retry
+therefore reserves again, under the same conditions: it is refused if the
+first run's estimate brought the counter to the limit or filled the bucket,
+and otherwise leaves a second OPEN estimate for one model call. That call's
+usage event closes the oldest OPEN estimate of the user and model; the other
+is closed by the first sweeper run after it is 15 minutes old, unless a later
+usage event of that user and model has closed it first. While that user's calls on the model
+keep settling inside that time, each closes the oldest estimate, and one
+estimate more than the calls in flight stays on the counter, as for
+[a turn with tool calls](#settlement). With `refund` (what the stack
+deploys) the sweeper takes it off the counter and nothing is charged for it.
+In `settle` mode it is debited at the estimate, like
+[any estimate with no usage event](#orphaned-estimates-and-direct-callers):
+a gateway retry then costs the user one estimate in addition to the call's
+usage.
 
 The admission path makes two DynamoDB calls for an admitted request (the read
-and the transaction), three for a gateway retry, and one more for each further
-try. In OBSERVE mode a request that ENFORCE would refuse at the write is
+and the transaction), a repeat and a gateway retry included, and one more for
+each further try. In OBSERVE mode a request that ENFORCE would refuse at the write is
 written with a second transaction. The price rows are a third read once per model and container every five
 minutes. A transactional write costs twice the write units of a plain one, and
 a strongly consistent read twice the read units.
@@ -179,7 +196,7 @@ field of the interceptor's decision log line.
 |---|---|---|
 | `quota` | Recorded spend is at or above the hard limit | 429 `quota_exceeded` |
 | `rate` | The minute's requests are at or above the RPM limit | 429 `rate_limit_exceeded`, `Retry-After: 60` |
-| `contention` | Other writes to the user's counter got ahead of every try of the admission (many requests of one user at once) | 429 `too_many_concurrent_requests`, `Retry-After: 1` |
+| `contention` | Other writes to the user's counter got ahead of every try of the admission (many requests of one user at once), or a row already stood under the request's estimate key at every try | 429 `too_many_concurrent_requests`, `Retry-After: 1` |
 | `no_token` | The request reaches the interceptor without a bearer token | 401 `subject_not_verified` |
 | `token_unverified` | The token's signature, key ID, algorithm, or expiry does not verify against the pool's keys | 401 `subject_not_verified` |
 | `no_subject` | The token verifies and has no `sub` claim | 401 `subject_not_verified` |
@@ -1326,9 +1343,12 @@ stack does not delete the metering table (above).
 ## Known limits
 
 - Per-user USD/RPM policy only; no enforced token or group quota.
-- Next-request enforcement: for distinct bodies the counter can pass the hard
-  limit by one request's estimate; for a body repeated within the minute,
-  spend can pass it by up to the request rate times a call's cost.
+- Next-request enforcement: the counter can pass the hard limit by one
+  request's estimate. Every admitted request reserves its own, a repeated
+  body included.
+- A gateway retry of the interceptor cannot be told from a repeated request,
+  so it leaves a second estimate, carried until the sweeper closes one
+  ([how long](#what-happens-before-a-request)): refunded by default, debited in `settle` mode.
 - Input estimate uses serialized bytes rather than provider tokenization.
 - All-lane persisted usage is not guaranteed by the interceptor.
 - Direct gateway traffic normally refunds after 15 minutes.
