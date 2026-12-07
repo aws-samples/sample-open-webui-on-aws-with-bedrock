@@ -14,6 +14,8 @@ The names come from config/app-settings.json, which the Compute stack reads
 too. Each line of the .env file is one of:
 
   an operator setting    passed on (`operatorSettings`).
+                         One left out gets the stack's default where the
+                         file has one (`operatorDefaults`).
   set by the stack       the stack's value stands. The same value in .env is
                          fine; a different one STOPS the deploy, because it
                          would otherwise be dropped without a word. Change the

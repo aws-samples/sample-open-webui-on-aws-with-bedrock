@@ -17,7 +17,7 @@ import * as acm from 'aws-cdk-lib/aws-certificatemanager';
 import * as path from 'path';
 import { Construct } from 'constructs';
 import { Asset } from 'aws-cdk-lib/aws-s3-assets';
-import { IMAGE_BY_DIGEST, checkedAppEnv } from './app-settings';
+import { IMAGE_BY_DIGEST, checkedAppEnv, operatorDefaultsFor } from './app-settings';
 import { appEdge } from './app-edge';
 import { alarmNamePrefix } from './alarm-notification';
 
@@ -627,8 +627,15 @@ export class ComputeStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'ServiceName', { value: this.fargateService.serviceName });
   }
 
-  /** The stack's own environment plus the operator's checked settings. */
+  /**
+   * The stack's own environment, the operator's checked settings, then the
+   * default of each operator setting that has one and was not given
+   * or was given empty (DEFAULT_USER_ROLE=pending). The defaults come last,
+   * so a deployment whose `appEnv` already names them keeps its task
+   * definition as it was.
+   */
   private withAppEnv(appEnv: unknown, stackEnvironment: Record<string, string>): Record<string, string> {
-    return { ...stackEnvironment, ...checkedAppEnv(appEnv, stackEnvironment) };
+    const operator = checkedAppEnv(appEnv, stackEnvironment);
+    return { ...stackEnvironment, ...operator, ...operatorDefaultsFor(operator) };
   }
 }

@@ -14,6 +14,9 @@
     "DEFAULT_MODELS",
     "HF_HUB_OFFLINE"
   ],
+  "operatorDefaults": {
+    "DEFAULT_USER_ROLE": "pending"
+  },
   "setByStack": {
     "PORT": "8080",
     "STORAGE_PROVIDER": "s3",

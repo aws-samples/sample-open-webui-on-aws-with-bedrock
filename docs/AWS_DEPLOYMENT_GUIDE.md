@@ -287,13 +287,57 @@ sign-up link. The pool creates `admin`, `user`, `power-users`, and
 
 To let people register their own account, add `--self-signup` to every full
 deploy (or set `SELF_SIGNUP=on` in `.env`; bare CDK: `-c selfSignUp=on`). A
-deploy without it closes registration again. `deploy.sh` sets
-`DEFAULT_USER_ROLE=pending` and reads roles from the Cognito groups, so the
-intent is that a registered account has no access until an administrator adds
-it to a permitted group; group membership, not an approval inside the
-application, is what lasts across sign-ins. Verify that behaviour on the Open
-WebUI version you run, and decide whether open registration is acceptable
-before exposing the URL.
+deploy without it closes registration again.
+
+The Compute stack sets `DEFAULT_USER_ROLE=pending` in the task definition
+(`operatorDefaults` in [`config/app-settings.json`](../config/app-settings.json))
+unless `.env` or `appEnv` gives that setting a value of its own (an empty one
+does not count), and it reads roles
+from the Cognito groups. The intent is that a registered account has no access
+until an administrator adds it to a permitted group. What Open WebUI does with
+these settings, read in its source at v0.11.3 and v0.13.5 (`config.py`,
+`models/config.py`, `utils/oauth.py`, `utils/auth.py`):
+
+- **The default role is a stored setting.** The application copies
+  `DEFAULT_USER_ROLE` into its database the first time it starts on a database
+  that holds no value for it. From then on it uses the stored value, which an
+  administrator can change in the application's admin settings (the default
+  user role); a later change of the task's value does not replace it. The
+  stack's `pending` therefore decides a new deployment. On an existing one,
+  read the setting in the application.
+- **In no group:** an account's first sign-in creates it with the default
+  role. With `pending` it reaches only the "pending" page. The exception is
+  the first account of a new deployment, which the application makes an
+  administrator whatever its groups (see below).
+- **In a permitted group:** the role is set from the groups at every sign-in
+  (`admin` for an administrator group, `user` for the others), over any role
+  given inside the application.
+- **In groups of which none is permitted:** sign-in is refused. That is the
+  case of an account that signs in through an identity provider
+  (`appClientIdentityProviders`, below): Cognito's documentation says it adds
+  each such account to a group it creates for the provider, named
+  `<user pool ID>_<provider name>`, so outside the permitted groups the
+  account is refused at sign-in, not given the default role.
+- **Taken out of every group:** an account that already exists keeps the role
+  it has at its next sign-in.
+
+**Taking access away needs two steps**, because the application checks each
+request against its own session token and the role in its database, and does
+not ask Cognito again. The token is valid for `JWT_EXPIRES_IN`, four weeks by
+default in Open WebUI (a stored setting like the default role); the sample
+does not set it.
+
+1. In Cognito, disable the user or remove it from the permitted groups. This
+   stops a later sign-in from giving the role back. It does not end a session
+   that is open: that one goes on with the role the account has until its
+   token expires.
+2. In the application, set the account's role to `pending` or delete the
+   account. This ends its access at once, open sessions included. Alone it
+   does not last: while the account is in a permitted group, its next sign-in
+   sets the role from the groups again.
+
+Verify that behaviour on the Open WebUI version you run, and decide whether
+open registration is acceptable before exposing the URL.
 
 The first administrator is made by the operator, not by registering first:
 create the operator's account and add it to `admin` before its first
