@@ -321,7 +321,8 @@ IAM grant is needed.
 - `DELETE /pricing/{model}` — unchanged.
 - `POST /pricing/alias` — **new**, binds a Price List name to a model id, audited.
 - `DELETE /pricing/alias/{name}` — **new**.
-- `POST /pricing/refresh` — unchanged; returns model/unmatched counts and version.
+- `POST /pricing/refresh` — starts the refresher asynchronously and answers 202 with the
+  generation in force; the counts and version of the run are read from `GET /pricing` (`meta`).
 
 ## 8. Infrastructure
 

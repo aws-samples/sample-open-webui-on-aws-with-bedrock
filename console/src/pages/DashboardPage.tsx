@@ -48,7 +48,16 @@ export default function DashboardPage() {
   const firing = (alarms.data?.alarms ?? []).filter((a) => a.state === 'ALARM');
 
   const spendSeries = useMemo(() => toSeries(metrics.data, 'spend_usd'), [metrics.data]);
-  const denySeries = useMemo(() => toSeries(metrics.data, 'denies'), [metrics.data]);
+  const denySeries = useMemo(
+    () =>
+      (metrics.data?.breakdowns?.denies ?? []).map((d) => ({
+        title: denyTitle(d.mode, d.reason),
+        type: 'line' as const,
+        data: d.points.map(([t, v]) => ({ x: new Date(t * 1000), y: v })),
+        valueFormatter: (v: number) => `${v}`,
+      })),
+    [metrics.data],
+  );
 
   return (
     <ContentLayout
@@ -148,19 +157,24 @@ export default function DashboardPage() {
               i18nStrings={chartI18n}
             />
           </Container>
-          <Container header={<Header>Quota denies (429s)</Header>}>
+          <Container
+            header={
+              <Header description="Limit decisions (quota, rate, contention) and requests that could not be metered, by reason. ENFORCE refused them; OBSERVE forwarded them. Frequent contention: one user sends more at once than the admission's retries absorb.">
+                Requests refused, or that would have been
+              </Header>
+            }
+          >
             <LineChart
-              series={denySeries.length ? [{ title: 'Denies', type: 'line', data: denySeries, valueFormatter: (v) => `${v}` }] : []}
+              series={denySeries}
               xScaleType="time"
               height={220}
               hideFilter
-              hideLegend
               xTitle=""
               yTitle="count"
-              loadingText="Loading denies"
+              loadingText="Loading refusals"
               statusType={metrics.loading ? 'loading' : metrics.error ? 'error' : 'finished'}
               errorText={metrics.error?.message}
-              empty={<ChartEmpty text="No denies in this range — nobody hit a limit" />}
+              empty={<ChartEmpty text="None in this range: no request was over a limit, and none went unmetered" />}
               i18nStrings={chartI18n}
             />
           </Container>
@@ -195,7 +209,7 @@ export default function DashboardPage() {
                   ),
                 },
                 { id: 'spend', header: 'Spend', cell: (u: UserRow) => <Box textAlign="right">{usd(u.total_usd)}</Box>, width: 110 },
-                { id: 'limit', header: 'Limit', cell: (u: UserRow) => <Box textAlign="right">{usd(u.hard_limit_usd)}</Box>, width: 100 },
+                { id: 'limit', header: 'Limit', cell: (u: UserRow) => <Box textAlign="right">{u.hard_limit_usd === 0 ? 'No limit' : usd(u.hard_limit_usd)}</Box>, width: 100 },
                 { id: 'status', header: 'Status', cell: (u: UserRow) => <QuotaStatus pct={u.pct_of_limit} />, width: 140 },
               ]}
               empty={
@@ -255,6 +269,15 @@ function ChartEmpty(props: { text: string }) {
       {props.text}
     </Box>
   );
+}
+
+// The three decisions on a limit. Any other reason, one the interceptor gains
+// later included, is a request that could not be metered.
+const LIMIT_REASONS = new Set(['quota', 'rate', 'contention']);
+
+function denyTitle(mode: string, reason: string): string {
+  const kind = LIMIT_REASONS.has(reason) ? 'limit' : 'not metered';
+  return `${reason} (${kind}, ${mode === 'ENFORCE' ? 'refused' : mode === 'OBSERVE' ? 'observed' : mode})`;
 }
 
 function toSeries(m: MetricsResponse | null, key: string): { x: Date; y: number }[] {

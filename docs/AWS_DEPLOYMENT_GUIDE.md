@@ -105,14 +105,29 @@ cd sample-open-webui-on-aws-with-bedrock
 cp .env.example .env
 ```
 
-`.env` is ignored deployment/application state. Never commit it. Secrets are
-stored in Secrets Manager rather than in `.env`.
+`.env` is ignored local input. Never commit it. Secrets are stored in Secrets
+Manager rather than in `.env`. The script reads the file and does not write to
+it. Of the application settings in it, the task definition carries the names
+listed under `operatorSettings` in
+[`config/app-settings.json`](../config/app-settings.json); the stacks set the
+application's address and the sign-in, database, cache and storage settings
+themselves. The script stops, and names the line, when `.env` gives one of the
+stacks' fixed settings (`setByStack` in that file) another value, has a line
+with a credential's name (a provider API key belongs in the application's
+connection settings: Admin Panel → Settings → Connections), or holds a URL
+with credentials in it. Every other line it does not pass on is named in its
+output and the deploy goes on: an address or id the stacks take from their own
+resources (`derivedByStack`: `WEBUI_URL`, `OAUTH_CLIENT_ID`, …) or a name it
+does not know. A `.env` written by an earlier version of the script holds such
+derived lines; they can stay or be removed. `--env-file` naming a file that
+does not exist stops the deploy.
 
 ### 2. Select the upstream image behavior
 
-Leave `OPEN_WEBUI_IMAGE` unset to have each full deploy discover the latest
-official release and normally resolve it to an immutable multi-architecture
-digest. To control upgrades, set a validated release tag or digest:
+There is no default image. The first deploy names one, the script keeps its
+immutable multi-architecture digest in the ignored `infra/deploy.config.json`,
+and every later deploy runs that digest until you name another. Name it in
+`.env`, or with `--image`:
 
 ```bash
 OPEN_WEBUI_IMAGE=ghcr.io/open-webui/open-webui:vX.Y.Z
@@ -120,17 +135,26 @@ OPEN_WEBUI_IMAGE=ghcr.io/open-webui/open-webui:vX.Y.Z
 OPEN_WEBUI_IMAGE=ghcr.io/open-webui/open-webui@sha256:YOUR_RECORDED_DIGEST
 ```
 
+or take the newest official release with `./deploy.sh --image-latest`. A tag
+left in `.env` is resolved again at each deploy; remove the line or write the
+digest to hold the version. `--image` or `--image-latest` beside an
+`OPEN_WEBUI_IMAGE` line in `.env` is refused: the line would undo the flag on
+the next deploy.
+
 Do not use `:latest`; upstream uses it for its main-branch build rather than a
-release. A tag can remain unresolved if registry access fails, and a custom
-registry override has different provenance. Read the
+release. The deploy stops when a tag cannot be resolved to a digest (registry
+access fails, or the reference is in another registry): give the digest
+itself. A custom registry has different provenance. Read the
 [upgrade runbook](UPGRADE_RUNBOOK.md) before pinning or changing a version.
 
 ### 3. Decide optional features
 
-- **Consumption governance:** add `--metering` to every full deploy that should
+- **Consumption governance:** add `--metering` to every deploy that should
   wire the module.
 - **Scheduled model refresh:** set `ENABLE_MODEL_REFRESH=true` in `.env` and,
-  optionally, `MODEL_REFRESH_RATE_HOURS=24`.
+  optionally, `MODEL_REFRESH_RATE_HOURS=24`. With `--metering`, read
+  [the model list with the scheduled refresher](METERING.md#the-model-list-with-the-scheduled-refresher)
+  before the first deployment that has both, and after an upgrade.
 - **Custom domain:** pass `--domain` and an ACM certificate ARN from
   `us-east-1` with `--cert-arn`. DNS remains your responsibility.
 - **Task sizing:** use `--cpu` and `--memory` or their `.env` values.
@@ -140,23 +164,199 @@ installations that need the first staged GSI pass use
 `--metering-gsi-phase 1`; follow the metering guide and remove that flag on the
 second pass.
 
-### 4. Review self-registration and groups
+### Web ACL (AWS WAF)
 
-The Cognito pool enables email self-sign-up by default and creates `admin`,
-`user`, `power-users`, and `basic-users` groups. The application permits the
-configured role groups. Decide whether open self-registration is acceptable in
-your test environment and change it before exposing the URL if it is not.
+The application's distribution has no web ACL by default. To add one, pass
+`--waf` on every full deploy (or set `WAF=on` in `.env`; bare CDK:
+`-c waf=on`). A deploy without it takes the web ACL off again and deletes it.
 
-For reliable initial administration, register/create the operator and add that
-identity to `admin` before its first application session. Do not rely on
-upstream first-user promotion as the role-management plan.
+The web ACL allows by default and has three rules:
+
+| Rule | What it blocks |
+|---|---|
+| `AWSManagedRulesAmazonIpReputationList` | Addresses on Amazon's reputation lists |
+| `AWSManagedRulesKnownBadInputsRuleSet` | Request patterns of known exploits (Log4j, Java deserialization and the like) |
+| `RateLimitByAddress` | An address that makes more than 3,000 requests in five minutes, until its rate falls |
+
+Know these before you turn it on:
+
+- **Cost.** At AWS WAF's list price when this was written: USD 5 a month for
+  the web ACL, USD 1 a month for each of the three rules, and USD 0.60 per
+  million requests the distribution receives; USD 8 a month before requests.
+  Check [AWS WAF pricing](https://aws.amazon.com/waf/pricing/).
+- **Region.** A web ACL for CloudFront exists only in `us-east-1`, so `--waf`
+  works where the deployment is in `us-east-1`; elsewhere synthesis refuses.
+  There, or to use a web ACL your organization already runs, create it in
+  `us-east-1` and give its ARN as `webAclArn` (CDK context, or
+  `infra/deploy.config.json`) without `--waf`. In the file, a deployment
+  made with `--environment` reads `devWebAclArn` or `prodWebAclArn`, not
+  the plain key. The script's summary line shows `--waf` only, so it says
+  `off` for such a deployment.
+- **People behind one address.** The rate limit counts by source address. An
+  office or VPN whose users share one address can reach 3,000 requests in
+  five minutes; everyone behind it then gets HTTP 403 until the rate falls.
+  The limit is `WAF_RATE_LIMIT` in `infra/lib/app-edge.ts`.
+- **Prompts about exploits.** The known-bad-inputs group inspects the start
+  of the request body. A chat message that quotes an exploit string can be
+  blocked with HTTP 403.
+- The common rule set (`AWSManagedRulesCommonRuleSet`) is left out on
+  purpose: it blocks request bodies over 8 KB and bodies that look like
+  script, which long prompts, uploads and pasted code are.
+
+Blocked and allowed counts are CloudWatch metrics of the web ACL (`AWS/WAFV2`,
+Region `Global`); sampled requests are in the AWS WAF console.
+
+### A function of your own in front of the application (Lambda@Edge)
+
+The application's distribution runs no function by default. If you already
+have a Lambda@Edge function that must see every request before the
+application does (an organization's own sign-in or address check, for
+example), give the ARN of one of its numbered versions as
+`edgeViewerRequestArn` (CDK context, or `infra/deploy.config.json`; a
+deployment made with `--environment` reads `devEdgeViewerRequestArn` or
+`prodEdgeViewerRequestArn`). The distribution then runs that version on every
+viewer request of its default behavior, without the request body. The function,
+its execution role and its published version are yours: create them in
+`us-east-1` before the deploy, with a role that `edgelambda.amazonaws.com` and
+`lambda.amazonaws.com` can assume. The sample creates no function, role or
+permission for it, and synthesis refuses `$LATEST`, an alias, another Region
+or an empty value, because CloudFront takes a numbered version in `us-east-1`
+only. The identity that deploys needs, on that function, what CloudFront asks
+for when it attaches one (`lambda:GetFunction` and `lambda:EnableReplication*`,
+and `iam:CreateServiceLinkedRole` the first time an account uses Lambda@Edge).
+With the setting, every request from outside goes to your function first,
+and what it answers is what the caller gets: a health or smoke check from
+outside (`/health` included) sees the function's answer unless the function
+lets the request through, and the alarms in this guide keep watching the load
+balancer's targets behind it. To run a new version of the function,
+change the ARN and deploy again; removing the setting removes the function
+from the distribution.
+
+### Data layer: backups and failover
+
+Three settings of the Data stack. None has a `deploy.sh` flag: give each as
+a key of `infra/deploy.config.json`, which `deploy.sh` and a bare
+`cdk deploy` both read, or, with bare CDK, as context
+(`-c auroraBackupRetentionDays=14`). In the file, a deployment made with `--environment` reads its own key
+(`devAuroraBackupRetentionDays`, `prodRedisFailover`, …), not the plain one.
+A value a setting does not take stops the synthesis.
+
+| Setting | Default | Values | What it does |
+|---|---|---|---|
+| `auroraBackupRetentionDays` | `7` | `1` to `35` | Days Aurora keeps its automated backups: how far back a point-in-time restore can reach. |
+| `redisSnapshotRetentionDays` | `1` | `0` to `35` | Days ElastiCache keeps each daily snapshot of the Redis node. `0` takes no snapshot. |
+| `redisFailover` | `off` | `on`, `off` | `on` adds a second Redis node in another Availability Zone and lets ElastiCache promote it when the first fails. |
+
+Know these before you change them:
+
+- **Cost.** Aurora does not charge for backup storage up to the size of the
+  cluster volume; what the retention period holds beyond that is billed per
+  GB-month, so a longer period costs more on a database that changes a lot
+  (CloudWatch metric `TotalBackupStorageBilled`; see
+  [Aurora backup storage](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-storage-backup.html)).
+  ElastiCache stores one snapshot for each cache without charge and bills
+  the rest per GiB-month. `redisFailover=on` runs two nodes instead of one:
+  it doubles what the cache costs.
+- **A snapshot is taken on the node that serves the application.** With one
+  node there is no replica to take it from, and the copy needs memory and
+  CPU of a `cache.t3.micro` while it runs (see
+  [Snapshot and restore](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/backups.html)).
+  ElastiCache chooses the daily window. If the cache slows down during it,
+  set `redisSnapshotRetentionDays` to `0`.
+- **What a Redis snapshot is for.** Redis holds state the application's
+  tasks share (WebSocket sessions among it), not chats or files. A snapshot is restored
+  into a new cache, never into the running one; the stack does not do that
+  for you.
+- **In place.** All three change an existing deployment without replacing
+  the cluster or the replication group. CloudFormation documents the Redis
+  properties they set as updated without interruption. For the cluster's
+  retention period its reference says "some interruptions" and the Aurora
+  guide says an outage doesn't occur during this change
+  ([Modifying an Aurora DB cluster](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Modifying.html)).
+  A redeploy of a deployment made before these settings existed moves
+  Aurora from 1 day to 7 and turns the daily Redis snapshot on. Going from
+  `redisFailover=on` back to `off` removes the second node; that update has
+  not been tried on a running group.
+
+### 4. Review registration and groups
+
+Self-registration is a deployment setting and is off by default: the Cognito
+pool accepts only accounts an administrator creates, and Managed Login shows no
+sign-up link. The pool creates `admin`, `user`, `power-users`, and
+`basic-users` groups, and the application permits the configured role groups.
+
+To let people register their own account, add `--self-signup` to every full
+deploy (or set `SELF_SIGNUP=on` in `.env`; bare CDK: `-c selfSignUp=on`). A
+deploy without it closes registration again. `deploy.sh` sets
+`DEFAULT_USER_ROLE=pending` and reads roles from the Cognito groups, so the
+intent is that a registered account has no access until an administrator adds
+it to a permitted group; group membership, not an approval inside the
+application, is what lasts across sign-ins. Verify that behaviour on the Open
+WebUI version you run, and decide whether open registration is acceptable
+before exposing the URL.
+
+The first administrator is made by the operator, not by registering first:
+create the operator's account and add it to `admin` before its first
+application session ([Establish an administrator](#2-establish-an-administrator)).
+Do not rely on upstream first-user promotion as the role-management plan, and
+with `--self-signup` do not expose the URL before that administrator exists.
+
+People sign in to the application through one app client of the pool,
+`open-webui-app`, and by default that client offers the pool's own directory
+alone: an e-mail address and a password. Where the pool has an identity
+provider of your organization (OIDC, SAML or social), the setting
+`appClientIdentityProviders` names the providers that client offers: a JSON
+list of names, in which `COGNITO` is the pool's own directory and any other
+name is the provider's name in the pool, for example
+`["COGNITO","MyProvider"]`. The sample creates no provider: make it in the
+pool first (Cognito console, or your own template), because a name that is
+not in the pool fails the Auth stack's update. A new deployment has no pool
+yet, so its first deploy goes without the setting. Name every provider the
+client should keep: CloudFormation writes the whole list whenever a deploy
+changes the client, so one that was enabled on the client by hand and is not
+in the list is removed, and sign-in through it stops. The setting has no
+`deploy.sh` flag: give it as a key of `infra/deploy.config.json`
+(`devAppClientIdentityProviders`, `prodAppClientIdentityProviders` for a
+deployment made with `--environment`) or, with bare CDK, as context
+(`-c appClientIdentityProviders='["COGNITO","MyProvider"]'`). A value that is
+not a list of distinct names stops the synthesis. Know these before you set
+it:
+
+- **Accounts.** Whoever the provider authenticates gets an account in the
+  pool at their first sign-in, with self-registration off too: "an
+  administrator creates each account" then holds for the pool's own directory
+  only. Such an account is in none of the role groups, so it has no access to
+  the application until an administrator adds it to one.
+- **E-mail.** The pool requires an e-mail address and the application names
+  people by it, so the provider must map one (the provider's attribute
+  mapping, in the pool). The application joins accounts that have the same
+  address: use a provider whose addresses you trust.
+- **Without `COGNITO` in the list**, Managed Login for the application offers
+  the provider only, and an account of the pool's own directory, the first
+  administrator's included, no longer signs in to the application: put an
+  account that comes through the provider into `admin` first. The metering
+  console has an app client of its own, which this setting does not change
+  and which offers the pool's own directory alone.
+
+A deployment made before this setting existed has registration open. Its next
+deploy closes it unless `--self-signup` is passed; the pool is updated in
+place and confirmed accounts keep working. With metering on, the same deploy
+changes the canary's app client in place (same client id, same canary users) to
+the single sign-in flow the canary functions use; nothing else may sign in
+through that client afterwards. The Gateway stack updates before the Metering
+stack, so a canary run in between can fail once. Sessions issued earlier
+through a client last until their tokens expire. An operator can run
+`aws cognito-idp admin-user-global-sign-out` for the user: it ends the refresh
+of that user's sessions. An access token already issued is still accepted
+until it expires (the canary client's lasts 60 minutes).
 
 ## Deploy
 
 ### Interactive
 
 ```bash
-./deploy.sh
+./deploy.sh --image-latest   # the first deploy names the image (step 2)
+./deploy.sh                  # later deploys keep the pinned image
 ```
 
 ### Non-interactive
@@ -168,6 +368,8 @@ upstream first-user promotion as the role-management plan.
   --yes
 ```
 
+Add `--image-latest` or `--image` on the first deploy, as above.
+
 For the opt-in module:
 
 ```bash
@@ -177,28 +379,70 @@ For the opt-in module:
   --yes
 ```
 
-Use `--skip-bootstrap` only after the account/region is bootstrapped. Use
-`--env-only` only after a full deployment exists; it updates task environment
-state and restarts the ECS service without synthesizing/deploying CDK.
+Use `--skip-bootstrap` only after the account/region is bootstrapped.
+`--environment dev` (or `prod`) deploys the `OpenWebUI-Dev-*`
+(`OpenWebUI-Prod-*`) stacks, whose resources carry the environment's name, so
+that two deployments can share an account and region.
 
 ### What the script does
 
 The supported script:
 
 1. validates local tools, AWS credentials, account, and configuration;
-2. installs CDK dependencies and optionally builds the metering console;
-3. vendors current SDK dependencies required by provisioner/refresher assets;
-4. bootstraps the target account/region unless skipped;
-5. resolves the selected Open WebUI image reference;
-6. runs `cdk deploy --all` with the selected feature/sizing contexts;
-7. reads stack outputs and writes non-secret local `.env` state;
-8. synchronizes the Cognito app-client secret into Secrets Manager;
-9. reconciles final Cognito callback/logout URLs; and
-10. registers/updates the ECS task definition with application environment
-    values and waits for the service deployment.
+2. checks the application settings in `.env` and keeps them in
+   `infra/deploy.config.json`;
+3. bootstraps the target account/region unless skipped;
+4. installs CDK dependencies and optionally builds the metering console;
+5. vendors the SDK packages the provisioner/refresher assets need, from each
+   directory's `requirements.txt` (exact versions with hashes), and again
+   whenever that file has changed since the last run;
+6. pins the Open WebUI image to a digest and keeps it in
+   `infra/deploy.config.json`;
+7. finds the application's address (below); and
+8. runs `cdk deploy --all` with the selected feature/sizing contexts and
+   prints the stacks' outputs from the file `cdk deploy` wrote.
 
-A bare `npx cdk deploy --all` does not reproduce all of those steps and is a
-maintainer primitive, not an equivalent consumer deployment path.
+The script ends there. It makes no call to AWS after `cdk deploy`: the task
+definition, the app client and the service are what CloudFormation deployed.
+
+**The application's address.** The app client's callback must name the
+address people use, and the Auth stack deploys before the distribution exists,
+so the address is an input to the deploy:
+
+- With a custom domain (`--domain`), the domain is the address: one
+  `cdk deploy`.
+- Without one, the address is the distribution's own name. The script reads
+  it once from the Compute stack of an existing deployment and keeps it in
+  `infra/deploy.config.json` (`appHost`): one `cdk deploy`.
+- A new deployment without a domain has no address yet. Its first
+  `cdk deploy` creates the distribution, with a placeholder callback on the
+  app client; the script then runs `cdk deploy` a second time with the
+  distribution's name. Sign-in works after the second run. The Auth stack's
+  `AppCallbackUrl` output shows which callback is deployed.
+
+If the saved address is not the distribution's name, the script says so at the
+end and prints the command that corrects it (`--app-host`).
+
+With `--environment dev` or `prod` the script keeps that deployment's values
+under keys of their own in `infra/deploy.config.json` (`devAppHost`,
+`devOpenWebuiImage`, `devAppEnv`, `devDomainName`, `devCertificateArn`, and the
+same with `prod`). A named environment does not take the default deployment's
+image, address or domain from the file: each deployment is given its own.
+
+The Cognito app-client secret needs no step: the Auth stack stores it in
+Secrets Manager as `open-webui/app-client-secret`
+(`open-webui/<environment>-app-client-secret` when an environment is set) and
+the task definition reads it from there. The Compute stack's earlier
+`open-webui/cognito-client-secret` is no longer written or read by a new task
+definition; it stays for one release so that an ECS rollback to an earlier
+task-definition revision still starts.
+
+A bare `npx cdk deploy --all` deploys the same stacks when it is given the
+same input: `-c openWebuiImage=<digest>` and, without a custom domain,
+`-c appHost=<the distribution's name>` (or `-c appHostPending=true` for the
+first run of a new deployment), after the preparation steps 4 and 5. Synthesis
+refuses to run without an image digest or without an address, and refuses a
+custom domain that has no certificate.
 
 ### Stack graph
 
@@ -208,7 +452,7 @@ The base application has five stacks; metering adds a sixth:
 |---|---|---|
 | `OpenWebUI-Network` | — | VPC, subnets, NAT, endpoints, security groups |
 | `OpenWebUI-Data` | Network | Aurora, Redis, upload bucket |
-| `OpenWebUI-Auth` | — | Cognito user pool/client/domain/groups |
+| `OpenWebUI-Auth` | — | Cognito user pool/client/domain/groups, app-client secret |
 | `OpenWebUI-Gateway` | Auth | AgentCore gateway, interceptor, target, optional model refresh |
 | `OpenWebUI-Metering` | Gateway | Optional table, settlement/recovery/pricing/assurance, API, console |
 | `OpenWebUI-Compute` | Data, Auth, Gateway, and Metering when enabled; also consumes Network resources | Fargate, internal ALB, CloudFront, application secrets/runtime wiring |
@@ -241,8 +485,21 @@ Do not publish these deployment-specific URLs or identifiers in screenshots.
 
 ### 2. Establish an administrator
 
-The pool supports self-registration. After the operator exists, add it to the
-`admin` Cognito group in the console or with the CLI:
+With self-registration off (the default), create the operator's account in the
+Cognito console or with the CLI. Cognito emails a temporary password that is
+replaced at the first sign-in:
+
+```bash
+aws cognito-idp admin-create-user \
+  --user-pool-id YOUR_USER_POOL_ID \
+  --username operator@example.com \
+  --user-attributes Name=email,Value=operator@example.com Name=email_verified,Value=true \
+  --desired-delivery-mediums EMAIL \
+  --profile YOUR_PROFILE --region us-east-1
+```
+
+Create every other account the same way, or deploy with `--self-signup` and
+let people register. Then add the operator to the `admin` Cognito group:
 
 ```bash
 aws cognito-idp admin-add-user-to-group \
@@ -307,8 +564,9 @@ Open WebUI visibility controls.
 ### Custom domain and DNS
 
 The stack can attach a custom domain/certificate to CloudFront, but it does not
-create Route 53 records. Create the appropriate DNS record after deployment and
-re-run the full deploy if callback/logout values need reconciliation.
+create Route 53 records. Create the appropriate DNS record after deployment.
+The app client's callback and sign-out addresses name the domain from the same
+deploy; there is nothing to reconcile afterwards.
 
 ### Additional providers
 
@@ -323,7 +581,20 @@ module automatically covers them.
 
 - CloudFront is the public entry point and redirects viewers to HTTPS.
 - The ALB is internal and ingress is limited to the CloudFront origin-facing
-  managed prefix list.
+  managed prefix list: that is the only inbound rule on its security group.
+- The application's distribution adds the AWS managed security response
+  headers: `Strict-Transport-Security` (one year), `X-Content-Type-Options:
+  nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy:
+  strict-origin-when-cross-origin` and `X-XSS-Protection: 1; mode=block`.
+  Except for `nosniff`, a header the
+  application sends itself is kept. It adds no `Content-Security-Policy`; set
+  one in the application if you need it.
+- With a custom domain the distribution's security policy is `TLSv1.2_2021`
+  (TLS 1.2 and 1.3). On its own `cloudfront.net` name CloudFront sets the
+  policy, which admits older TLS versions, and it cannot be changed: use a
+  custom domain where a TLS floor is a requirement.
+- AWS WAF is not on the distribution unless the deployment asks for it
+  ([Web ACL](#web-acl-aws-waf)).
 - CloudFront's VPC-origin policy is HTTP-only; the ALB listener is HTTP/80 and
   targets the task on HTTP/8080.
 - Fargate, Aurora, and Redis use private-with-egress subnets.
@@ -344,7 +615,10 @@ architecture rather than describing the default as compliant.
 - The Fargate task role has scoped bucket/secret access plus Mantle discovery
   permissions and log permissions.
 - AgentCore Policy and Bedrock Guardrails are not deployed by default.
-- Cognito self-sign-up is enabled; decide whether to keep it.
+- Cognito self-sign-up is off unless the deployment passes `--self-signup`.
+- With metering, the canary app client that the gateway also trusts offers only
+  the administrative password flow: signing in through it takes
+  `cognito-idp:AdminInitiateAuth` on the pool, which the canary functions hold.
 
 ### Data protection and retention
 
@@ -353,8 +627,40 @@ TLS. Do not claim all connections are TLS: the documented CloudFront/ALB/task
 hops are HTTP, and this stack does not explicitly add an Aurora SSL mode to the
 application database URL.
 
+The application's distribution writes a CloudFront standard access log to a
+private S3 bucket in the Compute stack (output `EdgeAccessLogBucket`, prefix
+`cloudfront/`). Each record holds the viewer's address (and any
+`X-Forwarded-For` it sent), the request path with its query string, the
+referrer, the status and the user agent; no cookies and no request bodies.
+The query string of the sign-in callback carries the one-time authorization
+code. Objects expire after 90 days. Treat the bucket as personal data, and
+decide who may read it.
+
+Aurora keeps automated backups for 7 days and the Redis node is snapshotted
+daily, unless the deployment sets otherwise
+([Data layer: backups and failover](#data-layer-backups-and-failover)).
+Nothing in the sample tests a restore.
+
+What the sample does not do in the data layer, and you decide:
+
+- **The application connects as the cluster's master user.** It has every
+  right in the database; there is no separate role with only the rights the
+  application needs.
+- **No secret is rotated.** The database password and the other generated
+  secrets keep the value they were created with until you change them.
+- **No customer managed key.** Aurora, Redis, the upload bucket and the
+  secrets are encrypted with keys AWS manages for the service: you do not
+  control their key policy and cannot disable them.
+- **No Redis AUTH token.** Redis does not authenticate its clients; its
+  security group admits only the application's tasks.
+- **No access log on the upload bucket.** There is no record of who read or
+  wrote which uploaded object, unless you turn on S3 server access logging or
+  CloudTrail data events.
+
 Application secrets are generated/stored in Secrets Manager and injected into
-the task. `.env` contains deployment/application state and must remain local.
+the task. `.env` is local deploy input and must remain local; so must
+`infra/deploy.config.json`, where the script keeps the image, address and
+settings between runs.
 
 ### Production considerations
 
@@ -364,7 +670,7 @@ Before any use outside a disposable evaluation environment:
   gateway JWT handling, IAM, network transport, admin API/console, data stores,
   logs, and deployment-script mutations;
 - pin and test an Open WebUI digest you own operationally;
-- disable or govern self-registration;
+- keep self-registration off, or govern it;
 - narrow permissions where the current service authorization surface permits;
 - define backups, restore tests, retention, deletion, and privacy handling;
 - test Bedrock throttling, gateway/interceptor failure, database failover,
@@ -394,31 +700,89 @@ Check:
 
 - ECS service deployments, task health, and desired/running counts;
 - ALB target health and the no-healthy-host alarm;
-- Aurora and Redis state;
+- Aurora and Redis state, and the alarms below;
 - CloudFront distribution status;
 - AgentCore gateway and target state; and
 - metering DLQ, canaries, pricing freshness, and alarms when enabled.
 
-### Configuration-only update
+### Alarms and notification
 
-```bash
-./deploy.sh --env-only --profile YOUR_PROFILE --region us-east-1
-```
+Every deployment has these CloudWatch alarms. The names of a deployment made
+with `--environment` start with `dev-` or `prod-` instead of `owui-`. None is
+in `ALARM` while its metric has no data, so an idle or paused deployment is
+quiet.
 
-This restarts the service but does not deploy CDK. It is not appropriate for an
-image, gateway, stack, or metering-topology change.
+| Alarm | In `ALARM` when | What to do |
+|---|---|---|
+| `owui-open-webui-5xx` | The internal load balancer counted 10 or more HTTP 5xx answers in each of two consecutive 5-minute periods: errors from the tasks, plus the 502, 503 and 504 the load balancer returns itself when a task fails to answer or none is healthy. | Read the task log and the target group's health. |
+| `owui-open-webui-database-capacity` | The Aurora cluster ran at 90 % or more of its maximum capacity (`ACUUtilization`) for 15 minutes. | Raise the maximum capacity, or reduce the load. |
+| `owui-open-webui-database-connections` | The Aurora writer held 80 % or more of an estimate of its connection limit for 15 minutes: 200 connections for each ACU of the maximum capacity (1,280 at 8 ACU, 640 at 4). | Look for tasks that hold connections. A higher maximum capacity raises the limit once the writer has restarted. |
+| `owui-open-webui-cache-memory` | The Redis node used 80 % or more of its memory for 15 minutes. | Move to a larger node type. |
+| `owui-open-webui-cache-cpu` | The Redis node used 45 % or more of its CPU for 15 minutes: 90 % of the one core Redis runs commands on, of the two a `cache.t3.micro` has. | Move to a larger node type. |
+| `owui-open-webui-no-healthy-hosts` | No healthy task behind the load balancer for 15 minutes. | It rolls an ECS deployment back and never notifies ([below](#compute-stack-fails-with-ecs-deployment-alarm-detected)). |
 
-### Full update
+With `redisFailover=on` each Redis node has its own pair, named
+`…-cache-memory-node-1`, `…-cache-cpu-node-2` and so on. The thresholds are
+defaults; the reasoning for each is beside it in `infra/lib/data-stack.ts`
+and `infra/lib/compute-stack.ts`. The metering module adds alarms of its own
+([METERING.md](METERING.md#assurance-and-failure-posture)).
+
+Without the setting `alarmNotification` these alarms notify nobody: their
+state is in CloudWatch, and only the metering module's alarms go to its own
+topic. Set it to an e-mail address, or to the ARN of an Amazon SNS topic you
+already have, and every alarm of the deployment notifies it when it goes to
+`ALARM`: the ones above, the metering module's (beside their own topic) and
+the gateway's (errors of the metering interceptor, which exists with
+metering on, also watches the interceptor's canary deployment and notified
+nobody before). The one exception is `…-no-healthy-hosts`, which
+only gates deployments.
+
+Like the data layer's settings it has no `deploy.sh` flag: give it as a key
+of `infra/deploy.config.json` (`devAlarmNotification`, `prodAlarmNotification`
+for a deployment made with `--environment`) or, with bare CDK, as context
+(`-c alarmNotification=…`). A value that is neither stops the synthesis.
+After setting, changing or removing it, deploy every stack, as `deploy.sh`
+does: the action is written on the alarms of each stack, and a stack left
+out keeps the old target.
+
+- **An e-mail address.** The Data stack makes one topic, `owui-open-webui-alarms`
+  (`dev-…` or `prod-…` with `--environment`; output `AlarmTopicArn`), with the
+  address subscribed. Amazon SNS sends the
+  address a confirmation message; nothing is delivered until the link in it
+  is opened. A changed address gets a new confirmation.
+- **A topic's ARN.** A standard topic (not FIFO) in the deployment's Region.
+  Its access policy must let CloudWatch alarms of the deployment's account
+  publish to it; the policy a new topic gets by default does, for the
+  account that owns it. A topic encrypted with a KMS key needs a key policy
+  that lets `cloudwatch.amazonaws.com` use the key. The stacks neither read
+  nor change your topic.
+- What the functions publish themselves stays where it was: the model
+  refresher's report on its own topic (`ModelRefreshTopicArn`) and the
+  metering module's quota warnings on the metering alerts topic.
+
+### Update
+
+A changed setting in `.env`, a changed flag and a new image are all deployed
+the same way:
 
 ```bash
 ./deploy.sh --skip-bootstrap --profile YOUR_PROFILE --region us-east-1
-# retain --metering when the deployment uses it
+# retain --metering, --self-signup, --waf and --environment when the deployment uses them
 ```
 
-With `OPEN_WEBUI_IMAGE` unset, every full deploy re-resolves the latest official
-release. Follow the upgrade runbook and record the resulting digest.
+`cdk deploy` registers the new task definition and rolls the service. There is
+no separate configuration-only path: `--env-only` and `--skip-cdk` were
+removed, because what they changed was undone by the next `cdk deploy`.
+
+The image stays at the pinned digest. To change it, follow the
+[upgrade runbook](UPGRADE_RUNBOOK.md) and record the resulting digest.
 
 ## Troubleshooting
+
+The commands below name the default deployment (`OpenWebUI-*` stacks, cluster
+`open-webui-cluster`). For a named environment the stacks are
+`OpenWebUI-Dev-*` or `OpenWebUI-Prod-*` and resource names carry `dev-` or
+`prod-` in front.
 
 ### Compute stack fails with `ECS Deployment Alarm Detected`
 
@@ -495,9 +859,14 @@ stacks are still `CREATE_COMPLETE`, then re-run the same deploy command.
 
 ### Sign-in redirects or reports `redirect_mismatch`
 
-Run the full deploy again and compare the final application URL with the
-Cognito app client's callback/logout URLs. A custom-domain change requires
-both CloudFront/DNS and Cognito reconciliation.
+Compare the address people use with the Auth stack's `AppCallbackUrl` output
+(the deploy prints it as "Sign-in callback"). The callback comes from the
+deploy's input: the custom domain, or the saved distribution name. When it
+names another host, deploy again with the right one
+(`./deploy.sh --app-host <the distribution's name>`, or `--domain` and
+`--cert-arn`). A callback on `localhost` is the first run of a new deployment
+that was not followed by its second: run `./deploy.sh` again. A custom-domain
+change also needs the DNS record.
 
 ### User signs in but is not an administrator
 
@@ -535,8 +904,9 @@ cache policy is already disabled; a stale-cache explanation is usually wrong.
 ### Database connection fails at startup
 
 Confirm the ECS task definition has the database host/port/name/user values and
-Secrets Manager database-password reference. Re-run the supported deploy path
-to reconcile task state rather than hand-editing a running task definition.
+Secrets Manager database-password reference. The task definition is the one
+CloudFormation deployed: run the deploy again rather than hand-editing a
+running task definition.
 
 ### Metering denies or records unexpected values
 
@@ -544,6 +914,13 @@ Read the [enforcement contract](METERING.md#enforcement-contract), then inspect
 policy precedence, current counter/reservations, pricing coverage, degraded
 signals, and the ledger. Group policies are advisory and unpriced calls settle
 at $0.
+
+In ENFORCE mode an inference request that could not be metered is refused with
+401, 503, 400, or 500 rather than 429. The `Reason` dimension of the
+`Metering/DenyDecisions` metric and the interceptor's log name the cause; see
+[A request that cannot be metered](METERING.md#a-request-that-cannot-be-metered);
+the `…-fault-refusals` alarm notifies when the cause is metering's own (503 or
+500).
 
 ## Cleanup
 
@@ -610,11 +987,15 @@ After stack removal, inventory and deliberately handle:
 
 - retained Aurora clusters/snapshots and deletion protection;
 - retained Cognito user pools/users;
-- retained or non-empty S3 buckets and object versions;
+- retained or non-empty S3 buckets and object versions, the uploads bucket
+  and the distribution's access-log bucket among them (both are retained);
 - Secrets Manager secrets and recovery windows;
 - CloudWatch log groups, alarms, dashboards, and SNS subscriptions;
-- any archived Mantle Projects;
-- metering table/backups if a stack could not be deleted cleanly; and
+- any Mantle Projects: archived ones, and active ones the provisioner did not
+  archive (see [Team attribution](METERING.md#team-attribution));
+- the metering table, which is retained when its stack is deleted, and its
+  backups (see [The table outlives the stack](METERING.md#the-table-outlives-the-stack));
+  and
 - NAT, endpoints, ENIs, or network resources blocked by retained dependencies.
 
 Do not disable deletion protection or remove retained data merely to make a

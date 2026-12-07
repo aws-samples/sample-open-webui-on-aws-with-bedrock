@@ -30,6 +30,24 @@ node scripts/docs-integrity.mjs
 node scripts/docs-check.mjs
 ```
 
+`docs-integrity.mjs` also scans every tracked file, code and configuration
+included, for deployment identifiers: an AWS account ID in an ARN, in an
+account, owner, or principal field, in an ECR or sign-in hostname, or before a
+Region in a resource name; CloudFront, API Gateway, load balancer, Cognito
+hosted-domain, and AgentCore gateway hostnames; Cognito user-pool IDs; and a
+Cognito app client ID on a client-ID field. In examples and tests use the
+placeholder account IDs `000000000000`, `111111111111`, or `123456789012`;
+an account ID has no other exempt form. Write any other example value so that
+it is visibly not real: mask it with four or more `X` or with `REDACTED`
+(`us-east-1_XXXXXXXXX`), use `abcdefghij` in place of a generated suffix
+(`name-abcdefghij`), or start a hostname with `example` or `your-`. After
+changing the scan
+(`scripts/identifier-scan.mjs`), run its tests:
+
+```bash
+node --test scripts/identifier-scan.test.mjs
+```
+
 If diagram source changes, regenerate and recheck it:
 
 ```bash
@@ -41,22 +59,56 @@ Inspect light and dark output, provide meaningful alt text, keep assets small,
 and follow [`docs/images/SCREENSHOT-SPEC.md`](docs/images/SCREENSHOT-SPEC.md)
 for any authenticated UI capture.
 
+### Gateway function packages
+
+`gateway/provisioner/requirements.txt` and `gateway/refresher/requirements.txt`
+are lock files: exact versions with hashes, generated from the
+`requirements.in` beside each (the command is in the file's header; run it
+from the repository root, with `--upgrade` to move the versions). `deploy.sh`
+installs them with `--require-hashes` as the functions' platform (CPython
+3.12 on x86_64 Linux), and installs again when a lock file has changed since
+the last deploy. Change a range in `requirements.in`, regenerate, and commit
+both files.
+
 ### Metering Python
 
+The tests need `pytest`, `boto3`, `cryptography`, `pydantic`, and `requests`, pinned in
+`metering/tests/requirements.txt` (generated from `requirements.in`; the
+command is in its header):
+
 ```bash
-python3 -m pytest metering/tests -q
+python3 -m venv .venv
+.venv/bin/python -m pip install --require-hashes -r metering/tests/requirements.txt
+.venv/bin/python -m pytest metering/tests -q
 ```
 
 ### CDK infrastructure
 
+These need no AWS credentials and make no AWS call. `synth:offline` pins a
+placeholder account, `us-east-1`, and that region's CloudFront origin-facing
+prefix list id, with lookups off; `infra/cdk.json` answers the
+availability-zone lookup for the placeholder. It also names a placeholder
+image digest and application address, which have no default:
+
 ```bash
 cd infra
-npm install
+npm ci
 npm run build
 npx tsc --noEmit
-npx cdk synth --quiet
+npm test
+npm run synth:offline
 ```
 
+Synthesis with metering on packages the built console, so build it first
+(next section), then, from `infra/`:
+
+```bash
+npm run synth:offline -- -c metering=on
+```
+
+A plain `npx cdk synth --quiet` looks up the prefix list and the availability
+zones in your account and therefore needs credentials; it also needs
+`-c openWebuiImage=<digest>` and an address (`-c appHost=<host>` or a domain).
 Run `npx cdk diff` only with an account/profile you have independently verified.
 Do not deploy resources merely to make a contribution check pass.
 
@@ -64,7 +116,7 @@ Do not deploy resources merely to make a contribution check pass.
 
 ```bash
 cd console
-npm install
+npm ci
 npm run build
 ```
 
@@ -82,8 +134,10 @@ bash -n deploy.sh
 - Preserve the metering-off default and unmodified-upstream-image boundary.
 - Preserve copyright and SPDX headers on authored source files.
 - Use inclusive language and accessible images/tables.
-- Respond to the repository's read-only documentation workflow and reviewer
-  findings without bypassing checks.
+- Respond to the repository's read-only workflows and reviewer findings
+  without bypassing checks. `.github/workflows/checks.yml` runs every command
+  in this guide on each pull request; its last job, `sample-checks`, fails
+  when any of them failed.
 
 ## Code of conduct
 

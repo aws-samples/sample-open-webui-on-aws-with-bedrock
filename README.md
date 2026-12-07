@@ -48,7 +48,7 @@ For a user, the experience is deliberately simple: open one web application, sig
 
 For a platform team, the project is an inspectable starting point rather than a black-box product. It deploys the application and supporting data services in the team's AWS account, establishes Cognito-backed sign-in and AgentCore JWT validation, preserves the official upstream image, and provides one orchestrated path for deployment and upgrades. Optional governance can be enabled when per-user visibility, admission, attribution, pricing coverage, and an operator console are useful.
 
-The sample is intended to be adapted: review and harden the architecture for your production requirements, own the separately licensed Open WebUI application, validate model availability in each target account and region, and decide whether the optional availability-first governance behavior matches your operating model. With that ownership in place, it demonstrates how AWS managed services can turn an Open WebUI container into a persistent, user-aware, multi-model AI platform built around Amazon Bedrock.
+The sample is intended to be adapted: review and harden the architecture for your production requirements, own the separately licensed Open WebUI application, validate model availability in each target account and region, and decide whether the optional governance behavior (ENFORCE refuses an inference request it cannot meter; OBSERVE is the availability-first mode) matches your operating model. With that ownership in place, it demonstrates how AWS managed services can turn an Open WebUI container into a persistent, user-aware, multi-model AI platform built around Amazon Bedrock.
 
 ## Why run Open WebUI this way?
 
@@ -103,18 +103,18 @@ The supported path is one orchestrated script—not bare CDK:
 git clone https://github.com/aws-samples/sample-open-webui-on-aws-with-bedrock.git
 cd sample-open-webui-on-aws-with-bedrock
 cp .env.example .env
-./deploy.sh
+./deploy.sh --image-latest
 ```
 
-The script selects the AWS profile/region, bootstraps CDK when needed, resolves the Open WebUI release, deploys the stacks, reconciles Cognito callbacks and secrets, updates the ECS task, and prints the application URL.
+The script selects the AWS profile/region, bootstraps CDK when needed, pins the Open WebUI release to a digest, runs `cdk deploy`, and prints the application URL. It ends at `cdk deploy`: the stacks carry the application's address, its settings and the Cognito callback. A new deployment without a custom domain takes two `cdk deploy` runs, which the script does in one go; later deploys (`./deploy.sh`) keep the pinned image.
 
 For a non-interactive test deployment:
 
 ```bash
-./deploy.sh --profile YOUR_PROFILE --region us-east-1 --yes
+./deploy.sh --image-latest --profile YOUR_PROFILE --region us-east-1 --yes
 ```
 
-After deployment, create/register a test Cognito user, add the initial operator to `admin`, sign in, and validate one non-sensitive request in each non-empty lane. Follow the [deployment guide](docs/AWS_DEPLOYMENT_GUIDE.md) for prerequisites, model probing, custom domains, validation, troubleshooting, retained data, and account/region-bound cleanup.
+After deployment, create the initial operator's Cognito account (self-registration is off unless you deploy with `--self-signup`), add it to `admin`, sign in, and validate one non-sensitive request in each non-empty lane. Follow the [deployment guide](docs/AWS_DEPLOYMENT_GUIDE.md) for prerequisites, model probing, custom domains, validation, troubleshooting, retained data, and account/region-bound cleanup.
 
 ## Stay upstream—do not own a fork
 
@@ -124,7 +124,7 @@ Official Open WebUI release → immutable digest → ECS task on Fargate
                     AWS-authored runtime configuration
 ```
 
-The deployment starts the official image's own `start.sh`. Small AWS-authored seeders install two native gateway connections and the Claude pipe into the application database at runtime. Operators can leave `OPEN_WEBUI_IMAGE` unset to resolve the latest official release on each full deployment, or pin a tested release/digest for controlled upgrades and rollback.
+The deployment starts the official image's own `start.sh`. Small AWS-authored seeders install two native gateway connections and the Claude pipe into the application database at runtime. The image is pinned by digest and never changes by itself: operators name a tested release or digest (`OPEN_WEBUI_IMAGE`, `--image`), or take the newest official release with `--image-latest`, for each upgrade and rollback.
 
 This separation is operationally useful, but it does not transfer ownership: Open WebUI remains separately licensed and supported upstream. Read the [upgrade runbook](docs/UPGRADE_RUNBOOK.md) before changing versions.
 
@@ -139,7 +139,7 @@ Enable the module explicitly:
 It is designed to answer three operator questions:
 
 1. **What did each Cognito user consume?** Persisted provider usage settles into an append-only ledger and monthly counters.
-2. **Should the next request be admitted?** The gateway interceptor checks per-user recorded USD and RPM policy before inference and can return an OpenAI-shaped 429.
+2. **Should the next request be admitted?** The gateway interceptor checks per-user recorded USD and RPM policy before inference and can return an OpenAI-shaped 429; in ENFORCE mode a request it cannot meter is refused rather than forwarded.
 3. **How is consumption priced and monitored?** A regional AWS Price List catalog, operator overrides, coverage status, alarms, and reconciliation signals support operational review.
 
 The console provides admin governance views and an ordinary user's self-service usage view. Team attribution uses Bedrock Project/workspace headers when billing tags are activated.
@@ -159,7 +159,9 @@ The product screenshots above show what users receive. This canonical diagram sh
 
 Key boundaries:
 
-- CloudFront is the public HTTPS entry point; its VPC-origin and ALB-to-task hops are HTTP inside the VPC.
+- CloudFront is the public HTTPS entry point; its VPC-origin and ALB-to-task hops are HTTP inside the VPC. The internal load balancer accepts only CloudFront's origin-facing addresses.
+- The application's distribution adds the AWS managed security response headers and writes an access log to a private S3 bucket (90 days). With a custom domain it refuses TLS older than 1.2; on its own `cloudfront.net` name CloudFront sets the TLS policy and no floor can be configured.
+- AWS WAF is an option and is off by default. `./deploy.sh --waf` puts a web ACL on the application's distribution: Amazon's IP reputation list, the known-bad-inputs rule group, and a limit of 3,000 requests per five minutes per address. At AWS WAF's list price when this was written that is **USD 8 a month** (USD 5 for the web ACL and USD 1 for each of the three rules) **plus USD 0.60 per million requests**; check [AWS WAF pricing](https://aws.amazon.com/waf/pricing/) before relying on it. See the [deployment guide](docs/AWS_DEPLOYMENT_GUIDE.md#web-acl-aws-waf).
 - Fargate, Aurora, and Redis run privately, while registry and managed-service egress still exists.
 - The checked-in model capability matrix is a dated account/region snapshot; scheduled refresh is optional and off by default.
 - Some stateful resources are retained during stack removal and can continue billing.

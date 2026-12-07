@@ -58,9 +58,11 @@ export function ResetCounterModal(props: {
         )}
         {err && <Alert type="error">{err}</Alert>}
         <Box variant="p">
-          This zeroes the <b>{target.window}</b> counter (currently {usd(target.totalUsd)}), restoring
-          access immediately if the user was blocked. The action is recorded in the audit trail; the
-          usage ledger keeps the historical calls.
+          This sets the recorded spend of <b>{target.window}</b> to zero (the counter is currently{' '}
+          {usd(target.totalUsd)}) and closes the user's open estimates of that month, restoring
+          access immediately if the user was blocked. A request that is under way is then counted
+          at its actual cost when it ends. The action is recorded in the audit trail; the usage
+          ledger keeps the historical calls.
         </Box>
       </SpaceBetween>
     </Modal>

@@ -2,26 +2,48 @@
 // SPDX-License-Identifier: MIT-0
 import * as cdk from 'aws-cdk-lib';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
+import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import { Construct } from 'constructs';
 
 export interface AuthStackProps extends cdk.StackProps {
   callbackUrls?: string[];
   logoutUrls?: string[];
   cognitoDomainPrefix?: string;
+  /**
+   * Whether people may register their own account in the pool (Managed Login
+   * "Sign up" and the SignUp API). Default false: an administrator creates
+   * each account (docs/AWS_DEPLOYMENT_GUIDE.md, "Review registration and
+   * groups"). Set from `-c selfSignUp=on` / `deploy.sh --self-signup`.
+   */
+  selfSignUp?: boolean;
+  /**
+   * The identity providers of the application's app client, by name
+   * (lib/app-client-settings.ts): `COGNITO` is the pool's own directory, any
+   * other name a provider that already exists in the pool. Not given: the
+   * pool's own directory alone. The setting `appClientIdentityProviders`
+   * (context or deploy.config.json, bin/app.ts).
+   */
+  appClientIdentityProviders?: string[];
+  /** Environment name for resource name prefixing (e.g., "dev", "prod"). Undefined for backward compat. */
+  environmentPrefix?: string;
 }
 
 export class AuthStack extends cdk.Stack {
   public readonly userPool: cognito.UserPool;
   public readonly userPoolClient: cognito.UserPoolClient;
   public readonly userPoolDomain: cognito.UserPoolDomain;
+  /** The app client's secret, in Secrets Manager; the task's OAUTH_CLIENT_SECRET reads it. */
+  public readonly appClientSecret: secretsmanager.Secret;
 
   constructor(scope: Construct, id: string, props?: AuthStackProps) {
     super(scope, id, props);
 
+    const envPrefix = props?.environmentPrefix ? `${props.environmentPrefix}-` : '';
+
     // Cognito User Pool
     this.userPool = new cognito.UserPool(this, 'OpenWebUIUserPool', {
-      userPoolName: 'open-webui-users',
-      selfSignUpEnabled: true,
+      userPoolName: `${envPrefix}open-webui-users`,
+      selfSignUpEnabled: props?.selfSignUp ?? false,
       signInAliases: {
         email: true,
       },
@@ -55,9 +77,10 @@ export class AuthStack extends cdk.Stack {
     });
 
     // User Pool Client
+    const callbackUrls = props?.callbackUrls || ['https://localhost/oauth/oidc/callback'];
     this.userPoolClient = new cognito.UserPoolClient(this, 'OpenWebUIClient', {
       userPool: this.userPool,
-      userPoolClientName: 'open-webui-app',
+      userPoolClientName: `${envPrefix}open-webui-app`,
       generateSecret: true,
       authFlows: {
         userSrp: true,
@@ -71,10 +94,37 @@ export class AuthStack extends cdk.Stack {
           cognito.OAuthScope.EMAIL,
           cognito.OAuthScope.PROFILE,
         ],
-        callbackUrls: props?.callbackUrls || ['https://localhost/oauth/oidc/callback'],
+        callbackUrls,
         logoutUrls: props?.logoutUrls || ['https://localhost/auth'],
       },
       preventUserExistenceErrors: true,
+      // Not given, CDK writes the pool's own directory alone: this stack
+      // makes no provider. Given, the names are written as they are
+      // (`COGNITO` is the pool's own directory).
+      supportedIdentityProviders: props?.appClientIdentityProviders?.map(
+        (name) => cognito.UserPoolClientIdentityProvider.custom(name),
+      ),
+    });
+
+    // The app client's secret, written to Secrets Manager by CloudFormation
+    // itself, so that no step after `cdk deploy` has to copy it.
+    //
+    // - The value is the client resource's own return value (Fn::GetAtt
+    //   ClientSecret on the L1 resource). `userPoolClient.userPoolClientSecret`
+    //   is not used: it is a custom resource (a Lambda function, an IAM
+    //   statement and a DescribeUserPoolClient response that holds the secret).
+    // - It lives in this stack because the attribute must not cross stacks:
+    //   a cross-stack reference would publish the value as a stack export.
+    //   Only the secret's ARN is exported.
+    // - Its name, description and value source are fixed once created. An
+    //   update of this resource makes CloudFormation read the secret's value
+    //   back, which a deployment role that may not read secret values refuses,
+    //   and the stack update rolls back (test/client-secret.test.ts pins them).
+    const cfnClient = this.userPoolClient.node.defaultChild as cognito.CfnUserPoolClient;
+    this.appClientSecret = new secretsmanager.Secret(this, 'AppClientSecret', {
+      secretName: `open-webui/${envPrefix}app-client-secret`,
+      description: 'Cognito app client secret of Open WebUI (set by CloudFormation)',
+      secretStringValue: cdk.SecretValue.resourceAttribute(cfnClient.attrClientSecret),
     });
 
     // Cognito Domain for Managed Login
@@ -127,6 +177,14 @@ export class AuthStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'UserPoolClientId', {
       value: this.userPoolClient.userPoolClientId,
       description: 'Cognito User Pool Client ID',
+    });
+
+    // What the app client redirects to after sign-in. A deployment's check
+    // compares it with the Compute stack's address: when the two differ,
+    // sign-in fails with a redirect mismatch.
+    new cdk.CfnOutput(this, 'AppCallbackUrl', {
+      value: callbackUrls[0],
+      description: 'Callback URL registered on the app client',
     });
 
     new cdk.CfnOutput(this, 'CognitoDomain', {

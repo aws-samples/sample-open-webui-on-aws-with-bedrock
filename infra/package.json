@@ -6,19 +6,20 @@
     "build": "tsc",
     "watch": "tsc -w",
     "test": "jest",
+    "synth:offline": "cdk synth --quiet --no-lookups -c account=111111111111 -c region=us-east-1 -c cloudfrontPrefixListId=pl-3b927c52 -c openWebuiImage=ghcr.io/open-webui/open-webui@sha256:0000000000000000000000000000000000000000000000000000000000000000 -c appHost=app.example.com",
     "cdk": "cdk"
   },
   "devDependencies": {
     "@types/jest": "^29.5.14",
     "@types/node": "^22.0.0",
-    "aws-cdk": "^2.1138.0",
+    "aws-cdk": "^2.1149.0",
     "jest": "^29.7.0",
     "ts-jest": "^29.2.5",
     "ts-node": "^10.9.2",
     "typescript": "~5.7.0"
   },
   "dependencies": {
-    "aws-cdk-lib": "^2.266.0",
+    "aws-cdk-lib": "^2.278.0",
     "constructs": "^10.5.1"
   }
 }

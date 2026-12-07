@@ -18,6 +18,8 @@ export interface MeteringConsoleProps {
   userPoolDomainName: string;
   /** The metering admin HTTP API this console fronts. */
   httpApi: apigwv2.HttpApi;
+  /** Environment name for resource name prefixing (e.g., "dev", "prod"). */
+  environmentPrefix?: string;
 }
 
 /**
@@ -177,7 +179,7 @@ function handler(event) {
     // grants admin capability (D2); this client only authenticates.
     this.client = new cognito.UserPoolClient(this, 'Client', {
       userPool: props.userPool,
-      userPoolClientName: 'metering-console',
+      userPoolClientName: `${props.environmentPrefix ? `${props.environmentPrefix}-` : ''}metering-console`,
       generateSecret: false,
       preventUserExistenceErrors: true,
       enableTokenRevocation: true,
@@ -188,7 +190,7 @@ function handler(event) {
       // auth flows (USER_SRP/USER_PASSWORD) — this public client never
       // authenticates outside the hosted redirect, so leaving them off keeps
       // its attack surface to the redirect flow (review L3). The headless
-      // canary/CLI uses its own separate client for direct auth.
+      // canary uses its own separate client (admin flow, gateway-stack.ts).
       oAuth: {
         flows: { authorizationCodeGrant: true },
         scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],

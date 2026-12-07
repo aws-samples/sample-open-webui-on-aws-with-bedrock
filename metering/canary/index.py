@@ -20,12 +20,18 @@ AdminCreateUser + AdminSetUserPassword from a Secrets Manager password) and
 discovers the gateway URL from SSM — both written by the gateway stack —
 so no CloudFormation cycle exists between the metering and gateway stacks.
 Canary traffic is tagged source=CANARY and excluded from spend metrics.
+
+Every run that completes reports exactly one of <Mode>CanaryOK or
+<Mode>CanaryFailure; a run that ends in an error reports Failure and fails.
+The stack alarms on a reported Failure and, separately, on a canary that has
+reported neither (metering-stack.ts, the "-canary-silent" alarms).
 """
 
 import base64
 import json
 import logging
 import os
+import random
 import time
 import urllib.error
 import urllib.parse
@@ -33,6 +39,7 @@ import urllib.request
 import uuid
 
 import boto3
+from botocore.exceptions import ClientError
 
 log = logging.getLogger()
 log.setLevel(logging.INFO)
@@ -78,9 +85,12 @@ def _ensure_user() -> None:
 
 
 def _token() -> str:
-    resp = idp.initiate_auth(
+    # The canary client offers only the admin flow: this call is signed with the
+    # function's role (cognito-idp:AdminInitiateAuth on the pool).
+    resp = idp.admin_initiate_auth(
+        UserPoolId=USER_POOL_ID,
         ClientId=CLIENT_ID,
-        AuthFlow="USER_PASSWORD_AUTH",
+        AuthFlow="ADMIN_USER_PASSWORD_AUTH",
         AuthParameters={"USERNAME": USERNAME, "PASSWORD": _password()},
     )
     return resp["AuthenticationResult"]["AccessToken"]
@@ -92,21 +102,32 @@ def _sub(token: str) -> str:
     return claims["sub"]
 
 
-def _ensure_policy(sub: str, hard_usd: str):
-    ddb.put_item(
+def _set_policy(sub: str, hard_usd: str):
+    """Set the canary user's policy row to the canary's own values, every run.
+
+    The row is this function's: a run does not depend on what an earlier run,
+    or anyone else, left in it. The limits and the note are written again, and
+    what an edit through the admin API adds (a time box, who edited and when)
+    is removed, so the row a run leaves is the row a first run creates.
+    created_at is written once and kept (the console's policy list shows it).
+    """
+    ddb.update_item(
         TableName=TABLE,
-        Item={
-            "pk": {"S": f"POLICY#USER#{sub}"},
-            "sk": {"S": "POLICY"},
-            "hard_limit_usd": {"N": hard_usd},
-            "soft_limit_usd": {"N": hard_usd},
-            "rpm_limit": {"N": "60"},
-            "note": {"S": f"metering {MODE} canary policy (managed by the canary Lambda)"},
+        Key={"pk": {"S": f"POLICY#USER#{sub}"}, "sk": {"S": "POLICY"}},
+        UpdateExpression=(
+            "SET hard_limit_usd = :limit, soft_limit_usd = :limit, rpm_limit = :rpm, #note = :note, "
             # estimates-GSI stamp: the console's policy list queries state=POLICY
-            "state": {"S": "POLICY"},
-            "created_at": {"N": str(int(time.time()))},
+            "#state = :policy, created_at = if_not_exists(created_at, :now) "
+            "REMOVE override_until, updated_by, updated_at"
+        ),
+        ExpressionAttributeNames={"#state": "state", "#note": "note"},
+        ExpressionAttributeValues={
+            ":limit": {"N": hard_usd},
+            ":rpm": {"N": "60"},
+            ":note": {"S": f"metering {MODE} canary policy (managed by the canary Lambda)"},
+            ":policy": {"S": "POLICY"},
+            ":now": {"N": str(int(time.time()))},
         },
-        ConditionExpression="attribute_not_exists(pk)",
     )
 
 
@@ -154,6 +175,34 @@ def _chat(token: str, url: str) -> tuple[int, dict]:
             return e.code, {}
 
 
+# Tries of the block canary's write to its own counter: the first, and one
+# more each time DynamoDB refuses it because a transaction (the admission or
+# the settlement of an earlier run's request) holds the row. Before each
+# further try it waits a random time up to PIN_BACKOFF_S, doubled each time
+# (0.16 s before the last), as the interceptor does for its own.
+PIN_ATTEMPTS = 5
+PIN_BACKOFF_S = 0.02
+
+
+def _pin_counter(sub: str, window: str):
+    """Set the counter's recorded spend to the pinned value. A write refused
+    for a transaction's hold is tried again; any other error, and the conflict
+    of the last try, is raised."""
+    for attempt in range(PIN_ATTEMPTS):
+        try:
+            ddb.update_item(
+                TableName=TABLE,
+                Key={"pk": {"S": f"USE#{sub}#{window}"}, "sk": {"S": "COUNTER"}},
+                UpdateExpression="SET used_usd = :one",
+                ExpressionAttributeValues={":one": {"N": "1"}},
+            )
+            return
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") != "TransactionConflictException" or attempt + 1 == PIN_ATTEMPTS:
+                raise
+        time.sleep(random.uniform(0, PIN_BACKOFF_S * 2 ** attempt))  # nosec B311 — jitter, not a secret
+
+
 def _counter(sub: str, window: str) -> dict:
     return ddb.get_item(
         TableName=TABLE,
@@ -163,15 +212,12 @@ def _counter(sub: str, window: str) -> dict:
 
 
 def run_block(sub: str, token: str):
-    # pin the canary over its limit so EVERY call must be denied
+    # Pin the canary over its limit so EVERY call must be denied. Both rows
+    # are set on every run, not only created: a policy that was raised or a
+    # counter that was reset since the last run is put back before the call.
     window = time.strftime("%Y-%m", time.gmtime())
-    _ensure_policy(sub, "0.000001")
-    ddb.update_item(
-        TableName=TABLE,
-        Key={"pk": {"S": f"USE#{sub}#{window}"}, "sk": {"S": "COUNTER"}},
-        UpdateExpression="SET used_usd = if_not_exists(used_usd, :one)",
-        ExpressionAttributeValues={":one": {"N": "1"}},
-    )
+    _set_policy(sub, "0.000001")
+    _pin_counter(sub, window)
     status, body = _chat(token, _gateway_url())
     code = ((body or {}).get("error") or {}).get("code", "")
     if status == 429 and code == "quota_exceeded":
@@ -183,7 +229,9 @@ def run_block(sub: str, token: str):
 
 
 def run_capture(sub: str, token: str):
-    _ensure_policy(sub, "1000")
+    # The policy is set each run; the counter is the pipeline's to write and
+    # this canary only reads it.
+    _set_policy(sub, "1000")
     window = time.strftime("%Y-%m", time.gmtime())
     before = int(_counter(sub, window).get("req_count", {}).get("N", "0"))
     events.put_events(
@@ -220,10 +268,22 @@ def run_capture(sub: str, token: str):
 
 
 def handler(event, context):
-    _ensure_user()
-    token = _token()
-    sub = _sub(token)
-    if MODE == "block":
-        run_block(sub, token)
-    else:
-        run_capture(sub, token)
+    try:
+        _ensure_user()
+        token = _token()
+        sub = _sub(token)
+        if MODE == "block":
+            run_block(sub, token)
+        else:
+            run_capture(sub, token)
+    except Exception:
+        # A run that cannot reach its verdict is a failed run: report it, so
+        # the failure alarm fires, and let the invocation fail as before. If
+        # this report cannot be written either, the "silent" alarm of the
+        # stack sees a canary that reports neither OK nor Failure.
+        log.exception("%s canary could not complete its run", MODE)
+        try:
+            _metric("BlockCanaryFailure" if MODE == "block" else "CaptureCanaryFailure")
+        except Exception:
+            log.exception("%s canary could not report its failure", MODE)
+        raise

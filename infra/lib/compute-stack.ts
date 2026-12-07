@@ -17,22 +17,9 @@ import * as acm from 'aws-cdk-lib/aws-certificatemanager';
 import * as path from 'path';
 import { Construct } from 'constructs';
 import { Asset } from 'aws-cdk-lib/aws-s3-assets';
-
-/**
- * Fallback Open WebUI image, used only when no override reaches the stack via
- * CDK context (-c openWebuiImage=…). The supported deploy path (./deploy.sh)
- * always passes that context: it resolves the .env OPEN_WEBUI_IMAGE selection —
- * or, when unset, the latest official release — to an immutable @sha256 digest
- * (scripts/resolve-owui-image.py), so this constant only matters for bare
- * `cdk deploy` runs. It points at a known release tag rather than :latest
- * because ghcr's :latest is upstream's main-branch build, not a release.
- *
- * The sample runs the upstream image completely unmodified — the Amazon
- * Bedrock integration is delivered at runtime as an Open WebUI pipe function +
- * OpenAI connections that point at the AgentCore inference gateway. No fork,
- * no patches, no image build.
- */
-const DEFAULT_IMAGE = 'ghcr.io/open-webui/open-webui:v0.11.0';
+import { IMAGE_BY_DIGEST, checkedAppEnv } from './app-settings';
+import { appEdge } from './app-edge';
+import { alarmNamePrefix } from './alarm-notification';
 
 export interface ComputeStackProps extends cdk.StackProps {
   vpc: ec2.Vpc;
@@ -44,15 +31,42 @@ export interface ComputeStackProps extends cdk.StackProps {
   userPool: cognito.UserPool;
   userPoolClient: cognito.UserPoolClient;
   userPoolDomainName: string;
+  /**
+   * The app client's secret, held by the Auth stack and set there by
+   * CloudFormation. The task definition's OAUTH_CLIENT_SECRET reads it.
+   */
+  appClientSecret: secretsmanager.ISecret;
   /** Custom domain name (e.g., "oui.example.com"). If omitted, uses CloudFront default domain. */
   domainName?: string;
   /** ARN of an ACM certificate in us-east-1 for the custom domain. Required if domainName is set. */
   certificateArn?: string;
+  /** Context `waf`: `on` puts a web ACL made by this stack on the distribution (lib/app-edge.ts). Default off. */
+  waf?: string;
+  /** Context `webAclArn`: an existing CloudFront web ACL for the distribution, instead of `waf=on`. */
+  webAclArn?: string;
   /**
-   * Open WebUI container image reference (tag or digest). Passed from .env via
-   * CDK context (-c openWebuiImage=…). Falls back to DEFAULT_IMAGE when unset.
+   * Context `edgeViewerRequestArn`: a Lambda@Edge function version of the
+   * operator's own for the distribution's viewer requests. Unset: none.
+   * Validated in lib/app-edge.ts, whatever JSON the config file holds.
+   */
+  edgeViewerRequestArn?: unknown;
+  /**
+   * Open WebUI container image, pinned by digest (`name@sha256:…`). Required:
+   * there is no default, and a tag is refused. From `-c openWebuiImage=…` or
+   * `openWebuiImage` in infra/deploy.config.json, where deploy.sh keeps it.
+   *
+   * The sample runs the upstream image completely unmodified — the Amazon
+   * Bedrock integration is delivered at runtime as an Open WebUI pipe function +
+   * OpenAI connections that point at the AgentCore inference gateway. No fork,
+   * no patches, no image build.
    */
   openWebuiImage?: string;
+  /**
+   * Operator settings added to the task's environment (context `appEnv`).
+   * Only the names in config/app-settings.json, never one the stack sets
+   * itself and never a credential (lib/app-settings.ts).
+   */
+  appEnv?: unknown;
   cpu?: number;
   memoryLimitMiB?: number;
   ecsDesiredCount?: number;
@@ -82,6 +96,11 @@ export class ComputeStack extends cdk.Stack {
   public readonly fargateService: ecs.FargateService;
   public readonly alb: elbv2.ApplicationLoadBalancer;
   public readonly distribution: cloudfront.Distribution;
+  /**
+   * Gates ECS deployments and is not a page: the one alarm the deployment's
+   * notification target is not added to (bin/app.ts).
+   */
+  public readonly deploymentGateAlarm: cloudwatch.Alarm;
 
   constructor(scope: Construct, id: string, props: ComputeStackProps) {
     super(scope, id, props);
@@ -102,7 +121,20 @@ export class ComputeStack extends cdk.Stack {
     // Container Image — unmodified official Open WebUI, configurable via .env.
     // No Docker build anywhere; the Bedrock integration is seeded at runtime.
     // =====================
-    const imageUri = props.openWebuiImage ?? DEFAULT_IMAGE;
+    const imageUri = props.openWebuiImage;
+    if (!imageUri) {
+      throw new Error(
+        'No Open WebUI image given. Pass one pinned by digest: '
+        + '-c openWebuiImage=ghcr.io/open-webui/open-webui@sha256:<digest> '
+        + '(deploy.sh resolves a release tag to its digest and keeps it in infra/deploy.config.json).',
+      );
+    }
+    if (!IMAGE_BY_DIGEST.test(imageUri)) {
+      throw new Error(
+        `openWebuiImage must be pinned by digest (name@sha256:<64 hex>), got "${imageUri}". `
+        + 'A tag is resolved again at every task launch.',
+      );
+    }
     const containerImage = ecs.ContainerImage.fromRegistry(imageUri);
     const imageUriForOutput = imageUri;
 
@@ -120,6 +152,12 @@ export class ComputeStack extends cdk.Stack {
       },
     });
 
+    // No longer read by the task definition: OAUTH_CLIENT_SECRET comes from
+    // the Auth stack's secret (props.appClientSecret). This one and the
+    // execution role's read of it (below) stay for one release, because a
+    // task-definition revision registered before this change still names it,
+    // and an ECS rollback to such a revision fails at provisioning if the
+    // secret or the read is gone.
     const cognitoClientSecret = new secretsmanager.Secret(this, 'CognitoClientSecret', {
       secretName: `open-webui/${envPrefix}cognito-client-secret`,
       description: 'Cognito User Pool Client Secret',
@@ -152,7 +190,8 @@ export class ComputeStack extends cdk.Stack {
     }));
     uploadBucket.grantReadWrite(taskRole);
     webuiSecret.grantRead(taskRole);
-    cognitoClientSecret.grantRead(taskRole);
+    // The task role reads no client secret: ECS injects OAUTH_CLIENT_SECRET
+    // with the execution role, and nothing in the container fetches it.
     taskRole.addToPolicy(new iam.PolicyStatement({
       actions: ['logs:CreateLogGroup', 'logs:CreateLogStream', 'logs:PutLogEvents'],
       resources: ['*'],
@@ -229,8 +268,12 @@ export class ComputeStack extends cdk.Stack {
         'export DATABASE_URL="postgresql://${DATABASE_USER}:${DATABASE_PASSWORD}@${DATABASE_HOST}:${DATABASE_PORT}/${DATABASE_NAME}" && ' +
         pipeBootstrap +
         'exec bash start.sh'],
-      environment: {
-        WEBUI_URL: '',
+      environment: this.withAppEnv(props.appEnv, {
+        // The application's own address: the custom domain, else the
+        // distribution's name, read from the resource in this stack.
+        WEBUI_URL: cdk.Lazy.string({
+          produce: () => `https://${props.domainName ?? this.distribution.distributionDomainName}`,
+        }),
         PORT: '8080',
         STORAGE_PROVIDER: 's3',
         S3_BUCKET_NAME: uploadBucket.bucketName,
@@ -313,6 +356,11 @@ export class ComputeStack extends cdk.Stack {
         // with ENABLE_LOGIN_FORM=false and suppresses the redirect).
         OAUTH_AUTO_REDIRECT: 'true',
         ENABLE_LOGIN_FORM: 'false',
+        // Sign-in stays on. With WEBUI_AUTH off the application signs every
+        // visitor in as an administrator, and on a database that already has
+        // users it refuses sign-in. Fixed here so no operator setting can
+        // change it.
+        WEBUI_AUTH: 'true',
         // Encrypt tool/function valve values at rest (Fernet keyed off
         // WEBUI_SECRET_KEY). Existing plaintext valve rows stay readable
         // (decrypt_valves passes dicts through) and encrypt on next save.
@@ -323,10 +371,10 @@ export class ComputeStack extends cdk.Stack {
         // PGVECTOR_CREATE_EXTENSION defaults true and the app connects as the
         // admin user, so first boot creates the extension.
         VECTOR_DB: 'pgvector',
-      },
+      }),
       secrets: {
         WEBUI_SECRET_KEY: ecs.Secret.fromSecretsManager(webuiSecret, 'WEBUI_SECRET_KEY'),
-        OAUTH_CLIENT_SECRET: ecs.Secret.fromSecretsManager(cognitoClientSecret),
+        OAUTH_CLIENT_SECRET: ecs.Secret.fromSecretsManager(props.appClientSecret),
         DATABASE_PASSWORD: ecs.Secret.fromSecretsManager(auroraCluster.secret!, 'password'),
       },
       healthCheck: {
@@ -342,6 +390,10 @@ export class ComputeStack extends cdk.Stack {
     // task-definition revisions that still declare the secret fail at
     // provisioning if the role loses the grant.
     auroraCluster.secret!.grantRead(taskDefinition.executionRole!);
+    // The same for the client secret of earlier revisions (see
+    // CognitoClientSecret above). The read of the Auth stack's secret is
+    // granted by the `secrets` entry itself.
+    cognitoClientSecret.grantRead(taskDefinition.executionRole!);
 
     // =====================
     // Internal ALB (private subnets — not internet-facing)
@@ -395,8 +447,13 @@ export class ComputeStack extends cdk.Stack {
 
     this.fargateService.attachToApplicationTargetGroup(targetGroup);
 
+    // open: false. The default adds "0.0.0.0/0 on port 80" to the load
+    // balancer's security group, beside the rule the Network stack wrote for
+    // CloudFront's origin-facing prefix list: the load balancer is internal,
+    // so that opened it to everything that can route to the VPC.
     this.alb.addListener('HTTPListener', {
       port: 80,
+      open: false,
       defaultAction: elbv2.ListenerAction.forward([targetGroup]),
     });
 
@@ -437,7 +494,7 @@ export class ComputeStack extends cdk.Stack {
     //
     // (Must come after the listener attaches the target group to the ALB, or
     // metricHealthyHostCount() throws TargetGroupNeedsAttachedLoad at synth.)
-    const healthyHostAlarm = targetGroup
+    this.deploymentGateAlarm = targetGroup
       .metricHealthyHostCount({ period: cdk.Duration.minutes(1), statistic: 'Minimum' })
       .createAlarm(this, 'HealthyHostAlarm', {
         alarmName: `${props.environmentPrefix ?? 'owui'}-open-webui-no-healthy-hosts`,
@@ -454,8 +511,56 @@ export class ComputeStack extends cdk.Stack {
         // what broke create.
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
       });
-    this.fargateService.enableDeploymentAlarms([healthyHostAlarm.alarmName], {
+    this.fargateService.enableDeploymentAlarms([this.deploymentGateAlarm.alarmName], {
       behavior: ecs.AlarmBehavior.ROLLBACK_ON_ALARM,
+    });
+
+    // The page the comment above asks for: HTTP 5xx at the load balancer.
+    // Two counts added up, because they are the two halves of "the
+    // application is failing requests": the 5xx a task answered
+    // (HTTPCode_Target_5XX_Count) and the 502, 503 and 504 the load balancer
+    // answers itself when a task closes the connection, times out or none is
+    // healthy (HTTPCode_ELB_5XX_Count). Without the second, an application
+    // that is down altogether would notify nobody.
+    //
+    // A starting task cannot breach it: both metrics count answers to
+    // requests, and the deployment gate above is what watches a start.
+    //
+    // Threshold: 10 or more in each of two consecutive 5-minute periods. One
+    // failed request, or the few a task replacement cuts off, is not news;
+    // ten in five minutes, twice running, is a fault that has lasted ten
+    // minutes at any size of deployment. A busy deployment that answers a
+    // steady trickle of 5xx should raise the number rather than widen the
+    // window. Each count is filled with 0 where it has no datapoint, so the
+    // sum exists when only one of the two was published. With no requests
+    // at all there is nothing to count, and missing data does not breach: an
+    // idle deployment is not in ALARM.
+    const fiveMinutes = cdk.Duration.minutes(5);
+    new cloudwatch.Alarm(this, 'Http5xxAlarm', {
+      alarmName: `${alarmNamePrefix(props.environmentPrefix)}-5xx`,
+      alarmDescription:
+        'Open WebUI answered 10 or more requests with HTTP 5xx in each of two consecutive 5-minute periods, '
+        + 'counted at the internal load balancer: errors from the tasks, and the 502, 503 and 504 the load '
+        + 'balancer returns when a task fails to answer or none is healthy. '
+        + `Read the task log (/ecs/${envPrefix}open-webui) and the target group's health.`,
+      metric: new cloudwatch.MathExpression({
+        expression: 'FILL(target5xx, 0) + FILL(elb5xx, 0)',
+        label: 'HTTP 5xx at the load balancer',
+        period: fiveMinutes,
+        usingMetrics: {
+          target5xx: this.alb.metrics.httpCodeTarget(elbv2.HttpCodeTarget.TARGET_5XX_COUNT, {
+            statistic: 'Sum', period: fiveMinutes,
+          }),
+          elb5xx: this.alb.metrics.httpCodeElb(elbv2.HttpCodeElb.ELB_5XX_COUNT, {
+            statistic: 'Sum', period: fiveMinutes,
+          }),
+        },
+      }),
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      threshold: 10,
+      evaluationPeriods: 2,
+      datapointsToAlarm: 2,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
 
     // =====================
@@ -468,6 +573,14 @@ export class ComputeStack extends cdk.Stack {
 
     const vpcOrigin = origins.VpcOrigin.withVpcOrigin(vpcOriginResource);
 
+    // Response headers, access log, the optional web ACL, the optional
+    // viewer-request function, and the TLS floor for a custom domain.
+    const edge = appEdge(this, {
+      waf: props.waf,
+      webAclArn: props.webAclArn,
+      edgeViewerRequestArn: props.edgeViewerRequestArn,
+    });
+
     const distributionProps: cloudfront.DistributionProps = {
       defaultBehavior: {
         origin: vpcOrigin,
@@ -475,14 +588,18 @@ export class ComputeStack extends cdk.Stack {
         allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
         cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
         originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER,
+        responseHeadersPolicy: edge.responseHeadersPolicy,
+        ...(edge.edgeLambdas ? { edgeLambdas: edge.edgeLambdas } : {}),
       },
+      ...edge.distribution,
+      ...(props.domainName && props.certificateArn
+        ? {
+            domainNames: [props.domainName],
+            certificate: acm.Certificate.fromCertificateArn(this, 'Certificate', props.certificateArn),
+            minimumProtocolVersion: edge.minimumProtocolVersion,
+          }
+        : {}),
     };
-
-    if (props.domainName && props.certificateArn) {
-      const certificate = acm.Certificate.fromCertificateArn(this, 'Certificate', props.certificateArn);
-      (distributionProps as any).domainNames = [props.domainName];
-      (distributionProps as any).certificate = certificate;
-    }
 
     this.distribution = new cloudfront.Distribution(this, 'Distribution', distributionProps);
 
@@ -508,5 +625,10 @@ export class ComputeStack extends cdk.Stack {
       description: 'Container image URI deployed to ECS',
     });
     new cdk.CfnOutput(this, 'ServiceName', { value: this.fargateService.serviceName });
+  }
+
+  /** The stack's own environment plus the operator's checked settings. */
+  private withAppEnv(appEnv: unknown, stackEnvironment: Record<string, string>): Record<string, string> {
+    return { ...stackEnvironment, ...checkedAppEnv(appEnv, stackEnvironment) };
   }
 }

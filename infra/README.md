@@ -4,9 +4,10 @@
 [Gateway architecture](../docs/GATEWAY_INTEGRATION_GUIDE.md)
 
 This directory contains the TypeScript AWS CDK v2 application. Consumers should
-deploy from the repository root with `./deploy.sh`; bare CDK does not perform
-image resolution, dependency vendoring, output collection, Cognito secret and
-callback reconciliation, or the final ECS environment update.
+deploy from the repository root with `./deploy.sh`. The script ends at
+`cdk deploy`; what it adds is the input: it pins the image to a digest, vendors
+the Lambda dependencies, finds the application's address and passes the
+settings from `.env`. Bare CDK needs the same input as context (below).
 
 ## Composition
 
@@ -17,7 +18,7 @@ the corresponding stack files under [`lib/`](lib/).
 |---|---|---|
 | `OpenWebUI-Network` | VPC, two-AZ public/private subnets, NAT gateways, endpoints, security groups | — |
 | `OpenWebUI-Data` | Aurora PostgreSQL Serverless v2/pgvector, ElastiCache Redis, S3 uploads | Network |
-| `OpenWebUI-Auth` | Cognito user pool, app client, Managed Login, role groups | — |
+| `OpenWebUI-Auth` | Cognito user pool, app client and its secret in Secrets Manager, Managed Login, role groups | — |
 | `OpenWebUI-Gateway` | AgentCore gateway, interceptor, target custom resource, optional capability refresher | Auth |
 | `OpenWebUI-Metering` | Optional table, settlement/recovery/pricing/assurance, admin API, console | Gateway |
 | `OpenWebUI-Compute` | Fargate, internal ALB, CloudFront VPC origin, application secrets and runtime assets | Data, Auth, Gateway, Metering when enabled; consumes Network resources |
@@ -32,11 +33,14 @@ From the repository root:
 ```bash
 cp .env.example .env
 ./deploy.sh --profile YOUR_PROFILE --region us-east-1
-# add --metering only when the optional module is intended
+# add --metering only when the optional module is intended;
+# --self-signup only when people may register their own account;
+# --waf only when the distribution should have a web ACL
 ```
 
 See the [deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md). Do not present
-`npx cdk deploy --all` as an equivalent quick start.
+`npx cdk deploy --all` as an equivalent quick start: it needs the image
+digest, the address and the vendored dependencies first.
 
 ## Configuration precedence
 
@@ -49,17 +53,37 @@ See the [deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md). Do not present
 `deploy.sh` forwards its supported flags and selected `.env` values into this
 contract. Not every CDK context key has a shell flag.
 
+`openWebuiImage`, `appHost`, `appEnv`, `domainName` and `certificateArn` belong
+to one deployment. On the command line the plain key is this run's deployment.
+In `deploy.config.json` a named environment reads keys of its own
+(`devAppHost`, `prodOpenWebuiImage`, …) and not the plain ones, which are the
+default deployment's: one deployment's image, address or domain is never taken
+for another.
+
 | Context | Default | Maintainer meaning |
 |---|---|---|
-| `openWebuiImage` | fallback tag in `lib/compute-stack.ts` | Consumer script normally supplies a resolved tag/digest. Bare CDK uses the fallback. |
+| `openWebuiImage` | none: synthesis refuses without it | The image, pinned by digest (`name@sha256:<64 hex>`); a tag is refused. The consumer script resolves and keeps it in `deploy.config.json`. |
+| `appHost` | none | The application's host when there is no `domainName`: the distribution's name, in lower case. The app client's callback is built from it. Without it or a domain, synthesis refuses. Consumer flag: `--app-host`; the script finds and keeps it. `devUrl` is its earlier name and is still read. |
+| `appHostPending` | unset | `true`, as CDK context and never from `deploy.config.json`, for the first deploy of a new deployment without a domain: the app client gets a placeholder callback and the Auth stack warns. Deploy again with `appHost`. |
+| `deployConfig` | `infra/deploy.config.json` | Path of the config file. A path that does not exist is an empty config; the tests use that so a developer's own file is not read. |
+| `appEnv` | `{}` | Operator settings for the task, as a JSON object. Only the names under `operatorSettings` in [`config/app-settings.json`](../config/app-settings.json), string values, no URL with credentials; anything else is refused. The consumer script fills it from `.env`. |
 | `metering` | `off` | `on` creates Metering and switches Gateway/Compute integration. Consumer flag: `--metering`. |
 | `meteringMode` | `enforce` | `observe` logs healthy deny decisions but still writes admission state. Consumer flag: `--metering-mode`. |
 | `meteringGsiPhase` | unset | One-time staged GSI rollout for older metering tables. Consumer flag: `--metering-gsi-phase 1`. |
+| `selfSignUp` | `off` | `on` lets people register their own Cognito account; otherwise an administrator creates each one. Consumer flag: `--self-signup`. |
+| `appClientIdentityProviders` | unset | A JSON list of the identity providers of the application's app client (`lib/app-client-settings.ts`), such as `["COGNITO","MyProvider"]`: `COGNITO` is the pool's own directory, any other name a provider that already exists in the pool. The client names exactly the list. Unset, it names `COGNITO` alone. The sample creates no provider; one that is not in the pool fails the Auth stack's update, so on a new deployment the setting comes after the first deploy. Anything but a list of distinct names without white space is refused (an empty list too). Context or `deploy.config.json` (`devAppClientIdentityProviders`/`prodAppClientIdentityProviders` for a named environment); no shell flag. |
 | `enableModelRefresh` | `false` | Adds scheduled probe, collapse guard, target refresh, and SNS diff. Consumer `.env`: `ENABLE_MODEL_REFRESH=true`. |
 | `modelRefreshRateHours` | `24` | Refresher cadence when enabled. |
-| `domainName` / `certificateArn` | unset | Custom CloudFront domain/certificate; consumer flags persist them locally. |
+| `auroraBackupRetentionDays` | `7` | Days Aurora keeps its automated backups, `1` to `35` (`lib/data-settings.ts`). Context or `deploy.config.json` (`devAuroraBackupRetentionDays`/`prodAuroraBackupRetentionDays` for a named environment); no shell flag. |
+| `redisSnapshotRetentionDays` | `1` | Days ElastiCache keeps each daily snapshot of the Redis node, `0` (none) to `35`. Context or `deploy.config.json`, as above; no shell flag. |
+| `redisFailover` | `off` | `on` makes the Redis replication group two nodes in two Availability Zones with automatic failover; it doubles the cache's price. Any value but `on` or `off` is refused. Context or `deploy.config.json`, as above; no shell flag. |
+| `alarmNotification` | unset | An e-mail address, or the ARN of a standard SNS topic in the deployment's Region, that every alarm of every stack notifies (`lib/alarm-notification.ts`); the alarm that gates ECS deployments is left out. An address makes one topic in Data with the address subscribed; an ARN makes nothing. Unset, the base alarms have no action. Anything else is refused. Context or `deploy.config.json` (`devAlarmNotification`/`prodAlarmNotification` for a named environment); no shell flag. |
+| `waf` | `off` | `on` creates an AWS WAF web ACL in Compute and puts it on the application's distribution (`lib/app-edge.ts`); a monthly charge. Only where Compute is in `us-east-1`, where CloudFront web ACLs live; elsewhere synthesis refuses and names `webAclArn`. Any value but `on` or `off` is refused. Consumer flag: `--waf`. |
+| `webAclArn` | unset | An existing CloudFront web ACL (`arn:aws:wafv2:us-east-1:<account>:global/webacl/<name>/<id>`) for the application's distribution, instead of `waf=on`. Context or `deploy.config.json` (`devWebAclArn`/`prodWebAclArn` for a named environment); no shell flag. |
+| `edgeViewerRequestArn` | unset | A Lambda@Edge function version of your own (`arn:aws:lambda:us-east-1:<account>:function:<name>:<version number>`) that the application's distribution runs on every viewer request of its default behavior (`lib/app-edge.ts`). The sample creates no function, role or permission for it. `$LATEST`, an alias, another Region, an empty value or anything else is refused: CloudFront takes a numbered version in `us-east-1` only, and an empty value must not take a function off. Context or `deploy.config.json` (`devEdgeViewerRequestArn`/`prodEdgeViewerRequestArn` for a named environment); no shell flag. |
+| `domainName` / `certificateArn` | unset | Custom CloudFront domain/certificate; consumer flags persist them locally. A domain without a certificate is refused. |
 | `fargateCpu` / `fargateMemory` | 1024 / 2048 | Task sizing; consumer flags: `--cpu`, `--memory`. |
-| `environment` | unset | Maintainer dev/prod presets with prefixed stack names. `deploy.sh` expects default unprefixed outputs and does not support this context end to end. |
+| `environment` | unset | `dev` or `prod`: presets, `OpenWebUI-Dev-*`/`OpenWebUI-Prod-*` stack names and resource names that carry the environment. Consumer flag: `--environment`. |
 
 Do not commit `deploy.config.json` or `cdk.context.json`; they are local
 deployment state.
@@ -67,23 +91,38 @@ deployment state.
 ## Image and runtime integration
 
 Compute uses `ContainerImage.fromRegistry` and never builds Open WebUI. The
-supported script selects an official release by default and attempts to resolve
-it to a digest. The Fargate command downloads AWS-authored pipe/seeder assets,
+image is always a digest: the supported script resolves the release the
+operator names and keeps the digest, and the stack refuses a tag. The Fargate command downloads AWS-authored pipe/seeder assets,
 runs the seeders in the background, then executes upstream `bash start.sh`.
 
-The exact guarantees differ for a custom registry, an unresolved tag fallback,
-or bare CDK. See the [upgrade runbook](../docs/UPGRADE_RUNBOOK.md).
+Provenance differs for a custom registry. See the
+[upgrade runbook](../docs/UPGRADE_RUNBOOK.md).
 
 ## Important implementation boundaries
 
 - CloudFront redirects viewers to HTTPS but uses an HTTP-only VPC origin to the
   internal ALB; the ALB forwards HTTP to port 8080.
+- The ALB's security group is written by Network: port 80 from
+  CloudFront's origin-facing prefix list, its only inbound rule. Compute adds the listener with
+  `open: false`, so CDK writes no `0.0.0.0/0` rule beside it.
+- The application's distribution (`lib/app-edge.ts`) uses the AWS managed
+  `SecurityHeadersPolicy`, logs to a retained bucket in Compute (output
+  `EdgeAccessLogBucket`, prefix `cloudfront/`, 90 days) and, with a custom
+  domain, sets `TLSv1.2_2021`. Without one there is no `ViewerCertificate`:
+  CloudFront fixes the policy for its own name. CloudFront standard logging
+  cannot deliver to a bucket in every opt-in Region; check the CloudFront
+  documentation before deploying Compute in one.
 - CloudFront caching is disabled for the application behavior.
 - `VECTOR_DB=pgvector` keeps retrieval vectors in Aurora rather than ephemeral
   task storage.
 - Redis TLS and the Redis WebSocket manager share Socket.IO state across tasks.
 - Cognito group claims drive Open WebUI role/group synchronization.
 - The gateway validates the user's JWT; its execution role invokes Mantle.
+- Every app client the gateway trusts is one only the deployment can sign in
+  through: the application client needs its secret, and the metering canary
+  client offers only `ADMIN_USER_PASSWORD_AUTH` (an IAM-authorized call) with
+  Managed Login off. `test/sign-in-surface.test.ts` holds this on the
+  synthesized templates.
 - Metering wiring is conditional. With `metering=off`, no Metering stack or
   metering runtime assets/environment are synthesized.
 
@@ -92,21 +131,32 @@ or bare CDK. See the [upgrade runbook](../docs/UPGRADE_RUNBOOK.md).
 From `infra/`:
 
 ```bash
-npm install
+npm ci
 npm run build
 npx tsc --noEmit
-npx cdk synth --quiet
+npm test
+npm run synth:offline
 ```
 
+`synth:offline` needs no credentials and makes no AWS call: it pins a
+placeholder account, `us-east-1`, and that region's CloudFront origin-facing
+prefix list id, with lookups off, and `cdk.json` answers the availability-zone
+lookup for the placeholder. It also names a placeholder image digest and
+address, which have no default. A plain
+`npx cdk synth --quiet` performs both lookups in your account. With
+`-c metering=on`, synthesis packages the built console, so build it first
+(`cd ../console && npm ci && npm run build`).
+
 Use `npx cdk diff` with an explicitly verified account/profile before a real
-infrastructure change. CDK synthesis can require the same local generated
-console artifacts or vendored dependencies that `deploy.sh` prepares.
+infrastructure change.
 
 For repository-wide checks, also run:
 
 ```bash
 cd ..
-python3 -m pytest metering/tests -q
+python3 -m venv .venv
+.venv/bin/python -m pip install --require-hashes -r metering/tests/requirements.txt
+.venv/bin/python -m pytest metering/tests -q
 node scripts/docs-integrity.mjs
 node scripts/docs-check.mjs
 bash -n deploy.sh

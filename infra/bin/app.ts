@@ -11,19 +11,32 @@ import { AuthStack } from '../lib/auth-stack';
 import { GatewayStack } from '../lib/gateway-stack';
 import { ComputeStack } from '../lib/compute-stack';
 import { MeteringStack } from '../lib/metering-stack';
+import { absent, checkedDataSettings } from '../lib/data-settings';
+import { checkedAppClientIdentityProviders } from '../lib/app-client-settings';
+import { NotifyAlarms, alarmTopicArn, checkedAlarmNotification } from '../lib/alarm-notification';
 import { EnvironmentConfig, getDevConfig, getProdConfig } from '../lib/environment-config';
 
 const app = new cdk.App();
 
+// Target environment: the CDK CLI's defaults (the caller's credentials and
+// region). `-c account=… -c region=…` pin it instead, so that a synth for a
+// placeholder environment needs no credentials and does not depend on the
+// shell (`npm run synth:offline`). deploy.sh passes neither.
+const account = (app.node.tryGetContext('account') as string | undefined)
+  ?? process.env.CDK_DEFAULT_ACCOUNT;
 const env = {
-  account: process.env.CDK_DEFAULT_ACCOUNT,
-  region: process.env.CDK_DEFAULT_REGION || 'us-east-1',
+  account,
+  region: (app.node.tryGetContext('region') as string | undefined)
+    || process.env.CDK_DEFAULT_REGION || 'us-east-1',
 };
 
 // Load persistent deployment config (written by deploy.sh)
-// CLI context overrides file values, file values override defaults
-const configPath = path.join(__dirname, '..', 'deploy.config.json');
-let fileConfig: Record<string, string> = {};
+// CLI context overrides file values, file values override defaults.
+// `-c deployConfig=<path>` names another file; one that does not exist is an
+// empty config (the tests use this, so that a developer's own file is not read).
+const configPath = (app.node.tryGetContext('deployConfig') as string | undefined)
+  || path.join(__dirname, '..', 'deploy.config.json');
+let fileConfig: Record<string, any> = {};
 if (fs.existsSync(configPath)) {
   fileConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
 }
@@ -40,6 +53,10 @@ const environment = app.node.tryGetContext('environment') as string | undefined;
 // five stacks are unaffected.
 const meteringEnabled = (getConfig('metering') ?? 'off') === 'on';
 
+// Self-registration in the Cognito pool. OFF unless -c selfSignUp=on
+// (deploy.sh --self-signup): an administrator creates each account.
+const selfSignUp = (getConfig('selfSignUp') ?? 'off') === 'on';
+
 let envConfig: EnvironmentConfig | undefined;
 if (environment === 'dev') {
   envConfig = getDevConfig();
@@ -50,25 +67,112 @@ if (environment === 'dev') {
 // Stack name prefix: "OpenWebUI-Dev-" / "OpenWebUI-Prod-" / "OpenWebUI-" (default)
 const prefix = envConfig ? `${envConfig.stackPrefix}-` : 'OpenWebUI-';
 
-// Domain/cert: from config factory, then env-scoped config, then generic config
 const envKey = envConfig?.environment; // "dev" | "prod" | undefined
-const domainName = envConfig?.domainName
-  ?? (envKey ? getConfig(`${envKey}DomainName`) : undefined)
-  ?? getConfig('domainName');
-const certificateArn = envConfig?.certificateArn
-  ?? (envKey ? getConfig(`${envKey}CertificateArn`) : undefined)
-  ?? getConfig('certificateArn');
+
+// What belongs to one deployment: its address, image and settings. On the
+// command line the plain key (`-c appHost=…`) is this run's deployment. In the
+// config file a named environment has keys of its own (`devAppHost`,
+// `prodOpenWebuiImage`, …) and does not take the plain ones: those are the
+// default deployment's, and one deployment's domain, distribution or image is
+// not another's.
+function getDeploymentConfig(key: string): any {
+  const scopedKey = envKey ? `${envKey}${key[0].toUpperCase()}${key.slice(1)}` : undefined;
+  const fromContext = (scopedKey ? app.node.tryGetContext(scopedKey) : undefined)
+    || app.node.tryGetContext(key);
+  return fromContext || fileConfig[scopedKey ?? key] || undefined;
+}
+
+// Domain/cert: from config factory, then this deployment's config
+const domainName: string | undefined = envConfig?.domainName ?? getDeploymentConfig('domainName');
+const certificateArn: string | undefined = envConfig?.certificateArn ?? getDeploymentConfig('certificateArn');
+if (domainName && !certificateArn) {
+  // The distribution takes the alias only with a certificate; the callback
+  // and WEBUI_URL would name a host the distribution does not serve.
+  throw new Error(`domainName "${domainName}" needs certificateArn (an ACM certificate in us-east-1).`);
+}
 const appUrl = domainName ? `https://${domainName}` : undefined;
 
-// Fallback app URL for environments without a custom domain (e.g., dev using CloudFront URL)
-// Used for Cognito callback URLs where the URL must be known at AuthStack deploy time
-const devUrl = getConfig('devUrl');
-const effectiveAppUrl = appUrl ?? (devUrl ? `https://${devUrl}` : undefined);
+// The application's host when there is no custom domain: the distribution's
+// own name (the Compute stack's DistributionDomainName output). The app
+// client's callback needs it in the Auth stack, which is deployed before the
+// distribution exists, so it comes from context: `-c appHost=<host>`, or
+// `appHost` (`devAppHost`, `prodAppHost`) in infra/deploy.config.json, where
+// deploy.sh keeps it. `devUrl` is the earlier name of the same setting.
+const appHost: string | undefined = getDeploymentConfig('appHost')
+  ?? (envKey ? app.node.tryGetContext('devUrl') : getConfig('devUrl'));
+// Lower case, as the distribution's name is: the callback is compared exactly.
+const HOST_NAME = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
+if (appHost !== undefined && !HOST_NAME.test(appHost)) {
+  throw new Error(`appHost must be a lower-case host name without scheme, port or path, got "${appHost}".`);
+}
+const effectiveAppUrl = appUrl ?? (appHost ? `https://${appHost}` : undefined);
+
+// No address at all is refused: the callback would be written as localhost,
+// and on a deployment that already runs that breaks sign-in. The one case
+// with no address yet is the first deploy of a deployment without a custom
+// domain; it says so with `-c appHostPending=true` (context only, never from
+// the config file) and is followed by a second deploy that carries appHost.
+const appHostPending = app.node.tryGetContext('appHostPending') === 'true'
+  || app.node.tryGetContext('appHostPending') === true;
+if (!effectiveAppUrl && !appHostPending) {
+  throw new Error(
+    'No application address: set a custom domain (domainName and certificateArn), '
+    + 'or pass the distribution\'s name with -c appHost=<host> '
+    + '(the Compute stack\'s DistributionDomainName output). '
+    + 'Only for the first deploy of a new deployment without a domain: -c appHostPending=true, '
+    + 'then deploy again with -c appHost=<host>.',
+  );
+}
+
+// Operator settings for the task (lib/app-settings.ts): an object in
+// deploy.config.json, or JSON in `-c appEnv='{"WEBUI_NAME":"…"}'`.
+function getAppEnv(): unknown {
+  const value = getDeploymentConfig('appEnv');
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    throw new Error('appEnv is not valid JSON.');
+  }
+}
 
 // Cognito domain prefix — must be unique per environment
 const cognitoDomainPrefix = envConfig
-  ? `open-webui-${envConfig.environment}-${process.env.CDK_DEFAULT_ACCOUNT}`
-  : `open-webui-${process.env.CDK_DEFAULT_ACCOUNT}`;
+  ? `open-webui-${envConfig.environment}-${account}`
+  : `open-webui-${account}`;
+
+// The data layer's settings (lib/data-settings.ts) and `alarmNotification`
+// (lib/alarm-notification.ts), each one this deployment's own: context, or
+// deploy.config.json under the same key
+// (`devRedisFailover`, … for a named environment). Read with ?? and not ||:
+// 0 is a value of redisSnapshotRetentionDays.
+function getDataSetting(key: string): unknown {
+  const scopedKey = envKey ? `${envKey}${key[0].toUpperCase()}${key.slice(1)}` : undefined;
+  const candidates = [
+    scopedKey ? app.node.tryGetContext(scopedKey) : undefined,
+    app.node.tryGetContext(key),
+    fileConfig[scopedKey ?? key],
+  ];
+  return candidates.find((value) => !absent(value));
+}
+const dataSettings = checkedDataSettings({
+  auroraBackupRetentionDays: getDataSetting('auroraBackupRetentionDays'),
+  redisSnapshotRetentionDays: getDataSetting('redisSnapshotRetentionDays'),
+  redisFailover: getDataSetting('redisFailover'),
+});
+
+// Where every alarm of this deployment notifies (lib/alarm-notification.ts):
+// an e-mail address, or the ARN of a topic the operator has. Not given, the
+// alarms exist and notify nobody new.
+const alarmNotification = checkedAlarmNotification(getDataSetting('alarmNotification'), env.region);
+
+// The identity providers of the application's app client
+// (lib/app-client-settings.ts): a JSON list of names, this deployment's own
+// like the settings above. Not given, the client names the pool's own
+// directory alone.
+const appClientIdentityProviders = checkedAppClientIdentityProviders(
+  getDataSetting('appClientIdentityProviders'),
+);
 
 // Network Stack
 const networkStack = new NetworkStack(app, `${prefix}Network`, { env });
@@ -81,6 +185,11 @@ const dataStack = new DataStack(app, `${prefix}Data`, {
   auroraMinCapacity: envConfig?.auroraMinCapacity,
   auroraMaxCapacity: envConfig?.auroraMaxCapacity,
   auroraDeletionProtection: envConfig?.auroraDeletionProtection,
+  auroraBackupRetentionDays: dataSettings.auroraBackupRetentionDays,
+  redisSnapshotRetentionDays: dataSettings.redisSnapshotRetentionDays,
+  redisFailover: dataSettings.redisFailover,
+  environmentPrefix: envConfig?.environment,
+  alarmEmail: alarmNotification.kind === 'email' ? alarmNotification.address : undefined,
 });
 dataStack.addDependency(networkStack);
 
@@ -94,6 +203,9 @@ const authStack = new AuthStack(app, `${prefix}Auth`, {
     ? [`${effectiveAppUrl}/auth`]
     : ['https://localhost/auth'],
   cognitoDomainPrefix,
+  selfSignUp,
+  appClientIdentityProviders,
+  environmentPrefix: envConfig?.environment,
 });
 
 // Gateway Stack — AgentCore inference gateway fronting bedrock-mantle, trusting
@@ -106,6 +218,12 @@ const gatewayStack = new GatewayStack(app, `${prefix}Gateway`, {
   metering: meteringEnabled,
 });
 gatewayStack.addDependency(authStack);
+if (!effectiveAppUrl) {
+  cdk.Annotations.of(authStack).addWarning(
+    'appHostPending: the app client\'s callback is a placeholder, so sign-in does not work yet. '
+    + 'Deploy this stack again with -c appHost=<the Compute stack\'s DistributionDomainName>.',
+  );
+}
 
 // Metering Stack — opt-in; synthesized only when the flag is on. Created
 // before Compute so the compute stack can wire the seeded filter to the
@@ -119,15 +237,27 @@ if (meteringEnabled) {
     canaryClient: gatewayStack.canaryClient!,
     gatewayId: gatewayStack.gatewayId,
     gatewayInferenceUrl: gatewayStack.gatewayInferenceUrl,
-    interceptorFunction: gatewayStack.meteringInterceptorFn,
     userPoolDomainName: `${cognitoDomainPrefix}.auth.${env.region}.amazoncognito.com`,
     environmentPrefix: envConfig?.environment,
   });
   meteringStack.addDependency(gatewayStack);
 }
 
-// Open WebUI container image — configurable via -c openWebuiImage=…
-const openWebuiImage = getConfig('openWebuiImage');
+// A function of the operator's on the distribution's viewer requests
+// (lib/app-edge.ts). Everywhere else an empty value is a setting left out;
+// here that would take the function off a distribution that has one, so an
+// empty value is refused wherever this deployment would read it.
+for (const key of ['edgeViewerRequestArn', ...(envKey ? [`${envKey}EdgeViewerRequestArn`] : [])]) {
+  const scopedInFile = envKey ? key !== 'edgeViewerRequestArn' : true;
+  if (app.node.tryGetContext(key) === '' || (scopedInFile && fileConfig[key] === '')) {
+    throw new Error(`${key} is empty: give a function version ARN, or leave the setting out for no function.`);
+  }
+}
+const edgeViewerRequestArn = getDeploymentConfig('edgeViewerRequestArn');
+
+// Open WebUI container image, pinned by digest: -c openWebuiImage=…@sha256:…
+// or `openWebuiImage` in deploy.config.json. Required; there is no default.
+const openWebuiImage: string | undefined = getDeploymentConfig('openWebuiImage');
 
 // Fargate task sizing — deploy.sh forwards its --cpu/--memory flags here.
 const fargateCpu = getConfig('fargateCpu');
@@ -145,9 +275,14 @@ const computeStack = new ComputeStack(app, `${prefix}Compute`, {
   userPool: authStack.userPool,
   userPoolClient: authStack.userPoolClient,
   userPoolDomainName: `${cognitoDomainPrefix}.auth.${env.region}.amazoncognito.com`,
+  appClientSecret: authStack.appClientSecret,
   domainName,
   certificateArn,
+  waf: getDeploymentConfig('waf'),
+  webAclArn: getDeploymentConfig('webAclArn'),
+  edgeViewerRequestArn,
   openWebuiImage,
+  appEnv: getAppEnv(),
   cpu: fargateCpu ? Number(fargateCpu) : undefined,
   memoryLimitMiB: fargateMemory ? Number(fargateMemory) : undefined,
   ecsDesiredCount: envConfig?.ecsDesiredCount,
@@ -165,6 +300,13 @@ computeStack.addDependency(authStack);
 computeStack.addDependency(gatewayStack);
 if (meteringStack) {
   computeStack.addDependency(meteringStack);
+}
+
+// The notification target, on every alarm of every stack but the one that
+// gates ECS deployments, which stays as it was: no action.
+const notifyArn = alarmTopicArn(alarmNotification, envConfig?.environment);
+if (notifyArn) {
+  cdk.Aspects.of(app).add(new NotifyAlarms(notifyArn, [computeStack.deploymentGateAlarm]));
 }
 
 app.synth();

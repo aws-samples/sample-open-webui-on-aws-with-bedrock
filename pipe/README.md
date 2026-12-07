@@ -64,6 +64,16 @@ The metering filter consumes usage Open WebUI persisted on an assistant
 message. Only streamed Chat Completions has `include_usage` forced by the
 interceptor; the other lanes depend on provider/upstream normalization. A
 capture failure preserves chat and can leave an OPEN estimate for the sweeper.
+AWS calls run off the event loop; an event that fails is retried in a task of
+its own and, if still refused, logged on one `METERING_USAGE_DROP` line that
+[`../docs/METERING.md`](../docs/METERING.md#send-a-dropped-usage-event-again)
+shows how to send again.
+The event's input is whole, with the tokens read from a prompt cache and
+those written to one as parts of it; the Claude pipe reports its usage in
+that shape (cache counts inside the input, in `prompt_tokens_details`) and
+does not itself ask for caching.
+[`../docs/METERING.md`](../docs/METERING.md#how-each-token-count-is-priced)
+says how each count is priced.
 The capture canary starts at EventBridge and does not test this filter.
 
 See [`../docs/METERING.md`](../docs/METERING.md) before changing capture or

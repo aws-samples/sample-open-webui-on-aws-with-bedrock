@@ -160,6 +160,11 @@ export interface MetricsResponse {
   range: string;
   period_seconds: number;
   series: Record<string, [number, number][]>;
+  /** Metrics published only with dimensions: one series per combination of values that reported. */
+  breakdowns?: {
+    denies?: { mode: string; reason: string; points: [number, number][] }[];
+    degraded_checks?: { reason: string; points: [number, number][] }[];
+  };
 }
 
 export interface AlertSubscription {

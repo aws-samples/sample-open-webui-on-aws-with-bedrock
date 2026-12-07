@@ -29,7 +29,7 @@ import {
   Table,
   TextFilter,
 } from '@cloudscape-design/components';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../api';
 import { useApiData } from '../components/useApiData';
 import { ago } from '../format';
@@ -253,8 +253,27 @@ function CoverageStrip({ meta }: { meta: PricingCatalog['meta'] | undefined }) {
   );
 }
 
+/** POST /pricing/refresh, 202: the run was started; what was in force then. */
+export interface RefreshStarted {
+  started?: boolean;
+  refresh_generation?: number | null;
+  refreshed_at?: number | null;
+}
+
+const REFRESH_POLL_MS = 5000;
+// the refresher's own timeout (five minutes) and a margin
+const REFRESH_WAIT_MS = 6 * 60 * 1000;
+
+/** What the catalog's record says about the run that was started, once it is
+ *  of a later generation than the one in force at the start; else null. */
+export function refreshOutcome(started: RefreshStarted, meta: PricingCatalog['meta'] | undefined): string | null {
+  const generation = meta?.refresh_generation;
+  if (generation == null || generation === (started.refresh_generation ?? null)) return null;
+  return `Refreshed from the AWS Price List — ${meta?.model_count ?? '—'} models priced (${meta?.row_count ?? '—'} keys), ${meta?.unmatched_count ?? '—'} unmatched${meta?.partial ? ' · PARTIAL: an offer file was unavailable' : ''}.`;
+}
+
 export default function PricingPage() {
-  const { data, loading, error, refresh } = useApiData<PricingCatalog>('/pricing');
+  const { data, loading, error, refresh, setData } = useApiData<PricingCatalog>('/pricing');
   const { data: cfg } = useApiData<ModuleConfig>('/config');
   const [filterText, setFilterText] = useState('');
   const [showUnpriced, setShowUnpriced] = useState(false);
@@ -263,8 +282,15 @@ export default function PricingPage() {
   const [selected, setSelected] = useState<PriceRow[]>([]);
   const [editing, setEditing] = useState<PriceRow | null>(null);
   const [binding, setBinding] = useState<UnmatchedRow | null>(null);
-  const [flash, setFlash] = useState<{ type: 'success' | 'error'; content: string } | null>(null);
+  const [flash, setFlash] = useState<{ type: 'success' | 'error' | 'info' | 'warning'; content: string } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   const rows = data?.models ?? [];
   const unmatched = data?.unmatched ?? [];
@@ -288,22 +314,43 @@ export default function PricingPage() {
   const visible = filtered.slice((page - 1) * PAGE, page * PAGE);
   const sel = selected[0];
 
+  // The API starts the refresher and answers 202 with the generation in force;
+  // a run takes up to the refresher's five minutes. Its result is the
+  // catalog's own record: the page reads /pricing until the generation moves
+  // on and reports the counts that record carries.
   const doRefresh = async () => {
     setRefreshing(true);
     setFlash(null);
     try {
-      const res = await api.post<{ ok?: boolean; models?: number; rows?: number; unmatched?: number; partial?: boolean; error?: string }>('/pricing/refresh', {});
-      if (res.error) setFlash({ type: 'error', content: res.error });
-      else
+      const started = await api.post<RefreshStarted>('/pricing/refresh', {});
+      setFlash({ type: 'info', content: 'Refresh from the AWS Price List started. This page shows the result when the run ends.' });
+      const deadline = Date.now() + REFRESH_WAIT_MS;
+      while (mounted.current && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, REFRESH_POLL_MS));
+        if (!mounted.current) return;
+        let catalog: PricingCatalog;
+        try {
+          catalog = await api.get<PricingCatalog>('/pricing');
+        } catch {
+          continue; // one failed read does not end the wait
+        }
+        if (!mounted.current) return;
+        const outcome = refreshOutcome(started, catalog.meta);
+        if (outcome) {
+          setData(catalog);
+          setFlash({ type: 'success', content: outcome });
+          return;
+        }
+      }
+      if (mounted.current)
         setFlash({
-          type: 'success',
-          content: `Refreshed from the AWS Price List — ${res.models} models priced (${res.rows} keys), ${res.unmatched} unmatched${res.partial ? ' · PARTIAL: an offer file was unavailable' : ''}.`,
+          type: 'warning',
+          content: `No new refresh was recorded within ${REFRESH_WAIT_MS / 60000} minutes. The run may have failed: check the pricing-refresh alarm (metric PricingRefreshFailure), then Reload.`,
         });
-      refresh();
     } catch (e) {
-      setFlash({ type: 'error', content: e instanceof ApiError ? e.message : String(e) });
+      if (mounted.current) setFlash({ type: 'error', content: e instanceof ApiError ? e.message : String(e) });
     } finally {
-      setRefreshing(false);
+      if (mounted.current) setRefreshing(false);
     }
   };
 

@@ -108,7 +108,7 @@ event. It runs in the background and does not replace or patch upstream code.
 | [`gateway/metering-interceptor/index.py`](../gateway/metering-interceptor/index.py) | Model listing plus optional quota admission, reservation, request mutation, and attribution headers |
 | [`gateway/provisioner/index.py`](../gateway/provisioner/index.py) | Inference-target create/update/delete lifecycle |
 | [`config/model-capabilities.json`](../config/model-capabilities.json) | Checked-in, dated lane snapshot for a specific probe context |
-| [`gateway/refresher/`](../gateway/refresher/) | Optional scheduled catalog probe, collapse guard, interceptor update, target refresh, and SNS diff |
+| [`gateway/refresher/`](../gateway/refresher/) | Optional scheduled catalog probe, collapse guard, write of the served list, target refresh, and SNS diff |
 | [`pipe/seed.py`](../pipe/seed.py) | Idempotent installation of runtime connections and pipe |
 | [`pipe/gateway_anthropic_pipe.py`](../pipe/gateway_anthropic_pipe.py) | Claude discovery, OAuth lookup, Messages translation, invocation, streaming, tools, images, and usage normalization |
 
@@ -164,9 +164,15 @@ git diff -- config/model-capabilities.json
 ```
 
 The probe tries the supported candidate API paths for every available Mantle
-catalog model. A successful response—or a timeout after request acceptance—is
-treated as lane support; an observed account gate excludes the model. That
-heuristic is useful evidence, not a service-level guarantee.
+catalog model. Only a successful response is treated as lane support; an
+observed account gate excludes the model. A probe that ends in a timeout, a 429
+or a 5xx decides nothing: that model keeps the lane membership it had (in the
+snapshot file for this command, in the served list for the scheduled refresher)
+and the run names it. With `--metering`, the served list is the snapshot in the
+interceptor's package until a run of the refresher has written its row, and the
+refresher compares against that same snapshot, so such a model keeps the
+membership the snapshot gives it. That heuristic is useful evidence, not a
+service-level guarantee.
 
 ### Scheduled refresh
 
@@ -181,20 +187,107 @@ Then run `./deploy.sh` with the deployment's usual flags. The opt-in refresher:
 
 1. probes the live Mantle catalog;
 2. refuses a suspicious collapse of a previously populated lane;
-3. updates the interceptor's served capability configuration;
+3. writes the served capability list;
 4. updates the target so connector routing can refresh; and
-5. publishes a lane diff to the `ModelRefreshTopicArn` SNS topic.
+5. publishes a lane diff to the `ModelRefreshTopicArn` SNS topic, with the
+   models whose probes got no answer (timeout, 429 or 5xx) and so kept their
+   state. A run with such models and no diff still publishes their names.
+   A run whose target update failed, or that found no target under the
+   configured name, says so in the one notification it publishes: also when
+   the list is unchanged and every probe answered, with the error and what to
+   check.
 
-It is off by default. A later CDK deployment starts from the checked-in snapshot,
-so commit intentional probe results even when live refresh is enabled.
+With `--metering` the target is refreshed first, on every run: also when the
+guard refuses, when the list is held and when the list could not be read.
+Without it the order is as numbered, and a run the guard refuses refreshes no
+target.
+
+Where step 3 writes depends on the metering module:
+
+| | Without `--metering` | With `--metering` |
+|---|---|---|
+| The served list | The `MODEL_CAPS` variable of the models filter | One row of the metering table, read by the interceptor; the snapshot in the interceptor's package while there is no valid row |
+| What the refresher changes | That function's configuration | That row. It has no Lambda permission: it cannot change the interceptor's code, configuration, versions or `live` alias |
+| What a deployment does to the list | Sets it back to the checked-in snapshot | Nothing: the row stays, and the snapshot is what is served without it |
+
+With `--metering` the interceptor's code and configuration therefore change
+only by a deployment, behind its CodeDeploy canary. A change of the list is not
+a deployment and has no canary: it is checked for shape before it is written,
+the collapse guard compares it with what is served, and an operator can put the
+earlier list back and hold it there. [`METERING.md`](METERING.md#the-model-list-with-the-scheduled-refresher)
+has the row, those commands and what to do after an upgrade.
+
+It is off by default. Without `--metering`, a later CDK deployment starts from
+the checked-in snapshot, so commit intentional probe results even when live
+refresh is enabled; with `--metering` the snapshot is still what is served
+whenever the row is absent, held without a list or not valid.
+
+## Inference target lifecycle
+
+The inference target is a custom resource of the gateway stack
+([`gateway/provisioner/index.py`](../gateway/provisioner/index.py)). Its
+properties are the gateway, the target name, and the connector ID; the stack
+sets the name `bedrock` and the connector `bedrock-mantle`.
+
+- **Create** looks for a target of that name on the gateway first, and takes
+  over only a target this resource made. The function writes a mark in the
+  description of each target it creates: a digest of the stack ID and the
+  resource's logical ID. A target with that mark, the requested connector, and
+  the gateway's own role as its only credential is taken over, so a deployment
+  retried after a lost or timed-out answer ends with one target. A target with
+  the mark that failed, or that holds another configuration, is deleted and
+  created again. Any other target of that name is left as it is, and the
+  deployment fails with its ID, connector, and credential types. That covers a
+  target made by hand, one made by another stack, and one made for this
+  resource under another logical ID: moving the resource to a new logical ID
+  takes a new target name, or the old target's deletion first.
+- **Update, nothing of the target changed:** no call to the gateway, and no
+  check that the target still exists.
+- **Update, another target name:** the new target is created and must be
+  `READY` before CloudFormation deletes the old one, which serves until then.
+  The stack's `TargetName` alone is not a rename: the interceptors'
+  `TARGET_PREFIX`, the refresher's `CONNECTOR_TARGET_NAME`, and the pipe's
+  model prefix name `bedrock` too and change with it.
+- **Update, the same name with another connector:** the resource's old target
+  is deleted before the new one is created, because the name is in use until
+  then. The
+  gateway has no inference target while that runs. If the new target fails,
+  CloudFormation's rollback is the same step back to the old connector, and
+  the gateway has no target until that ends. Changing a target in place would
+  take `UpdateGatewayTarget`, which the provisioner's role is not granted.
+  Plan this change for a quiet period.
+- **Delete** of a target that is already gone succeeds. A delete the service
+  refuses, or one that is not finished when the function's time ends, fails
+  the resource's deletion; run the stack operation again.
+
+A target the function created that ends `FAILED` is deleted again, and the
+deployment fails with the target's status reasons. A target still being
+created when the function's time ends is left: the deployment fails naming its
+status, and the next deployment of the same resource with that name takes it
+over. After a rollback to another name it stays on the gateway under the new
+name until it is deleted by hand or that deployment is run again.
+
+A target made by a version of the function that wrote no mark stays the
+resource's own through the ID CloudFormation holds for it: updates treat it
+as above, and its successor carries the mark. When a rename is rolled back,
+that ID is the new target's; the update then takes the old target again if it
+has no description and still holds the requested connector and credential. Do not edit the description of
+the inference target; without the mark a retried deployment no longer
+recognizes it. The model refresher sends the description back unchanged when
+it updates the target.
+
+A target whose later update or synchronization failed (`UPDATE_UNSUCCESSFUL`,
+`SYNCHRONIZE_UNSUCCESSFUL`) is taken over as it is; the function's log says so.
 
 ## Optional metering interceptor
 
 `./deploy.sh --metering` replaces the base models-only handler with the metering
 interceptor behind a versioned `live` alias and CodeDeploy canary. Model-list
-behavior remains, while inference paths add per-user admission checks,
+behavior remains (the list comes from the interceptor's package or, with the
+scheduled refresher, from its row of the metering table; never from the
+function's environment), while inference paths add per-user admission checks,
 reservations, output clamps, and project/workspace headers. The rest of that
-contract—including availability-first exceptions—is owned by
+contract—including what ENFORCE refuses and what OBSERVE forwards—is owned by
 [`METERING.md`](METERING.md).
 
 ## Constraints and non-claims
@@ -222,7 +315,9 @@ contract—including availability-first exceptions—is owned by
 1. Confirm the seeder completed in `/ecs/open-webui` logs.
 2. Confirm `gw`/`gwr` connection rows exist in Open WebUI.
 3. Check that the expected IDs are in `config/model-capabilities.json` for the
-   target region/account.
+   target region/account, or, with `--metering` and the scheduled refresher,
+   in its row of the metering table
+   ([how to read it](METERING.md#read-put-back-hold-release)).
 4. Inspect interceptor logs for the model-list path and flavor header.
 
 ### Claude lane is empty or shows a discovery error

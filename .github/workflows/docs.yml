@@ -30,6 +30,9 @@ jobs:
       - name: Check documentation integrity
         run: node scripts/docs-integrity.mjs
 
+      - name: Test the identifier scan
+        run: node --test scripts/identifier-scan.test.mjs
+
       - name: Check runtime documentation drift on pull requests
         if: github.event_name == 'pull_request'
         run: node scripts/docs-check.mjs "${{ github.event.pull_request.base.sha }}" --strict

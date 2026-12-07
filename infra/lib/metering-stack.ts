@@ -24,25 +24,29 @@ import * as path from 'path';
 import { Construct } from 'constructs';
 import { MeteringConsole } from './metering-console';
 
+/**
+ * The `Reason` values with which the interceptor, in ENFORCE, answers 503 or
+ * 500: metering's own fault, not the caller's. An alarm names its metrics one
+ * by one, so this list is written out; test/metering-observability.test.ts
+ * holds it equal to the reasons of that status in the interceptor's own table
+ * (REFUSALS in gateway/metering-interceptor/index.py).
+ */
+export const METERING_FAULT_REASONS = ['no_key_url', 'key_fetch', 'no_table', 'store', 'internal'];
+
 export interface MeteringStackProps extends cdk.StackProps {
   userPool: cognito.UserPool;
   userPoolClient: cognito.UserPoolClient;
   /**
-   * The gateway stack's canary app client (USER_PASSWORD_AUTH, no secret,
+   * The gateway stack's canary app client (ADMIN_USER_PASSWORD_AUTH only,
    * allow-listed on the gateway). The main app client is SRP+secret and
-   * cannot authenticate headlessly — the canaries MUST use this one.
+   * cannot authenticate headlessly — the canaries MUST use this one, through
+   * AdminInitiateAuth with their own role.
    */
   canaryClient: cognito.UserPoolClient;
   /** Gateway id (dashboard links + canary target). */
   gatewayId: string;
   /** Gateway inference base URL (…/inference), for the canaries. */
   gatewayInferenceUrl: string;
-  /**
-   * The gateway's metering interceptor Lambda (only present when metering is
-   * on). The pricing refresher reads its MODEL_CAPS env var
-   * (lambda:GetFunctionConfiguration) for the gateway↔pricing coverage join.
-   */
-  interceptorFunction?: lambda.Function;
   /** Managed Login domain host (…amazoncognito.com), for the console's OIDC flow. */
   userPoolDomainName: string;
   /** Resource-name prefix (e.g. "dev", "prod"). Empty for the default single-env deploy. */
@@ -63,6 +67,8 @@ export interface MeteringStackProps extends cdk.StackProps {
  *   RPM#<sub>#<minute> / RPM       per-minute rate buckets (TTL)
  *   EST#<key> / EST                open admission estimates (sweeper-resolved)
  *   LEDGER#<yyyy-mm-dd> / ts#key   append-only usage ledger (TTL ~15 months)
+ *   IDEM#<key>[#in#out] / IDEM     one per settled usage event that is not a message sum (its ledger row's TTL)
+ *   DEBITED#<digest> / DEBITED     tokens charged so far for one message's summed usage (its last ledger row's TTL)
  *   AUDIT#<yyyy-mm-dd> / ts#actor  admin-action audit records
  */
 export class MeteringStack extends cdk.Stack {
@@ -105,7 +111,15 @@ export class MeteringStack extends cdk.Stack {
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
       timeToLiveAttribute: 'ttl',
       stream: dynamodb.StreamViewType.NEW_IMAGE,
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      // The table is the ledger, the quota policies, the audit trail and the
+      // price overrides: it outlives the stack. Deleting the stack, or an
+      // update that would replace the table, leaves it in the account with
+      // its data and its point-in-time recovery. Only the rollback of a
+      // failed first creation removes it (it is empty then), so that a retry
+      // does not meet its own leftover. A stack created later under the same
+      // table name does not adopt the table: see docs/METERING.md,
+      // "The table outlives the stack".
+      removalPolicy: cdk.RemovalPolicy.RETAIN_ON_UPDATE_OR_DELETE,
       pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
     });
     // Sweeper lookup: OPEN estimates older than the max stream duration.
@@ -177,7 +191,7 @@ export class MeteringStack extends cdk.Stack {
       logRetention: logs.RetentionDays.ONE_MONTH,
       deadLetterQueue: debitDlq,
     });
-    // Debit writes ledger/EST/counters + reads estimates — table-scoped only.
+    // Debit writes ledger/IDEM/EST/counters + reads estimates — table-scoped only.
     this.table.grantReadWriteData(debitFn);
     this.alertsTopic.grantPublish(debitFn);
     debitFn.addToRolePolicy(metricsPolicy);
@@ -211,10 +225,38 @@ export class MeteringStack extends cdk.Stack {
     });
     this.table.grantReadWriteData(sweeperFn);
     sweeperFn.addToRolePolicy(metricsPolicy);
+    // The schedule invokes asynchronously, and Lambda would run a failed
+    // asynchronous invocation twice more (about 1 and 3 minutes later): one
+    // failed scheduled run would be three runs and up to three Errors. The
+    // schedule is the retry: the next run is 5 minutes later and reads the
+    // same estimates. With 0, a failed scheduled run is one run and one Error,
+    // which is what the alarm below counts.
+    sweeperFn.configureAsyncInvoke({ retryAttempts: 0 });
     new events.Rule(this, 'SweeperSchedule', {
       schedule: events.Schedule.rate(cdk.Duration.minutes(5)),
       targets: [new targets.LambdaFunction(sweeperFn)],
     });
+    // A run fails when it met an estimate it could not close (it has closed
+    // the others first), when the table or the role refused it, or when it
+    // ran out of time. One failed run is not news: the next one starts over.
+    // Three 5-minute periods in a row with an error are 15 minutes in which
+    // estimates the sweeper should have closed may still be on users' counters.
+    // A period with no run at all has no datapoint and does not breach.
+    const sweeperErrorsAlarm = new cloudwatch.Alarm(this, 'SweeperErrorsAlarm', {
+      alarmName: `${envPrefix}open-webui-metering-sweeper-errors`,
+      alarmDescription:
+        'The metering sweeper failed in each of 3 consecutive 5-minute periods: an estimate it cannot close '
+        + '(its key and the reasons are in the function\'s log), the table or the role refusing its reads or '
+        + 'writes, or runs cut off by the timeout. '
+        + 'docs/METERING.md, "Orphaned estimates and direct callers".',
+      metric: sweeperFn.metricErrors({ statistic: 'Sum', period: cdk.Duration.minutes(5) }),
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      threshold: 1,
+      evaluationPeriods: 3,
+      datapointsToAlarm: 3,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    sweeperErrorsAlarm.addAlarmAction(new cwactions.SnsAction(this.alertsTopic));
 
     // ── Rollup: group counters from the table stream (outside the settle tx) ─
     const rollupFn = new lambda.Function(this, 'RollupFn', {
@@ -235,6 +277,9 @@ export class MeteringStack extends cdk.Stack {
         maxBatchingWindow: cdk.Duration.seconds(10),
         retryAttempts: 3,
         bisectBatchOnError: true,
+        // The handler returns the first record whose write failed; Lambda
+        // retries from that record, so the ones before it are not added again.
+        reportBatchItemFailures: true,
         filters: [
           lambda.FilterCriteria.filter({
             eventName: lambda.FilterRule.isEqual('INSERT'),
@@ -265,6 +310,48 @@ export class MeteringStack extends cdk.Stack {
       treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
     });
     unpricedAlarm.addAlarmAction(new cwactions.SnsAction(this.alertsTopic));
+
+    // In ENFORCE the interceptor answers 503 or 500, and sends nothing to a
+    // model, when metering itself is at fault (METERING_FAULT_REASONS). The
+    // caller did nothing wrong and cannot fix it, so the operator is told.
+    // An alarm cannot read a search expression, so each reason is a metric of
+    // its own, summed. FILL makes a reason with no datapoint count as 0, a
+    // reason that never reported included (measured: the expression then
+    // reads 0, not "no data"), so the sum is 0 where nothing was refused and
+    // in OBSERVE, which refuses nothing and publishes under Mode=OBSERVE.
+    // Threshold, a default: 3 in one 15-minute period. One stray answer (a
+    // key read that failed once, one request that met a defect) does not
+    // notify. A missing setting or signing keys out of reach refuse every
+    // inference request, so one person using chat reaches 3 in a period.
+    // `store` is refused only after a user has spent a container's grace
+    // (GRACE_REQUESTS in 5 minutes): below that the requests are forwarded
+    // unmetered, DegradedChecks counts them and this alarm stays quiet.
+    const faultRefusals = Object.fromEntries(METERING_FAULT_REASONS.map((reason, i) => [
+      `r${i}`,
+      new cloudwatch.Metric({
+        namespace: 'Metering', metricName: 'DenyDecisions',
+        dimensionsMap: { Mode: 'ENFORCE', Reason: reason },
+        statistic: 'Sum', period: cdk.Duration.minutes(15),
+      }),
+    ]));
+    const faultRefusalAlarm = new cloudwatch.Alarm(this, 'FaultRefusalAlarm', {
+      alarmName: `${envPrefix}open-webui-metering-fault-refusals`,
+      alarmDescription:
+        'ENFORCE refused inference requests with 503 or 500 because metering itself is at fault '
+        + `(Reason ${METERING_FAULT_REASONS.join(', ')}). The reason is on the Metering/DenyDecisions `
+        + 'metric and in the interceptor\'s log; docs/METERING.md, "A request that cannot be metered".',
+      metric: new cloudwatch.MathExpression({
+        expression: Object.keys(faultRefusals).map((id) => `FILL(${id}, 0)`).join(' + '),
+        label: 'ENFORCE refusals for metering\'s own fault',
+        period: cdk.Duration.minutes(15),
+        usingMetrics: faultRefusals,
+      }),
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      threshold: 3,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    faultRefusalAlarm.addAlarmAction(new cwactions.SnsAction(this.alertsTopic));
 
     // ── Canaries: prove BOTH failure directions hourly (design §4.2/§4.8) ──
     // Block canary: over-quota synthetic user must get 429. Capture canary:
@@ -303,7 +390,7 @@ export class MeteringStack extends cdk.Stack {
       gatewayUrlParam.grantRead(fn);
       fn.addToRolePolicy(new iam.PolicyStatement({
         actions: ['cognito-idp:AdminGetUser', 'cognito-idp:AdminCreateUser',
-                  'cognito-idp:AdminSetUserPassword', 'cognito-idp:InitiateAuth'],
+                  'cognito-idp:AdminSetUserPassword', 'cognito-idp:AdminInitiateAuth'],
         resources: [props.userPool.userPoolArn],
       }));
       fn.addToRolePolicy(metricsPolicy);
@@ -324,6 +411,39 @@ export class MeteringStack extends cdk.Stack {
         treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
       });
       alarm.addAlarmAction(new cwactions.SnsAction(this.alertsTopic));
+      // The alarm above reads only the failure metric and treats missing data
+      // as healthy, so a canary that stops running (schedule gone, function
+      // unable to start or to write its metric) would read healthy forever.
+      // Every completed run reports exactly one of OK or Failure: no report
+      // of either kind in two consecutive hours is the canary gone silent.
+      // Two periods, not one, because a run that starts at the end of an hour
+      // reports in the next one. FILL turns "one of the two metrics has no
+      // datapoint" into 0; when neither has ever reported the expression has
+      // no data at all, which also counts as breaching. A new deployment is
+      // therefore in ALARM here until its first canary runs have reported.
+      const reportCount = (metricName: string) => new cloudwatch.Metric({
+        namespace: 'Metering', metricName,
+        statistic: 'SampleCount', period: cdk.Duration.hours(1),
+      });
+      const silentAlarm = new cloudwatch.Alarm(this, `${mode}CanarySilentAlarm`, {
+        alarmName: `${envPrefix}open-webui-metering-${mode}-canary-silent`,
+        alarmDescription: `The ${mode} canary reported neither OK nor Failure in 2 hourly periods — it is not running, or fails before it can write its metric.`,
+        metric: new cloudwatch.MathExpression({
+          expression: 'FILL(ok, 0) + FILL(failure, 0)',
+          label: `${mode} canary reports`,
+          period: cdk.Duration.hours(1),
+          usingMetrics: {
+            ok: reportCount(mode === 'block' ? 'BlockCanaryOK' : 'CaptureCanaryOK'),
+            failure: reportCount(mode === 'block' ? 'BlockCanaryFailure' : 'CaptureCanaryFailure'),
+          },
+        }),
+        comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+        threshold: 1,
+        evaluationPeriods: 2,
+        datapointsToAlarm: 2,
+        treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+      });
+      silentAlarm.addAlarmAction(new cwactions.SnsAction(this.alertsTopic));
       return fn;
     };
     mkCanary('block');
@@ -334,10 +454,18 @@ export class MeteringStack extends cdk.Stack {
       functionName: `${envPrefix}open-webui-metering-reconciler`,
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: 'index.handler',
-      code: lambda.Code.fromAsset(path.join(__dirname, '..', '..', 'metering', 'reconciler')),
+      // With the pricing package: the reconciler joins a ledger model id to
+      // the bill's model name through pricing/identity.py.
+      code: lambda.Code.fromAsset(stageWithPricing(
+        'metering-reconciler-', path.join(__dirname, '..', '..', 'metering', 'reconciler'))),
       timeout: cdk.Duration.minutes(5),
       memorySize: 512,
-      environment: { TABLE: this.table.tableName, FLOOR_TOKENS: '100000' },
+      environment: {
+        TABLE: this.table.tableName,
+        FLOOR_TOKENS: '100000',
+        // The Region whose usage the comparison reads: the one the gateway calls.
+        MANTLE_REGION: cdk.Aws.REGION,
+      },
       logRetention: logs.RetentionDays.ONE_MONTH,
     });
     this.table.grantReadData(reconcilerFn);
@@ -371,14 +499,25 @@ export class MeteringStack extends cdk.Stack {
     //    touched by a refresh.
     const refresherStagingDir = stageWithPricing(
       'metering-pricing-refresher-', path.join(__dirname, '..', '..', 'metering', 'pricing-refresher'));
-    // The coverage join falls back to the packaged capability matrix when the
-    // interceptor's MODEL_CAPS env var is unset (model refresher disabled) —
-    // the SAME file the interceptor itself falls back to (contract §8). Stage
-    // it beside the handler so the fallback resolves in the Lambda task root.
+    // The coverage join reads the capability list the gateway serves by the
+    // rule the interceptor itself follows (gateway/served_caps.py, contract
+    // §8): the model refresher's row of this table where that refresher is
+    // deployed and the row holds a valid list, otherwise the packaged
+    // capability matrix. Stage the rule and the matrix beside the handler so
+    // both resolve in the Lambda task root.
     fs.copyFileSync(
       path.join(__dirname, '..', '..', 'config', 'model-capabilities.json'),
       path.join(refresherStagingDir, 'model-capabilities.json'),
     );
+    fs.copyFileSync(
+      path.join(__dirname, '..', '..', 'gateway', 'served_caps.py'),
+      path.join(refresherStagingDir, 'served_caps.py'),
+    );
+    // The same context flag, and so the same value, as the interceptor's
+    // MODEL_CAPS_ROW in the gateway stack (infra/test/model-caps-row.test.ts).
+    const modelRefreshEnabled =
+      this.node.tryGetContext('enableModelRefresh') === true ||
+      this.node.tryGetContext('enableModelRefresh') === 'true';
     const pricingRefresherFn = new lambda.Function(this, 'PricingRefresherFn', {
       functionName: `${envPrefix}open-webui-metering-pricing-refresher`,
       runtime: lambda.Runtime.PYTHON_3_12,
@@ -389,14 +528,13 @@ export class MeteringStack extends cdk.Stack {
       environment: {
         TABLE: this.table.tableName,
         REGION: cdk.Aws.REGION,
-        // Coverage join (D1/D2): the mantle catalog region and the interceptor
-        // whose served MODEL_CAPS the join reads. INTERCEPTOR_FUNCTION_NAME is
-        // set only when the gateway created the metering interceptor; absent ⇒
-        // the join uses the packaged capability matrix (contract §8).
+        // Coverage join (D1/D2): the mantle catalog region, and whether the
+        // served capability list is the model refresher's row of this table
+        // ('on') or the packaged matrix alone ('off', no read of the row).
+        // The row is read under the table grant below; the join needs nothing
+        // of the interceptor function.
         MANTLE_REGION: cdk.Aws.REGION,
-        ...(props.interceptorFunction
-          ? { INTERCEPTOR_FUNCTION_NAME: props.interceptorFunction.functionName }
-          : {}),
+        MODEL_CAPS_ROW: modelRefreshEnabled ? 'on' : 'off',
       },
       logRetention: logs.RetentionDays.ONE_MONTH,
     });
@@ -416,17 +554,12 @@ export class MeteringStack extends cdk.Stack {
       actions: ['bedrock-mantle:*'],
       resources: ['*'],
     }));
-    // Coverage join: read the served MODEL_CAPS off the interceptor Lambda's
-    // configuration (only when the interceptor exists — metering on).
-    if (props.interceptorFunction) {
-      pricingRefresherFn.addToRolePolicy(new iam.PolicyStatement({
-        actions: ['lambda:GetFunctionConfiguration'],
-        resources: [
-          props.interceptorFunction.functionArn,
-          `${props.interceptorFunction.functionArn}:*`,
-        ],
-      }));
-    }
+    // The admin API starts a refresh asynchronously (POST /pricing/refresh
+    // answers 202), and the schedule below invokes the same way. Lambda would
+    // run a failed asynchronous invocation twice more; a refresh is one run
+    // per request, and a failed one is seen (PricingRefreshFailure, the alarm
+    // below) and asked for again, or made by the next day's schedule.
+    pricingRefresherFn.configureAsyncInvoke({ retryAttempts: 0 });
     // Daily refresh (published rates change infrequently; overrides are instant).
     new events.Rule(this, 'PricingRefreshSchedule', {
       schedule: events.Schedule.rate(cdk.Duration.hours(24)),
@@ -538,7 +671,7 @@ export class MeteringStack extends cdk.Stack {
       logRetention: logs.RetentionDays.ONE_MONTH,
     });
     this.table.grantReadWriteData(adminFn);
-    // Admin can trigger an on-demand pricing refresh from the console.
+    // Admin can start an on-demand pricing refresh from the console.
     pricingRefresherFn.grantInvoke(adminFn);
     // Console read surfaces beyond the table — all read-only, resource-scoped
     // where the service supports it (GetMetricData has no resource ARNs).
@@ -574,14 +707,16 @@ export class MeteringStack extends cdk.Stack {
       userPool: props.userPool,
       userPoolDomainName: props.userPoolDomainName,
       httpApi,
+      environmentPrefix: props.environmentPrefix,
     });
 
     const authorizer = new apigwv2Authorizers.HttpJwtAuthorizer(
       'CognitoJwt',
       `https://cognito-idp.${cdk.Aws.REGION}.amazonaws.com/${props.userPool.userPoolId}`,
-      // Three app clients: OWUI (real admins hold its tokens), canary/CLI
-      // (headless operators + verification tooling), and the console's PKCE
-      // client. Group membership — not client choice — gates admin routes.
+      // Three app clients: OWUI (real admins hold its tokens), canary
+      // (headless verification tooling that holds cognito-idp:AdminInitiateAuth
+      // on the pool), and the console's PKCE client. Group membership — not
+      // client choice — gates admin routes.
       {
         jwtAudience: [
           props.userPoolClient.userPoolClientId,
@@ -627,15 +762,36 @@ export class MeteringStack extends cdk.Stack {
     // ── Ops dashboard ───────────────────────────────────────────────────────
     const m = (name: string, stat = 'Sum', dims?: Record<string, string>) =>
       new cloudwatch.Metric({ namespace: 'Metering', metricName: name, statistic: stat, period: cdk.Duration.minutes(15), dimensionsMap: dims });
+    // DenyDecisions and DegradedChecks are published only with dimensions,
+    // and CloudWatch gives such a metric to no query without them. A search
+    // over the dimension names draws one line per combination of values that
+    // has reported, so a `Reason` the interceptor gains later appears by
+    // itself. Each line is labelled with its values: "ENFORCE quota".
+    const byDimension = (name: string, dims: string[]) => new cloudwatch.MathExpression({
+      expression: `SEARCH('{Metering,${dims.join(',')}} MetricName="${name}"', 'Sum', 900)`,
+      label: dims.map((d) => `\${PROP('Dim.${d}')}`).join(' '),
+      period: cdk.Duration.minutes(15),
+      usingMetrics: {},
+    });
     new cloudwatch.Dashboard(this, 'Dashboard', {
       dashboardName: `${envPrefix}open-webui-metering`,
       widgets: [[
         new cloudwatch.GraphWidget({ title: 'Spend (settled USD / 15 min)', left: [m('SettledUSD')], width: 8 }),
-        new cloudwatch.GraphWidget({ title: 'Calls settled / denies', left: [m('SettledCalls'), m('DenyDecisions')], width: 8 }),
-        new cloudwatch.GraphWidget({ title: 'Degraded checks (fail-open)', left: [m('DegradedChecks')], width: 8 }),
+        new cloudwatch.GraphWidget({ title: 'Calls settled', left: [m('SettledCalls')], width: 8 }),
+        new cloudwatch.GraphWidget({
+          title: 'Refused (ENFORCE) or would have been (OBSERVE), by reason',
+          left: [byDimension('DenyDecisions', ['Mode', 'Reason'])],
+          width: 8,
+        }),
       ], [
+        new cloudwatch.GraphWidget({
+          title: 'Degraded checks, by reason',
+          left: [byDimension('DegradedChecks', ['Reason'])],
+          width: 8,
+        }),
         new cloudwatch.GraphWidget({ title: 'Sweeper (orphaned estimates)', left: [m('SweptEstimates'), m('SweptEstimateUSD')], width: 8 }),
         new cloudwatch.GraphWidget({ title: 'Canaries (failures)', left: [m('BlockCanaryFailure'), m('CaptureCanaryFailure')], width: 8 }),
+      ], [
         new cloudwatch.GraphWidget({ title: 'Reconciliation drift % (ALL)', left: [m('ReconciliationDriftPct', 'Maximum', { Model: 'ALL' })], width: 8 }),
       ]],
     });

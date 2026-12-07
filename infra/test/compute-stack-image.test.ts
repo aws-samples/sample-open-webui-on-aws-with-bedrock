@@ -5,73 +5,100 @@
 // (bin/app.ts) through `cdk synth` as a child process and assert on the
 // emitted CloudFormation, so a broken context wire-up anywhere along
 // deploy.sh -> -c openWebuiImage -> app.ts getConfig() -> ComputeStack prop
-// fails loudly instead of silently deploying the fallback image.
+// fails loudly. There is no fallback image: the stack refuses to synthesize
+// without a digest.
 
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
-const INFRA_DIR = path.join(__dirname, '..');
+import { ADDRESS_ARGS, BASE_ARGS, INFRA_DIR, appEnvironment, resourcesOfType, synthesize } from './offline';
 
-/** The fallback in lib/compute-stack.ts — keep in sync with DEFAULT_IMAGE. */
-const EXPECTED_DEFAULT_IMAGE = 'ghcr.io/open-webui/open-webui:v0.11.0';
-
-interface SynthResult {
-  image: string;
-  appImageUri: string;
-}
-
-function synthComputeTemplate(extraArgs: string[]): SynthResult {
-  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-synth-test-'));
-  try {
-    execFileSync(
-      'npx',
-      ['cdk', 'synth', 'OpenWebUI-Compute', '--quiet', '--output', outDir, ...extraArgs],
-      { cwd: INFRA_DIR, stdio: ['ignore', 'pipe', 'pipe'], timeout: 180_000 },
-    );
-    const template = JSON.parse(
-      fs.readFileSync(path.join(outDir, 'OpenWebUI-Compute.template.json'), 'utf-8'),
-    );
-    const taskDefs = Object.values(template.Resources as Record<string, any>).filter(
-      (r: any) => r.Type === 'AWS::ECS::TaskDefinition',
-    );
-    expect(taskDefs).toHaveLength(1);
-    const outputs = template.Outputs as Record<string, { Value: string }>;
-    const appImageUriKey = Object.keys(outputs).find((k) => k.startsWith('AppImageUri'));
-    expect(appImageUriKey).toBeDefined();
-    return {
-      image: (taskDefs[0] as any).Properties.ContainerDefinitions[0].Image,
-      appImageUri: outputs[appImageUriKey!].Value,
-    };
-  } finally {
-    fs.rmSync(outDir, { recursive: true, force: true });
-  }
-}
+const ARGS = [...BASE_ARGS, ...ADDRESS_ARGS, '-c', 'metering=off'];
+const DIGEST = `ghcr.io/open-webui/open-webui@sha256:${'9f'.repeat(32)}`;
 
 describe('Open WebUI image selection', () => {
   test(
-    'an explicit -c openWebuiImage lands verbatim in the task definition and AppImageUri output',
+    'a digest in -c openWebuiImage lands verbatim in the task definition and AppImageUri output',
     () => {
-      const pinned =
-        'ghcr.io/open-webui/open-webui@sha256:9fcea9c6e32ab60b0498f3986c6cdf651ddbe61db48d2213a3d28048ddd673d4';
-      const { image, appImageUri } = synthComputeTemplate(['-c', `openWebuiImage=${pinned}`]);
-      expect(image).toBe(pinned);
-      expect(appImageUri).toBe(pinned);
+      const s = synthesize([...ARGS, '-c', `openWebuiImage=${DIGEST}`]);
+      expect(s.output).toContain('Successfully synthesized');
+      const compute = s.templates['OpenWebUI-Compute'];
+      const taskDefs = resourcesOfType(compute, 'AWS::ECS::TaskDefinition');
+      expect(taskDefs).toHaveLength(1);
+      expect(taskDefs[0].resource.Properties.ContainerDefinitions[0].Image).toBe(DIGEST);
+      const appImageUriKey = Object.keys(compute.Outputs ?? {}).find((k) => k.startsWith('AppImageUri'));
+      expect(compute.Outputs![appImageUriKey!].Value).toBe(DIGEST);
+      expect(Object.keys(appEnvironment(compute))).toContain('WEBUI_URL');
     },
     240_000,
   );
 
+  // There is no default image: a deployment that names none would otherwise
+  // move to whatever the code pinned at the time, on any redeploy.
   test(
-    'without the context the stack falls back to the pinned release-tag default',
+    'without an image, synth refuses and says how to give one',
     () => {
-      const { image, appImageUri } = synthComputeTemplate([]);
-      expect(image).toBe(EXPECTED_DEFAULT_IMAGE);
-      expect(appImageUri).toBe(EXPECTED_DEFAULT_IMAGE);
-      // Guard the design decision: the fallback must never be a floating or
-      // main-branch reference (ghcr's :latest is upstream's main build).
-      expect(image).not.toContain(':latest');
-      expect(image).not.toContain(':main');
+      const s = synthesize(ARGS);
+      expect(s.status).not.toBe(0);
+      expect(s.output).toContain('No Open WebUI image given');
+      expect(s.output).toContain('-c openWebuiImage=');
+    },
+    240_000,
+  );
+
+  // A tag can move: two tasks of one service could run different versions.
+  test.each([
+    ['a release tag', 'ghcr.io/open-webui/open-webui:v0.11.0'],
+    ['a floating tag', 'ghcr.io/open-webui/open-webui:latest'],
+    ['a short digest', 'ghcr.io/open-webui/open-webui@sha256:9fcea9c6'],
+  ])(
+    '%s is refused: only a digest pins the image',
+    (_what, image) => {
+      const s = synthesize([...ARGS, '-c', `openWebuiImage=${image}`]);
+      expect(s.status).not.toBe(0);
+      // The refusal itself, not cdk's echo of the command line.
+      expect(s.output).toContain(`openWebuiImage must be pinned by digest (name@sha256:<64 hex>), got "${image}"`);
+    },
+    240_000,
+  );
+});
+
+// `cdk synth <one stack>` exits 0 when another stack carries an error, so the
+// tests above cannot see a failed lookup in the network stack. This one runs
+// the documented command over the whole app.
+describe('npm run synth:offline', () => {
+  test(
+    'synthesizes every stack without credentials, whatever region the shell names',
+    () => {
+      const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-synth-test-'));
+      try {
+        execFileSync('npm', ['run', 'synth:offline', '--', '--output', outDir], {
+          cwd: INFRA_DIR,
+          env: {
+            ...process.env,
+            AWS_REGION: 'eu-west-1',
+            AWS_DEFAULT_REGION: 'eu-west-1',
+            CDK_DEFAULT_ACCOUNT: '',
+            CDK_DEFAULT_REGION: '',
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: 180_000,
+        });
+        for (const stack of ['Network', 'Data', 'Auth', 'Gateway', 'Compute']) {
+          expect(fs.existsSync(path.join(outDir, `OpenWebUI-${stack}.template.json`))).toBe(true);
+        }
+        const manifest = JSON.parse(fs.readFileSync(path.join(outDir, 'manifest.json'), 'utf-8'));
+        expect(manifest.missing ?? []).toEqual([]);
+        const network = fs.readFileSync(path.join(outDir, 'OpenWebUI-Network.template.json'), 'utf-8');
+        expect(network).toContain('pl-3b927c52');
+        expect(network).toContain('us-east-1a');
+        expect(network).not.toContain('eu-west-1');
+        expect(network).not.toContain('dummy1a');
+      } finally {
+        fs.rmSync(outDir, { recursive: true, force: true });
+      }
     },
     240_000,
   );

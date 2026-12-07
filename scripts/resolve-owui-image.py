@@ -3,25 +3,30 @@
 # SPDX-License-Identifier: MIT-0
 """Resolve the Open WebUI container image to an immutable digest reference.
 
-Called by deploy.sh before `cdk deploy` (and usable standalone). Turns the
-operator's OPEN_WEBUI_IMAGE selection into the exact image ECS should run,
+Called by deploy.sh before `cdk deploy` (and usable standalone) when the
+operator names an image: OPEN_WEBUI_IMAGE, --image, or --image-latest (no
+argument here). Turns that selection into the exact image ECS should run,
 printing the final reference to stdout and progress/warnings to stderr.
+deploy.sh deploys the result only when it is a digest, and keeps it in
+infra/deploy.config.json for the deploys that name no image.
 
 Selection contract (mirrors .env.example):
 
   no argument / empty   Discover the latest official Open WebUI RELEASE tag
                         (GitHub releases API), then resolve it to its multi-arch
-                        index digest on ghcr. Fails hard if either step fails —
-                        silently deploying something other than the latest
-                        release would defeat the point of the default.
+                        index digest on ghcr (deploy.sh --image-latest). Fails
+                        hard if either step fails — deploying something other
+                        than the latest release would defeat the request.
   tag reference         e.g. ghcr.io/open-webui/open-webui:v0.11.0 — resolve the
                         tag to its digest. If ghcr can't be reached, warn and
-                        pass the tag through unresolved (the deploy machine may
+                        pass the tag through unresolved; deploy.sh stops on
+                        it, because only a digest is deployed (the deploy machine may
                         have restricted egress while the ECS tasks do not).
   digest reference      e.g. ghcr.io/open-webui/open-webui@sha256:… — used
                         verbatim; no network calls.
   other registries      (e.g. a private ECR mirror) — passed through verbatim
-                        with a note; pin a digest yourself for reproducibility.
+                        with a note; deploy.sh deploys it only when it is a
+                        digest already.
 
 Why resolve at all: a task definition that carries a floating tag re-resolves
 it on every task launch (autoscaling, crash replacement, --force-new-deployment),
@@ -29,7 +34,7 @@ so two tasks in one service can silently run different upstream versions — and
 upstream runs its own DB migrations on container start. Carrying a digest in
 the task definition makes every task launch byte-identical until the operator
 deliberately deploys a new version. Note that ghcr's :latest tag is upstream's
-main-branch build, not the newest release — another reason the default targets
+main-branch build, not the newest release — the reason "latest" here means
 the release feed.
 
 Only stdlib is used (urllib); no docker, jq, or curl required.
@@ -106,7 +111,7 @@ def main() -> int:
     # pass through untouched — we can't resolve foreign registries anonymously.
     if ref and not ref.startswith(OFFICIAL_REPO):
         _info(f'[resolve-owui-image] custom registry, passing through verbatim: {ref}')
-        _info('[resolve-owui-image] note: pin an @sha256 digest for reproducible deploys.')
+        _info('[resolve-owui-image] note: deploy.sh deploys it only as an @sha256 digest.')
         print(ref)
         return 0
 
@@ -120,17 +125,17 @@ def main() -> int:
             digest = resolve_tag_digest(tag)
         except Exception as exc:  # noqa: BLE001 — any failure degrades to tag mode
             _info(f'[resolve-owui-image] WARNING: could not resolve tag {tag!r} to a digest ({exc}).')
-            _info('[resolve-owui-image] Proceeding with the tag as-is: the deploy still works, but the')
-            _info('[resolve-owui-image] task definition will float — every task launch re-resolves the')
-            _info('[resolve-owui-image] tag, so tasks can drift across upstream releases (and upstream')
-            _info('[resolve-owui-image] auto-runs DB migrations on start). Pin an @sha256 digest to avoid this.')
+            _info('[resolve-owui-image] Returning the tag as it is. deploy.sh stops on it: a tag floats —')
+            _info('[resolve-owui-image] every task launch re-resolves it, so tasks can drift across upstream')
+            _info('[resolve-owui-image] releases (and upstream runs DB migrations on start). Give the')
+            _info('[resolve-owui-image] @sha256 digest itself, or run where ghcr.io can be reached.')
             print(ref)
             return 0
         _info(f'[resolve-owui-image] resolved {tag} -> {digest}')
         print(f'{OFFICIAL_REPO}@{digest}')
         return 0
 
-    # Default: latest official release, resolved to its digest.
+    # No reference: the latest official release, resolved to its digest.
     try:
         tag = latest_release_tag()
         _info(f'[resolve-owui-image] latest official release: {tag}')
@@ -138,9 +143,9 @@ def main() -> int:
         _info(f'[resolve-owui-image] resolved {tag} -> {digest}')
     except Exception as exc:  # noqa: BLE001 — fail hard: never guess the default
         _info(f'[resolve-owui-image] ERROR: could not determine the latest Open WebUI release ({exc}).')
-        _info('[resolve-owui-image] The default requires reaching api.github.com and ghcr.io.')
-        _info('[resolve-owui-image] Either retry, or set OPEN_WEBUI_IMAGE in .env to an explicit')
-        _info('[resolve-owui-image] release tag or @sha256 digest and re-run ./deploy.sh.')
+        _info('[resolve-owui-image] The latest release requires reaching api.github.com and ghcr.io.')
+        _info('[resolve-owui-image] Either retry, or name an explicit release tag or @sha256 digest')
+        _info('[resolve-owui-image] (OPEN_WEBUI_IMAGE in .env, or ./deploy.sh --image <reference>).')
         return 1
     print(f'{OFFICIAL_REPO}@{digest}')
     return 0

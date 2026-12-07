@@ -54,13 +54,7 @@ export class GatewayStack extends cdk.Stack {
   public readonly gatewayInferenceUrl: string;
   /** Set only when the metering module is on (interceptor v2 behind an alias). */
   public meteringInterceptorAlias?: lambda.Alias;
-  /**
-   * The metering interceptor Lambda (unqualified), only when metering is on.
-   * The metering stack's pricing refresher reads its MODEL_CAPS env var
-   * (GetFunctionConfiguration) for the gateway↔pricing coverage join.
-   */
-  public meteringInterceptorFn?: lambda.Function;
-  /** Canary app client (USER_PASSWORD_AUTH), only when metering is on. */
+  /** Canary app client (ADMIN_USER_PASSWORD_AUTH only), only when metering is on. */
   public canaryClient?: cognito.UserPoolClient;
 
   constructor(scope: Construct, id: string, props: GatewayStackProps) {
@@ -80,6 +74,14 @@ export class GatewayStack extends cdk.Stack {
       messages: capsRaw.messages ?? [],
     };
 
+    // Opt-in scheduled model refresher (`-c enableModelRefresh=true`; the
+    // function itself is further down). Read here because, with the metering
+    // module, it also decides whether the interceptor reads the refresher's row.
+    const enableRefresh =
+      this.node.tryGetContext('enableModelRefresh') === true ||
+      this.node.tryGetContext('enableModelRefresh') === 'true';
+    const servedCapsPath = path.join(__dirname, '..', '..', 'gateway', 'served_caps.py');
+
     // ── Interceptor Lambda ──────────────────────────────────────────────────
     // Base sample: capability-filtered model listing only. Metering module ON:
     // the quota-enforcing v2 (same models behavior + enforcement; see
@@ -91,14 +93,27 @@ export class GatewayStack extends cdk.Stack {
     let interceptor: lambda.Function;
     if (props.metering) {
       // Canary app client: the metering canaries authenticate as REAL pool
-      // users via USER_PASSWORD_AUTH (the main app client is SRP+secret,
-      // unusable headlessly). Added to the gateway's AllowedClients below so
-      // canary JWTs pass inbound auth like any user's.
+      // users (the main app client is SRP+secret, unusable headlessly). Added
+      // to the gateway's AllowedClients below so canary JWTs pass inbound auth
+      // like any user's.
+      //
+      // Every client in AllowedClients must be one that only this deployment
+      // can sign in through (infra/test/sign-in-surface.test.ts). This one
+      // offers a single flow, ADMIN_USER_PASSWORD_AUTH: Cognito serves it only
+      // through AdminInitiateAuth, a SigV4 call that needs
+      // cognito-idp:AdminInitiateAuth on this pool, which the canary functions
+      // hold. No public flow (USER_PASSWORD_AUTH, SRP) and no Managed Login
+      // (disableOAuth): the canary never uses a browser.
+      // generateSecret stays false on purpose: it is create-only, so changing
+      // it would replace the client, and the client id is exported to the
+      // metering stack, which blocks that replacement in an existing
+      // deployment.
       this.canaryClient = new cognito.UserPoolClient(this, 'MeteringCanaryClient', {
         userPool: props.userPool,
         userPoolClientName: `${envPrefix}metering-canary`,
         generateSecret: false,
-        authFlows: { userPassword: true },
+        authFlows: { adminUserPassword: true },
+        disableOAuth: true,
         accessTokenValidity: cdk.Duration.minutes(60),
       });
 
@@ -145,6 +160,9 @@ export class GatewayStack extends cdk.Stack {
       // the settle path; no bundled price snapshot (single-source design D6).
       fs.copyFileSync(path.join(v2Dir, 'index.py'), path.join(stagingDir, 'index.py'));
       fs.copyFileSync(capsPath, path.join(stagingDir, 'model-capabilities.json'));
+      // The one rule that says which capability list is served (the packaged
+      // file above, or the model refresher's row of the metering table).
+      fs.copyFileSync(servedCapsPath, path.join(stagingDir, 'served_caps.py'));
       const pricingSrcDir = path.join(__dirname, '..', '..', 'metering', 'pricing');
       fs.mkdirSync(path.join(stagingDir, 'pricing'));
       for (const f of fs.readdirSync(pricingSrcDir).filter((n) => n.endsWith('.py'))) {
@@ -160,6 +178,16 @@ export class GatewayStack extends cdk.Stack {
         environment: {
           TARGET_PREFIX: 'bedrock/',
           TABLE: `${envPrefix}open-webui-metering`,
+          // Where the capability list is served from. The list is NOT in this
+          // environment: the alias pins a version whose environment is frozen,
+          // so the refresher could change it only by publishing a version and
+          // moving the alias, around the canary below. 'on' (the refresher is
+          // deployed): the refresher's row of the metering table when it holds
+          // a valid list, otherwise the packaged file. 'off': the packaged
+          // file, and the row is not read (gateway/served_caps.py). Always
+          // set, so that turning the refresher off is a change of this value
+          // and a row it left behind stops being served.
+          MODEL_CAPS_ROW: enableRefresh ? 'on' : 'off',
           JWKS_URL: `https://cognito-idp.${cdk.Aws.REGION}.amazonaws.com/${props.userPool.userPoolId}/.well-known/jwks.json`,
           ENFORCE_MODE: this.node.tryGetContext('meteringMode') === 'observe' ? 'OBSERVE' : 'ENFORCE',
           MAX_TOKENS_CLAMP: '8192',
@@ -209,7 +237,18 @@ export class GatewayStack extends cdk.Stack {
       });
       interceptorInvokeArn = alias.functionArn;
       this.meteringInterceptorAlias = alias;
-      this.meteringInterceptorFn = interceptor;
+
+      // KEEP, for good: these two exports are not read by any stack of this
+      // app any more. Earlier versions of the metering stack imported the
+      // function's ARN and name (its pricing refresher read the capability
+      // list from the function's configuration). CloudFormation refuses to
+      // delete an export that a deployed stack still imports, and the gateway
+      // stack is updated BEFORE the metering stack, so dropping them here
+      // would fail the gateway's update on every deployment made from such a
+      // version. exportValue keeps the names CDK generated for those
+      // references (infra/test/model-caps-row.test.ts holds them).
+      this.exportValue(interceptor.functionArn);
+      this.exportValue(interceptor.functionName);
     } else {
       interceptor = new lambda.Function(this, 'ModelsFilter', {
         runtime: lambda.Runtime.PYTHON_3_12,
@@ -313,14 +352,18 @@ export class GatewayStack extends cdk.Stack {
 
     // ── Opt-in: scheduled model-capability refresher ───────────────────────
     // Bedrock Mantle adds/moves models over time. When enabled, a scheduled
-    // Lambda re-probes the catalog and refreshes the interceptor's MODEL_CAPS
-    // (and re-snapshots the connector so new models route, not just list),
-    // with a collapse-guard + SNS diff. DEFAULT OFF: the base sample is
-    // unchanged unless `-c enableModelRefresh=true` is passed.
-    const enableRefresh =
-      this.node.tryGetContext('enableModelRefresh') === true ||
-      this.node.tryGetContext('enableModelRefresh') === 'true';
-
+    // Lambda re-probes the catalog, refreshes the served capability list and
+    // re-snapshots the connector so new models route, not just list, with a
+    // collapse-guard + SNS diff. DEFAULT OFF: the base sample is unchanged
+    // unless `-c enableModelRefresh=true` is passed (enableRefresh, above).
+    //
+    // Where the list is written depends on the metering module:
+    //  - base sample: the models filter's MODEL_CAPS variable. The gateway
+    //    invokes that function unqualified, so the update is what serves.
+    //  - metering module: one row of the metering table, which the interceptor
+    //    reads. The refresher touches no function, version or alias: the
+    //    interceptor's code and configuration change only by a deployment,
+    //    behind the canary.
     if (enableRefresh) {
       const refreshRateHours = Number(this.node.tryGetContext('modelRefreshRateHours') ?? 24);
 
@@ -329,28 +372,33 @@ export class GatewayStack extends cdk.Stack {
         displayName: `${envPrefix}open-webui model-refresh`,
       });
 
+      // The handler's directory (with the dependencies deploy.sh vendors into
+      // it), plus the rule and the packaged list it compares against.
+      const refresherDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-refresher-'));
+      fs.cpSync(path.join(__dirname, '..', '..', 'gateway', 'refresher'), refresherDir, { recursive: true });
+      fs.copyFileSync(servedCapsPath, path.join(refresherDir, 'served_caps.py'));
+      fs.copyFileSync(capsPath, path.join(refresherDir, 'model-capabilities.json'));
+
+      const meteringTableName = `${envPrefix}open-webui-metering`;
       const refresher = new lambda.Function(this, 'ModelRefresher', {
         runtime: lambda.Runtime.PYTHON_3_12,
         handler: 'index.handler',
-        code: lambda.Code.fromAsset(path.join(__dirname, '..', '..', 'gateway', 'refresher')),
+        code: lambda.Code.fromAsset(refresherDir),
         // The probe issues up to 5 signed calls per model across the catalog;
         // give it room but bound it.
         timeout: cdk.Duration.minutes(10),
         memorySize: 256,
         environment: {
-          INTERCEPTOR_FUNCTION_NAME: interceptor.functionName,
+          // Exactly one of the two: the store the list is written to.
+          ...(props.metering
+            ? { CAPS_TABLE: meteringTableName }
+            : { INTERCEPTOR_FUNCTION_NAME: interceptor.functionName }),
           GATEWAY_ID: this.gatewayId,
           CONNECTOR_TARGET_NAME: 'bedrock',
           CONNECTOR_ID: 'bedrock-mantle',
           MANTLE_REGION: mantleRegion,
           SNS_TOPIC_ARN: alertTopic.topicArn,
           COLLAPSE_MIN_RATIO: '0.5',
-          // Metering module: the gateway invokes the interceptor via a "live"
-          // alias pinned to a published (frozen-env) version. Updating $LATEST
-          // alone is invisible to traffic, so the refresher must publish a new
-          // version and repoint the alias. Absent (base sample) ⇒ gateway hits
-          // $LATEST directly and updating it is sufficient.
-          ...(this.meteringInterceptorAlias ? { INTERCEPTOR_ALIAS: this.meteringInterceptorAlias.aliasName } : {}),
         },
         logRetention: logs.RetentionDays.ONE_MONTH,
       });
@@ -360,21 +408,31 @@ export class GatewayStack extends cdk.Stack {
         actions: ['bedrock-mantle:*'],
         resources: ['*'],
       }));
-      // Update the interceptor's MODEL_CAPS (read to diff + write to apply). The
-      // function_updated_v2 waiter polls GetFunction; the alias-qualified read
-      // (GetFunctionConfiguration on :live) and publish-version + repoint-alias
-      // promotion need function + alias scope.
-      const interceptorArns = [interceptor.functionArn, `${interceptor.functionArn}:*`];
-      refresher.addToRolePolicy(new iam.PolicyStatement({
-        actions: [
-          'lambda:GetFunction',
-          'lambda:GetFunctionConfiguration',
-          'lambda:UpdateFunctionConfiguration',
-          'lambda:PublishVersion',
-          'lambda:UpdateAlias',
-        ],
-        resources: interceptorArns,
-      }));
+      if (props.metering) {
+        // The row, and only the row: read it (to diff) and write it (to
+        // apply). The table is named, not referenced: it belongs to the
+        // metering stack, which is deployed after this one. LeadingKeys
+        // confines both actions to the row's partition, so this role can read
+        // or write no policy, counter, ledger or price row. No lambda action:
+        // with the metering module the refresher cannot change the
+        // interceptor (infra/test/model-caps-row.test.ts).
+        refresher.addToRolePolicy(new iam.PolicyStatement({
+          actions: ['dynamodb:GetItem', 'dynamodb:PutItem'],
+          resources: [
+            `arn:${cdk.Aws.PARTITION}:dynamodb:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:table/${meteringTableName}`,
+          ],
+          conditions: {
+            'ForAllValues:StringEquals': { 'dynamodb:LeadingKeys': ['CONFIG#MODEL_CAPS'] },
+          },
+        }));
+      } else {
+        // The models filter's MODEL_CAPS: read to diff, write to apply, on the
+        // unqualified function. No version is published and no alias moved.
+        refresher.addToRolePolicy(new iam.PolicyStatement({
+          actions: ['lambda:GetFunctionConfiguration', 'lambda:UpdateFunctionConfiguration'],
+          resources: [interceptor.functionArn],
+        }));
+      }
       // Re-snapshot the connector target (list to find it, update to refresh).
       refresher.addToRolePolicy(new iam.PolicyStatement({
         actions: [
