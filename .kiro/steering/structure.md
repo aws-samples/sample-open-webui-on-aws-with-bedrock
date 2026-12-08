@@ -31,6 +31,7 @@ scripts/
   probe-model-capabilities.py       Regenerates model capability data
   diagnose-model-pricing.py         Runs the production pricing pipeline per model (why (un)priced)
   pricing-rate-diff.py              Pre-deploy effective-rate diff between two pricing snapshots
+  vendor-gateway-packages.sh        Installs the gateway functions' Python packages from their lock files
 docs/                               Deployment, integration, metering, cost, and upgrade guides
 deploy.sh                           End-to-end deployment/update entry point
 .env.example                        Safe application configuration template

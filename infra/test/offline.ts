@@ -52,14 +52,18 @@ export interface Synthesis {
   warnings: string[];
 }
 
-/** `cdk synth` over the whole app with exactly these arguments. Never throws. */
-export function synthesize(args: string[]): Synthesis {
+/**
+ * `cdk synth` over the whole app with exactly these arguments. Never throws.
+ * `without` names environment variables the synthesis runs without.
+ */
+export function synthesize(args: string[], without: string[] = []): Synthesis {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-synth-test-'));
   try {
     const r = spawnSync('npx', ['cdk', 'synth', '--quiet', '--output', outDir, ...args], {
       cwd: INFRA_DIR,
       encoding: 'utf-8',
       timeout: 180_000,
+      env: Object.fromEntries(Object.entries(process.env).filter(([name]) => !without.includes(name))),
     });
     const templates: Record<string, Template> = {};
     const warnings: string[] = [];

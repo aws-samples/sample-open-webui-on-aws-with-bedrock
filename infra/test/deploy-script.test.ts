@@ -74,6 +74,7 @@ exit 0
   // Stands for pip: installs, into --target, a directory and its metadata for each
   // `name==version` line of the -r file. STUB_PIP_RC is its exit status.
   pip3: `#!/bin/bash
+[ "$1" = "--version" ] && exit 0
 echo "pip3 $*" >> "$STUB_LOG"
 [ "\${STUB_PIP_RC:-0}" = 0 ] || exit "$STUB_PIP_RC"
 target=""; req=""; prev=""
@@ -154,7 +155,7 @@ function run(opts: {
     }
   }
   fs.copyFileSync(path.join(REPO, 'deploy.sh'), path.join(dir, 'deploy.sh'));
-  for (const f of ['scripts/deploy-settings.py', 'scripts/resolve-owui-image.py', 'config/app-settings.json']) {
+  for (const f of ['scripts/deploy-settings.py', 'scripts/resolve-owui-image.py', 'scripts/vendor-gateway-packages.sh', 'config/app-settings.json']) {
     fs.copyFileSync(path.join(REPO, f), path.join(dir, f));
   }
   for (const [name, body] of Object.entries(STUBS)) {
@@ -559,6 +560,9 @@ describe('deploy.sh ends at cdk deploy', () => {
   );
 });
 
+// deploy.sh holds none of this itself: it runs scripts/vendor-gateway-packages.sh, the
+// one command that does (test/gateway-packages.test.ts runs it alone). These tests keep
+// to what a deployment sees of it.
 describe('deploy.sh vendors the gateway functions\' packages from their lock files', () => {
   const saved = { openWebuiImage: DIGEST, appHost: HOST };
   const PROVISIONER = 'gateway/provisioner';
@@ -736,15 +740,21 @@ describe('deploy.sh vendors the gateway functions\' packages from their lock fil
   });
 
   test('the wheels asked for are those of the functions as the stack declares them', () => {
-    // --platform and --python-version in deploy.sh name x86_64 and Python 3.12. A function
-    // moved to another runtime or to arm64 needs the install command moved with it.
+    // The command asks pip for x86_64 and Python 3.12 (test/gateway-packages.test.ts holds
+    // its flags to the stack's). A function moved to another runtime or to arm64 needs the
+    // install moved with it.
     const stack = fs.readFileSync(path.join(REPO, 'infra', 'lib', 'gateway-stack.ts'), 'utf-8');
-    for (const d of ['provisioner', 'refresher']) {
-      const at = stack.indexOf(`'gateway', '${d}'`);
+    for (const [id, d] of [['TargetProvisioner', 'provisioner'], ['ModelRefresher', 'refresher']]) {
+      const at = stack.indexOf(`new lambda.Function(this, '${id}'`);
       expect(at).toBeGreaterThan(0);
-      const props = stack.slice(stack.lastIndexOf('new lambda.Function', at), stack.indexOf('});', at));
+      // The function's properties: up to the first line that is only the closing of the call.
+      const props = stack.slice(at, at + stack.slice(at).search(/^\s*\}\);$/m));
       expect(props).toContain('lambda.Runtime.PYTHON_3_12');
       expect(props).not.toMatch(/architecture\s*:/);
+      // The directory is packaged in one place, and through the check.
+      const sites = stack.split(`'gateway', '${d}'`);
+      expect(sites).toHaveLength(2);
+      expect(sites[0].slice(-90)).toContain('vendoredPackagesDir(');
     }
   });
 });

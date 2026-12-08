@@ -102,7 +102,8 @@ assets at deploy time and served from S3/CloudFront; none run server-side.
 
 The sample adds no Python dependencies to the container: the Claude pipe and
 seeder use the boto3 version already shipped in the official Open WebUI image.
-(At deploy time, `deploy.sh` vendors boto3/botocore — and requests, for the
+(At deploy time, `deploy.sh` vendors, with
+`scripts/vendor-gateway-packages.sh`, boto3/botocore — and requests, for the
 opt-in refresher — into the gateway Lambda assets per their `requirements.txt`
 files; Apache-2.0, not redistributed in this repository.)
 

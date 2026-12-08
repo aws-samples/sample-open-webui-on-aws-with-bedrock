@@ -693,83 +693,19 @@ if [[ "${METERING:-off}" == "on" ]]; then
 fi
 
 # ── Vendor the gateway functions' Python packages ───────────
-# The Lambda python3.12 runtime bundles boto3 < 1.43, which does not know the
-# AgentCore "inference" gateway-target parameter, so each function's asset
-# carries its own packages (gitignored; installed here at deploy time).
-#
-# requirements.txt in each directory is a lock file: exact versions with
-# hashes, compiled from requirements.in by the command its header names. pip
-# installs nothing whose hash is not in it. The wheels asked for are the
-# function's (CPython 3.12 on x86_64 Linux, as infra/lib/gateway-stack.ts
-# declares it), not this machine's, so the asset is the same wherever the
-# script runs. The directory's .vendored file holds the lock file's SHA-256
-# with the platform asked for, and the names installed: a lock file or a
-# platform that changed since, or a name that is gone, installs again, and
-# what the last install left is removed first.
-VENDOR_WHEELS=(--platform manylinux2014_x86_64 --implementation cp --python-version 3.12)
-vendored_from() {   # vendored_from DIR KEY: DIR holds what the install recorded as KEY left
-  local dir=$1 want=$2 have name names=0
-  [[ -f "$dir/.vendored" ]] || return 1
-  {
-    read -r have || return 1
-    [[ "$have" == "$want" ]] || return 1
-    while read -r name || [[ -n "$name" ]]; do
-      [[ -n "$name" && -e "$dir/$name" ]] || return 1
-      names=$((names + 1))
-    done
-  } < "$dir/.vendored"
-  [[ $names -gt 0 ]]
-}
-vendor_requirements() {   # vendor_requirements DIR WHAT
-  local dir=$1 what=$2 want tmp path name names=()
-  want=$(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' \
-    "$dir/requirements.txt") || { err "Cannot read $dir/requirements.txt."; exit 1; }
-  want="$want ${VENDOR_WHEELS[*]}"
-  if vendored_from "$dir" "$want"; then
-    log "$what packages already vendored from this requirements.txt"
-    return 0
-  fi
-  tmp=$(mktemp -d)
-  if ! $PIP install --quiet --no-compile --require-hashes --only-binary=:all: "${VENDOR_WHEELS[@]}" \
-      --target "$tmp" -r "$dir/requirements.txt"; then
-    rm -rf "$tmp"
-    err "Failed to vendor the $what packages (need python3 + pip and the package index)."
-    exit 1
-  fi
-  if [[ -z "$(ls -A "$tmp")" ]]; then
-    rm -rf "$tmp"
-    err "pip installed nothing for the $what from $dir/requirements.txt."
-    exit 1
-  fi
-  if [[ -f "$dir/.vendored" ]]; then
-    while read -r name || [[ -n "$name" ]]; do
-      if [[ -n "$name" && "$name" != */* && "$name" != .* ]]; then rm -rf -- "${dir:?}/$name"; fi
-    done < <(tail -n +2 "$dir/.vendored")
-    rm -f "$dir/.vendored"
-  fi
-  for path in "$tmp"/*; do
-    name=$(basename "$path")
-    # A tree vendored before .vendored existed: the same package's older metadata goes too.
-    if [[ "$name" == *-*.dist-info ]]; then rm -rf -- "${dir:?}/${name%%-*}"-*.dist-info; fi
-    rm -rf -- "${dir:?}/$name"
-    mv "$path" "$dir/" || { rm -rf "$tmp"; err "Cannot write the $what packages into $dir."; exit 1; }
-    names+=("$name")
-  done
-  rm -rf "$tmp"
-  printf '%s\n' "$want" "${names[@]}" > "$dir/.vendored"
-  log "$what packages vendored into ${dir#"$SCRIPT_DIR"/}"
-}
-
-header "Vendoring provisioner dependencies"
-PIP="python3 -m pip"; command -v pip3 >/dev/null 2>&1 && PIP="pip3"
-vendor_requirements "$SCRIPT_DIR/gateway/provisioner" "provisioner"
-
-# The opt-in model-refresher Lambda (enableModelRefresh) also needs a current
-# boto3 + requests. Only vendor when the flag is on, so default deploys stay lean.
+# The provisioner's asset (and, when it is on, the model refresher's) carries
+# its own boto3: scripts/vendor-gateway-packages.sh installs each directory's
+# lock file beside the handler and says why. The synthesis refuses a directory
+# that command has not filled, so a `cdk deploy` without this script runs it
+# first. The refresher's packages are vendored only when the flag is on, so
+# default deploys stay lean.
+header "Vendoring gateway function dependencies"
+VENDOR_ARGS=()
 if [[ "$(cd "$INFRA_DIR" && npx --no-install cdk context 2>/dev/null | grep -c 'enableModelRefresh.*true')" != "0" \
       || "${ENABLE_MODEL_REFRESH:-false}" == "true" ]]; then
-  vendor_requirements "$SCRIPT_DIR/gateway/refresher" "refresher"
+  VENDOR_ARGS+=(--refresher)
 fi
+bash "$SCRIPT_DIR/scripts/vendor-gateway-packages.sh" ${VENDOR_ARGS[@]+"${VENDOR_ARGS[@]}"} || exit 1
 
 # ── CDK Deploy ──────────────────────────────────────────────
 header "CDK Deploy"

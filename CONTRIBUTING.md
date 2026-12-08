@@ -64,11 +64,15 @@ for any authenticated UI capture.
 `gateway/provisioner/requirements.txt` and `gateway/refresher/requirements.txt`
 are lock files: exact versions with hashes, generated from the
 `requirements.in` beside each (the command is in the file's header; run it
-from the repository root, with `--upgrade` to move the versions). `deploy.sh`
-installs them with `--require-hashes` as the functions' platform (CPython
-3.12 on x86_64 Linux), and installs again when a lock file has changed since
-the last deploy. Change a range in `requirements.in`, regenerate, and commit
-both files.
+from the repository root, with `--upgrade` to move the versions).
+`scripts/vendor-gateway-packages.sh` (which `deploy.sh` runs; `--refresher`
+adds the refresher's) installs them with `--require-hashes` as the functions'
+platform (CPython 3.12 on x86_64 Linux), and installs again when a lock file
+has changed since its last run. The packages are not in git, and the Gateway
+stack refuses to synthesize a function whose directory does not hold the
+packages of its current lock file. Change a range in `requirements.in`,
+regenerate, commit both files, and run the command again before the next
+synthesis or test run in that checkout.
 
 ### Metering Python
 
@@ -84,7 +88,8 @@ python3 -m venv .venv
 
 ### CDK infrastructure
 
-These need no AWS credentials and make no AWS call. `synth:offline` pins a
+These need no AWS credentials and make no AWS call; the vendoring command
+needs Python 3 with pip and the package index. `synth:offline` pins a
 placeholder account, `us-east-1`, and that region's CloudFront origin-facing
 prefix list id, with lookups off; `infra/cdk.json` answers the
 availability-zone lookup for the placeholder. It also names a placeholder
@@ -96,8 +101,16 @@ npm ci
 npm run build
 npx tsc --noEmit
 npm test
+../scripts/vendor-gateway-packages.sh   # add --refresher for -c enableModelRefresh=true
 npm run synth:offline
 ```
+
+The Gateway stack packages two functions with their own Python packages,
+which are not in git, and refuses to synthesize until the command has
+installed them from the current lock files. In a checkout where it has never
+run, the tests stand in a placeholder for the length of a run, which counts
+nowhere else; where it has run, they use what it left, so after a lock file
+changes they refuse, as a synthesis does, until it has run again.
 
 Synthesis with metering on packages the built console, so build it first
 (next section), then, from `infra/`:
@@ -124,6 +137,7 @@ npm run build
 
 ```bash
 bash -n deploy.sh
+bash -n scripts/vendor-gateway-packages.sh
 ```
 
 ## Pull-request expectations

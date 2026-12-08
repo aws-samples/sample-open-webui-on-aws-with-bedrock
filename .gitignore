@@ -62,6 +62,10 @@ gateway/refresher/urllib3*
 gateway/refresher/six*
 gateway/refresher/bin/
 gateway/refresher/__pycache__/
+
+# What a test run puts in the two directories above while the packages are
+# not vendored, and takes away (infra/test/gateway-packages-placeholder.ts).
+gateway/*/vendored-placeholder-written-by-the-tests
 infra/cdk.out.baseline/
 infra/cdk.out.g0off/
 infra/cdk.out.g0on/

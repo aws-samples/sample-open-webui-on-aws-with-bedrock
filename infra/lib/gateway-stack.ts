@@ -14,6 +14,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { Construct } from 'constructs';
+import { vendoredPackagesDir } from './vendored-packages';
 
 export interface GatewayStackProps extends cdk.StackProps {
   userPool: cognito.UserPool;
@@ -315,7 +316,12 @@ export class GatewayStack extends cdk.Stack {
     const provisioner = new lambda.Function(this, 'TargetProvisioner', {
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: 'index.handler',
-      code: lambda.Code.fromAsset(path.join(__dirname, '..', '..', 'gateway', 'provisioner')),
+      // The handler with its own boto3 beside it. Not in git: refused here
+      // unless the command has installed the directory's current lock file.
+      code: lambda.Code.fromAsset(vendoredPackagesDir(
+        path.join(__dirname, '..', '..', 'gateway', 'provisioner'),
+        'scripts/vendor-gateway-packages.sh',
+      )),
       timeout: cdk.Duration.minutes(6),
       memorySize: 256,
       logRetention: logs.RetentionDays.ONE_MONTH,
@@ -372,10 +378,15 @@ export class GatewayStack extends cdk.Stack {
         displayName: `${envPrefix}open-webui model-refresh`,
       });
 
-      // The handler's directory (with the dependencies deploy.sh vendors into
-      // it), plus the rule and the packaged list it compares against.
+      // The handler's directory (with the packages the command vendors into
+      // it, refused here when they are absent or stale), plus the rule and
+      // the packaged list it compares against.
+      const refresherSource = vendoredPackagesDir(
+        path.join(__dirname, '..', '..', 'gateway', 'refresher'),
+        'scripts/vendor-gateway-packages.sh --refresher',
+      );
       const refresherDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-refresher-'));
-      fs.cpSync(path.join(__dirname, '..', '..', 'gateway', 'refresher'), refresherDir, { recursive: true });
+      fs.cpSync(refresherSource, refresherDir, { recursive: true });
       fs.copyFileSync(servedCapsPath, path.join(refresherDir, 'served_caps.py'));
       fs.copyFileSync(capsPath, path.join(refresherDir, 'model-capabilities.json'));
 
