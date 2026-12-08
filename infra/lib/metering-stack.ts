@@ -19,10 +19,10 @@ import * as ssm from 'aws-cdk-lib/aws-ssm';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import { Construct } from 'constructs';
 import { MeteringConsole } from './metering-console';
+import { TemporaryDirectoryCode } from './temporary-asset';
 
 /**
  * The `Reason` values with which the interceptor, in ENFORCE, answers 503 or
@@ -91,17 +91,21 @@ export class MeteringStack extends cdk.Stack {
     // (Requirement 8.2). Unpriced models debit tokens at $0 and raise the
     // UnpricedModel alarm — never a silent guess (design M3/D4).
     const pricingSrcDir = path.join(__dirname, '..', '..', 'metering', 'pricing');
-    const stageWithPricing = (prefix: string, handlerDir: string): string => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    // Each package is put together in a directory that is gone once CDK has
+    // copied it into the output directory (lib/temporary-asset.ts): a
+    // synthesis leaves no copy of it in the system's temporary directory.
+    // `add` writes what one function needs beside its handler and the
+    // pricing package.
+    const stageWithPricing = (
+      prefix: string, handlerDir: string, add?: (dir: string) => void,
+    ): lambda.Code => new TemporaryDirectoryCode(prefix, (dir) => {
       fs.copyFileSync(path.join(handlerDir, 'index.py'), path.join(dir, 'index.py'));
       fs.mkdirSync(path.join(dir, 'pricing'));
       for (const f of fs.readdirSync(pricingSrcDir).filter((n) => n.endsWith('.py'))) {
         fs.copyFileSync(path.join(pricingSrcDir, f), path.join(dir, 'pricing', f));
       }
-      return dir;
-    };
-    const debitStagingDir = stageWithPricing(
-      'metering-debit-', path.join(__dirname, '..', '..', 'metering', 'debit'));
+      add?.(dir);
+    });
 
     // ── The single metering table ──────────────────────────────────────────
     this.table = new dynamodb.Table(this, 'MeteringTable', {
@@ -176,7 +180,8 @@ export class MeteringStack extends cdk.Stack {
       functionName: `${envPrefix}open-webui-metering-debit`,
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: 'index.handler',
-      code: lambda.Code.fromAsset(debitStagingDir),
+      code: stageWithPricing(
+        'metering-debit-', path.join(__dirname, '..', '..', 'metering', 'debit')),
       timeout: cdk.Duration.seconds(30),
       memorySize: 256,
       environment: {
@@ -456,8 +461,8 @@ export class MeteringStack extends cdk.Stack {
       handler: 'index.handler',
       // With the pricing package: the reconciler joins a ledger model id to
       // the bill's model name through pricing/identity.py.
-      code: lambda.Code.fromAsset(stageWithPricing(
-        'metering-reconciler-', path.join(__dirname, '..', '..', 'metering', 'reconciler'))),
+      code: stageWithPricing(
+        'metering-reconciler-', path.join(__dirname, '..', '..', 'metering', 'reconciler')),
       timeout: cdk.Duration.minutes(5),
       memorySize: 512,
       environment: {
@@ -497,21 +502,24 @@ export class MeteringStack extends cdk.Stack {
     //    the _UNMATCHED review queue. Operator overrides (PRICING#/OVERRIDE)
     //    are written by the admin API, win at settle time, and are never
     //    touched by a refresh.
-    const refresherStagingDir = stageWithPricing(
-      'metering-pricing-refresher-', path.join(__dirname, '..', '..', 'metering', 'pricing-refresher'));
     // The coverage join reads the capability list the gateway serves by the
     // rule the interceptor itself follows (gateway/served_caps.py, contract
     // §8): the model refresher's row of this table where that refresher is
     // deployed and the row holds a valid list, otherwise the packaged
     // capability matrix. Stage the rule and the matrix beside the handler so
     // both resolve in the Lambda task root.
-    fs.copyFileSync(
-      path.join(__dirname, '..', '..', 'config', 'model-capabilities.json'),
-      path.join(refresherStagingDir, 'model-capabilities.json'),
-    );
-    fs.copyFileSync(
-      path.join(__dirname, '..', '..', 'gateway', 'served_caps.py'),
-      path.join(refresherStagingDir, 'served_caps.py'),
+    const pricingRefresherCode = stageWithPricing(
+      'metering-pricing-refresher-', path.join(__dirname, '..', '..', 'metering', 'pricing-refresher'),
+      (dir) => {
+        fs.copyFileSync(
+          path.join(__dirname, '..', '..', 'config', 'model-capabilities.json'),
+          path.join(dir, 'model-capabilities.json'),
+        );
+        fs.copyFileSync(
+          path.join(__dirname, '..', '..', 'gateway', 'served_caps.py'),
+          path.join(dir, 'served_caps.py'),
+        );
+      },
     );
     // The same context flag, and so the same value, as the interceptor's
     // MODEL_CAPS_ROW in the gateway stack (infra/test/model-caps-row.test.ts).
@@ -522,7 +530,7 @@ export class MeteringStack extends cdk.Stack {
       functionName: `${envPrefix}open-webui-metering-pricing-refresher`,
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: 'index.handler',
-      code: lambda.Code.fromAsset(refresherStagingDir),
+      code: pricingRefresherCode,
       timeout: cdk.Duration.minutes(5),
       memorySize: 512,
       environment: {
@@ -654,8 +662,8 @@ export class MeteringStack extends cdk.Stack {
       functionName: `${envPrefix}open-webui-metering-admin`,
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: 'index.handler',
-      code: lambda.Code.fromAsset(stageWithPricing(
-        'metering-admin-', path.join(__dirname, '..', '..', 'metering', 'admin-api'))),
+      code: stageWithPricing(
+        'metering-admin-', path.join(__dirname, '..', '..', 'metering', 'admin-api')),
       timeout: cdk.Duration.seconds(15),
       memorySize: 512,
       environment: {

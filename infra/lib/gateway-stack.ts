@@ -11,9 +11,9 @@ import * as cr from 'aws-cdk-lib/custom-resources';
 import * as scheduler from 'aws-cdk-lib/aws-scheduler';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import { Construct } from 'constructs';
+import { TemporaryDirectoryCode } from './temporary-asset';
 import { vendoredPackagesDir } from './vendored-packages';
 
 export interface GatewayStackProps extends cdk.StackProps {
@@ -154,26 +154,29 @@ export class GatewayStack extends cdk.Stack {
       });
 
       const v2Dir = path.join(__dirname, '..', '..', 'gateway', 'metering-interceptor');
-      const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'metering-interceptor-'));
-      // Bundle the big JSON config beside the handler (4 KB env ceiling) and
-      // the shared pricing package (metering/pricing) — the admission estimate
-      // resolves rates from the DynamoDB catalog through the same resolver as
-      // the settle path; no bundled price snapshot (single-source design D6).
-      fs.copyFileSync(path.join(v2Dir, 'index.py'), path.join(stagingDir, 'index.py'));
-      fs.copyFileSync(capsPath, path.join(stagingDir, 'model-capabilities.json'));
-      // The one rule that says which capability list is served (the packaged
-      // file above, or the model refresher's row of the metering table).
-      fs.copyFileSync(servedCapsPath, path.join(stagingDir, 'served_caps.py'));
       const pricingSrcDir = path.join(__dirname, '..', '..', 'metering', 'pricing');
-      fs.mkdirSync(path.join(stagingDir, 'pricing'));
-      for (const f of fs.readdirSync(pricingSrcDir).filter((n) => n.endsWith('.py'))) {
-        fs.copyFileSync(path.join(pricingSrcDir, f), path.join(stagingDir, 'pricing', f));
-      }
+      // The package is put together in a directory that is gone once CDK has
+      // copied it into the output directory (lib/temporary-asset.ts).
+      const interceptorCode = new TemporaryDirectoryCode('metering-interceptor-', (stagingDir) => {
+        // Bundle the big JSON config beside the handler (4 KB env ceiling) and
+        // the shared pricing package (metering/pricing) — the admission estimate
+        // resolves rates from the DynamoDB catalog through the same resolver as
+        // the settle path; no bundled price snapshot (single-source design D6).
+        fs.copyFileSync(path.join(v2Dir, 'index.py'), path.join(stagingDir, 'index.py'));
+        fs.copyFileSync(capsPath, path.join(stagingDir, 'model-capabilities.json'));
+        // The one rule that says which capability list is served (the packaged
+        // file above, or the model refresher's row of the metering table).
+        fs.copyFileSync(servedCapsPath, path.join(stagingDir, 'served_caps.py'));
+        fs.mkdirSync(path.join(stagingDir, 'pricing'));
+        for (const f of fs.readdirSync(pricingSrcDir).filter((n) => n.endsWith('.py'))) {
+          fs.copyFileSync(path.join(pricingSrcDir, f), path.join(stagingDir, 'pricing', f));
+        }
+      });
       interceptor = new lambda.Function(this, 'MeteringInterceptor', {
         functionName: `${envPrefix}open-webui-gw-metering-interceptor`,
         runtime: lambda.Runtime.PYTHON_3_12,
         handler: 'index.lambda_handler',
-        code: lambda.Code.fromAsset(stagingDir),
+        code: interceptorCode,
         timeout: cdk.Duration.seconds(10),
         memorySize: 256,
         environment: {
@@ -385,16 +388,21 @@ export class GatewayStack extends cdk.Stack {
         path.join(__dirname, '..', '..', 'gateway', 'refresher'),
         'scripts/vendor-gateway-packages.sh --refresher',
       );
-      const refresherDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-refresher-'));
-      fs.cpSync(refresherSource, refresherDir, { recursive: true });
-      fs.copyFileSync(servedCapsPath, path.join(refresherDir, 'served_caps.py'));
-      fs.copyFileSync(capsPath, path.join(refresherDir, 'model-capabilities.json'));
+      // A copy with the two files added, never the directory itself: nothing
+      // is written beside the handler in the working tree, and the copy is
+      // gone once CDK has copied it into the output directory
+      // (lib/temporary-asset.ts).
+      const refresherCode = new TemporaryDirectoryCode('model-refresher-', (refresherDir) => {
+        fs.cpSync(refresherSource, refresherDir, { recursive: true });
+        fs.copyFileSync(servedCapsPath, path.join(refresherDir, 'served_caps.py'));
+        fs.copyFileSync(capsPath, path.join(refresherDir, 'model-capabilities.json'));
+      });
 
       const meteringTableName = `${envPrefix}open-webui-metering`;
       const refresher = new lambda.Function(this, 'ModelRefresher', {
         runtime: lambda.Runtime.PYTHON_3_12,
         handler: 'index.handler',
-        code: lambda.Code.fromAsset(refresherDir),
+        code: refresherCode,
         // The probe issues up to 5 signed calls per model across the catalog;
         // give it room but bound it.
         timeout: cdk.Duration.minutes(10),
