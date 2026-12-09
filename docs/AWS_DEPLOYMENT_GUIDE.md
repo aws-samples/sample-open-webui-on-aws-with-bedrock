@@ -687,6 +687,12 @@ architecture rather than describing the default as compliant.
   `bedrock-mantle:*` permissions on `*` in this implementation.
 - The Fargate task role has scoped bucket/secret access plus Mantle discovery
   permissions and log permissions.
+- The Fargate task execution role reads the secrets the task definition
+  names and the two that earlier task-definition revisions name, writes the
+  container's log stream, and can pull the GuardDuty security agent from
+  Amazon ECR
+  ([Amazon GuardDuty Runtime Monitoring](#amazon-guardduty-runtime-monitoring)).
+  It can pull from no repository of another name.
 - AgentCore Policy and Bedrock Guardrails are not deployed by default.
 - Cognito self-sign-up is off unless the deployment passes `--self-signup`.
 - With metering, the canary app client that the gateway also trusts offers only
@@ -753,6 +759,62 @@ Before any use outside a disposable evaluation environment:
 - establish alerts, runbooks, incident response, and cost ownership.
 
 The sample's alarms and defaults are starting evidence, not certification.
+
+### Amazon GuardDuty Runtime Monitoring
+
+The sample does not turn GuardDuty on and adds no agent. Where the account or
+its organization has Runtime Monitoring on and GuardDuty manages the security
+agent for Fargate (automated agent configuration, or a cluster tagged
+`GuardDutyManaged`:`true`), GuardDuty adds the agent as a sidecar container to
+the tasks of each new service deployment, and the image is pulled with the
+task execution role. The Open WebUI image is not in Amazon ECR, so this pull is the role's
+only Amazon ECR permission:
+
+| Action | Resource | Why |
+|---|---|---|
+| `ecr:GetAuthorizationToken` | `*` | The action takes no resource. |
+| `ecr:BatchCheckLayerAvailability`, `ecr:GetDownloadUrlForLayer`, `ecr:BatchGetImage` | `arn:<partition>:ecr:<region>:*:repository/aws-guardduty-agent-fargate` | See below. |
+
+The agent's repository has this name in every Region and is in an AWS account
+that differs by Region. The account is a wildcard so that a Region AWS adds
+later needs no change here. It also matches a repository of this name in any
+other account, which the role can pull only if that account's repository
+policy allows it and a task definition names the image.
+
+Without the pull the task still runs, but without the agent: the sidecar
+stops with `CannotPullContainerError`, and the cluster's Runtime Monitoring
+coverage reads Unhealthy.
+
+- **No new task is forced.** A deployment that takes this grant as an update
+  keeps its running tasks, which have no agent until they are next replaced.
+  To replace them now:
+
+  ```bash
+  aws ecs update-service --cluster open-webui-cluster \
+    --service "$(aws cloudformation describe-stacks --stack-name OpenWebUI-Compute \
+      --query "Stacks[0].Outputs[?OutputKey=='ServiceName'].OutputValue" --output text \
+      --profile YOUR_PROFILE --region us-east-1)" \
+    --force-new-deployment --profile YOUR_PROFILE --region us-east-1
+  ```
+
+  For a named environment the stack is `OpenWebUI-Dev-Compute` or
+  `OpenWebUI-Prod-Compute` and the cluster is `dev-open-webui-cluster` or
+  `prod-open-webui-cluster`.
+- **Telemetry needs no grant, and must not be denied.** The agent sends what
+  it collects with `guardduty:SendSecurityTelemetry` as the task execution
+  role. No policy of the sample allows or denies that action. A service
+  control policy, or a permissions boundary on the role, that denies it or
+  does not allow it stops the telemetry, and the coverage reads Unhealthy
+  although the agent runs.
+- **Network.** The sample changes nothing for the agent. The tasks reach
+  Amazon ECR through the VPC's two Amazon ECR interface endpoints and the
+  image layers through its Amazon S3 gateway endpoint, and the task security
+  group allows all outbound traffic. GuardDuty sets up the agent's connection
+  for the telemetry itself: a link-local address, or a `guardduty-data` VPC
+  endpoint that it creates.
+
+GuardDuty's requirements are in
+[Prerequisites for AWS Fargate (Amazon ECS only) support](https://docs.aws.amazon.com/guardduty/latest/ug/prereq-runtime-monitoring-ecs-support.html).
 
 ## Operations
 

@@ -20,6 +20,7 @@ import { Asset } from 'aws-cdk-lib/aws-s3-assets';
 import { IMAGE_BY_DIGEST, checkedAppEnv, operatorDefaultsFor } from './app-settings';
 import { appEdge } from './app-edge';
 import { alarmNamePrefix } from './alarm-notification';
+import { guardDutyAgentPullStatements } from './guardduty-agent-pull';
 
 export interface ComputeStackProps extends cdk.StackProps {
   vpc: ec2.Vpc;
@@ -395,6 +396,11 @@ export class ComputeStack extends cdk.Stack {
     // granted by the `secrets` entry itself.
     cognitoClientSecret.grantRead(taskDefinition.executionRole!);
 
+    // The pull of the GuardDuty Runtime Monitoring agent, which GuardDuty adds
+    // to the task where the account has it on (lib/guardduty-agent-pull.ts).
+    const executionRole = taskDefinition.executionRole!;
+    for (const statement of guardDutyAgentPullStatements(this)) executionRole.addToPrincipalPolicy(statement);
+
     // =====================
     // Internal ALB (private subnets — not internet-facing)
     // CloudFront connects via VPC origin
@@ -436,6 +442,13 @@ export class ComputeStack extends cdk.Stack {
       // 20+ minutes of churn.
       bakeTime: cdk.Duration.minutes(5),
     });
+
+    // The first task starts only once the execution role holds everything
+    // above. CloudFormation otherwise orders the service after the role but
+    // not after the role's policy, and a task started in between cannot read
+    // its secrets or pull the GuardDuty agent. The dependency is on the
+    // service's construct, so its scaling target and policies carry it too.
+    this.fargateService.node.addDependency(executionRole);
 
     const targetGroup = new elbv2.ApplicationTargetGroup(this, 'TargetGroup', {
       vpc,
