@@ -22,6 +22,34 @@ import { appEdge } from './app-edge';
 import { alarmNamePrefix } from './alarm-notification';
 import { guardDutyAgentPullStatements } from './guardduty-agent-pull';
 
+/** The logical id of the Compute stack's AWS::ECS::TaskDefinition (see where it is set). */
+export const TASK_DEFINITION_LOGICAL_ID = 'TaskDefB';
+
+/**
+ * The family of the task definition, by Compute stack name (bin/app.ts names
+ * the three). Each is the name CDK gave from the path `<stack>/TaskDef`, which
+ * existing deployments have revisions under.
+ */
+export const TASK_DEFINITION_FAMILIES: Record<string, string> = {
+  'OpenWebUI-Compute': 'OpenWebUIComputeTaskDefD509BE51',
+  'OpenWebUI-Dev-Compute': 'OpenWebUIDevComputeTaskDefF1B07D34',
+  'OpenWebUI-Prod-Compute': 'OpenWebUIProdComputeTaskDefDF0D04F9',
+};
+
+/**
+ * The family for a Compute stack. A stack under another name has no family
+ * here and is refused: a new environment names its own, in the table above.
+ */
+export function taskDefinitionFamily(stackName: string): string {
+  if (!Object.prototype.hasOwnProperty.call(TASK_DEFINITION_FAMILIES, stackName)) {
+    throw new Error(
+      `No task definition family for the stack "${stackName}". `
+      + 'Add one to TASK_DEFINITION_FAMILIES (lib/compute-stack.ts): a name no other stack in the account and Region uses.',
+    );
+  }
+  return TASK_DEFINITION_FAMILIES[stackName];
+}
+
 export interface ComputeStackProps extends cdk.StackProps {
   vpc: ec2.Vpc;
   ecsSecurityGroup: ec2.SecurityGroup;
@@ -201,7 +229,25 @@ export class ComputeStack extends cdk.Stack {
     // =====================
     // Task Definition
     // =====================
-    const taskDefinition = new ecs.FargateTaskDefinition(this, 'TaskDef', { cpu, memoryLimitMiB, taskRole });
+    // The family is written out, per Compute stack, as the value CDK derived
+    // from the construct path until now: a deployment keeps the family whose
+    // revisions its service runs, whatever the construct is called later. The
+    // three environments keep one family each, so two of them in one account
+    // and Region never register revisions into each other's.
+    const family = taskDefinitionFamily(this.stackName);
+    // The construct id stays `TaskDef`: the execution role is its child, and
+    // the revisions a service returns to on a failed deployment run as that
+    // role, so the role must not be removed and made again.
+    const taskDefinition = new ecs.FargateTaskDefinition(this, 'TaskDef', { family, cpu, memoryLimitMiB, taskRole });
+    // The task definition alone has a logical id of its own. CloudFormation
+    // replaces an AWS::ECS::TaskDefinition on almost any change, and refuses
+    // every replacement in an update made with rollback off. Under a new
+    // logical id with the same family the update is an addition (the next
+    // revision of the family) and a removal (the revision the stack made
+    // before, which the service no longer runs), and the service's circuit
+    // breaker still returns it to the revision it ran if the new one does not
+    // start. Changing this id again does the same once more.
+    (taskDefinition.node.defaultChild as ecs.CfnTaskDefinition).overrideLogicalId(TASK_DEFINITION_LOGICAL_ID);
 
     const logGroup = new logs.LogGroup(this, 'LogGroup', {
       logGroupName: `/ecs/${envPrefix}open-webui`,
