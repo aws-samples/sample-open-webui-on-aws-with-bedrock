@@ -244,56 +244,69 @@ for diagnosis if policy allows.
 
 ## The inference target's hand-over
 
-Releases before this one made the gateway's inference target with a custom
-resource; from this one it is CloudFormation's type
-`AWS::BedrockAgentCore::GatewayTarget`. The release that brings the type also
-carries the hand-over: its first update deletes the custom resource's target
-and creates the type's, and the gateway has no `READY` target for about
-10 seconds. The
-[gateway guide](GATEWAY_INTEGRATION_GUIDE.md#the-first-update-from-a-release-with-the-custom-resource)
-has what the update does and the failures; the section before it there has
-what the deploying role needs. The commands below name the gateway stack
-`OpenWebUI-Gateway`; a deployment with a named environment has its prefix in
-the stack's name.
+The gateway's inference target is CloudFormation's type
+`AWS::BedrockAgentCore::GatewayTarget` (`InferenceTarget` in the gateway
+stack). Earlier releases made it with a custom resource (`MantleTarget`) and
+a function of the stack. One release, the hand-over release, carries both: its
+first update deletes the custom resource's target and creates the type's.
+This release has only the type. **A deployment made before the hand-over
+release must deploy that release first, then this one.** The commands below
+name the gateway stack `OpenWebUI-Gateway`; a deployment with a named
+environment has its prefix in the stack's name.
 
-- **Before the upgrade, check that the existing target reads `READY`:**
+- **Which of the two a deployment is:**
 
   ```bash
-  aws bedrock-agentcore-control list-gateway-targets \
-    --gateway-identifier "$(aws cloudformation describe-stacks --stack-name OpenWebUI-Gateway \
-      --query "Stacks[0].Outputs[?OutputKey=='GatewayId'].OutputValue" --output text)" \
-    --query "items[].[name,targetId,status]" --output text
+  aws cloudformation list-stack-resources --stack-name OpenWebUI-Gateway \
+    --query "StackResourceSummaries[?LogicalResourceId=='InferenceTarget' || LogicalResourceId=='MantleTarget'].[LogicalResourceId,ResourceType,ResourceStatus]" \
+    --output text
   ```
 
-  One target, `bedrock`, `READY`. Do not upgrade over a target in another
-  status: the same connector on the same gateway and role is what the type
-  creates seconds after the old target is deleted. With the model refresher
-  on, do not upgrade while its scheduled run is updating the target.
-- **Do not skip the hand-over release.** A later release has no custom
-  resource. Deployed over a release that still has the custom resource's
-  target, its create of the type's target finds the name `bedrock` in use
-  (`CREATE_FAILED`, `AlreadyExists`, 409), and the update rolls back with the
-  earlier target untouched and serving. Deploy the hand-over release first,
-  then the later one.
-- **If the hand-over update ends `UPDATE_ROLLBACK_FAILED`,** the failed
-  resource is `MantleTarget`, with a reason that says a target named
-  `bedrock` already exists or was not made by this resource. When the type's
-  target is `FAILED`, the gateway serves no model until you act; when it is
-  `READY`, it keeps serving. For both:
+  `InferenceTarget` in the answer with the status `CREATE_COMPLETE` or
+  `UPDATE_COMPLETE`: the hand-over is done, with or without `MantleTarget`
+  beside it. Deploy this release. Its update removes
+  `MantleTarget`, the function behind it, and their roles, and does not
+  touch the target: same ID, `READY` throughout.
+
+  `MantleTarget` alone: deploy the hand-over release first (next point).
+- **The hand-over release** is the commit before the one that removed the
+  custom resource's function (the directory gateway/provisioner) from this
+  repository:
 
   ```bash
-  aws cloudformation continue-update-rollback \
-    --stack-name OpenWebUI-Gateway --resources-to-skip MantleTarget
+  git checkout "$(git rev-list -n 1 HEAD -- gateway/provisioner/index.py)^"
+  ./deploy.sh --profile YOUR_PROFILE --region us-east-1   # with the flags of the deployment
+  git checkout -   # then deploy this release
   ```
 
-  and, once the stack is `UPDATE_ROLLBACK_COMPLETE`, deploy the hand-over
-  release or a later one again. The end of the rollback deletes the type's
-  target, so the gateway has none until that deployment's target is `READY`
-  (measured: 49 seconds when the target was serving; 2 minutes 31 seconds in
-  all when it was `FAILED`). A deployment of the earlier release at that
-  point makes no target. The
-  [gateway guide](GATEWAY_INTEGRATION_GUIDE.md#when-the-hand-over-update-fails)
-  has both reason texts.
+  The first command reads the repository's history: in a shallow clone or
+  an archive of the source it finds nothing and the checkout fails. Fetch
+  the history first (`git fetch --unshallow`), or clone again.
+
+  Its `docs/UPGRADE_RUNBOOK.md` and `docs/GATEWAY_INTEGRATION_GUIDE.md`
+  ("Inference target lifecycle") are the ones to follow for that update. In
+  short: check before it that the existing target reads `READY`
+  (`aws bedrock-agentcore-control list-gateway-targets`); the gateway has no
+  `READY` target for about 10 seconds; the gateway, its address, and the
+  target's name stay, and the target's ID changes. If that update ends
+  `UPDATE_ROLLBACK_FAILED` on `MantleTarget`, continue the rollback with
+  `--resources-to-skip MantleTarget` and deploy the hand-over release again,
+  as its guide describes.
+- **What skipping it gives.** This release has no custom resource. Deployed
+  over a deployment that still has the custom resource's target, its create
+  of the type's target finds the name `bedrock` in use (`CREATE_FAILED`,
+  `AlreadyExists`, 409), and the update rolls back with the earlier target
+  untouched and serving. Nothing is lost; deploy the hand-over release, then
+  this one.
+- **After the update to this release,** a checkout that was deployed before
+  still holds the packages an earlier `deploy.sh` installed in the directory
+  gateway/provisioner, which git no longer tracks or ignores. Nothing reads
+  them; delete the directory. The log groups of the two functions the
+  update removed (`/aws/lambda/<stack name>-TargetProvisioner…` and
+  `…-TargetProviderframeworkonEvent…`) were never the stack's and stay;
+  delete them when their content is no longer wanted. A deployment without the model refresher no longer
+  installs any Python package: `scripts/vendor-gateway-packages.sh` has
+  only the refresher's to install.
 
 ## The gateway's group check reaches an existing deployment
 

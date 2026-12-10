@@ -79,16 +79,15 @@ for any authenticated UI capture.
 
 ### Gateway function packages
 
-`gateway/provisioner/requirements.txt` and `gateway/refresher/requirements.txt`
-are lock files: exact versions with hashes, generated from the
-`requirements.in` beside each (the command is in the file's header; run it
-from the repository root, with `--upgrade` to move the versions).
-`scripts/vendor-gateway-packages.sh` (which `deploy.sh` runs; `--refresher`
-adds the refresher's) installs them with `--require-hashes` as the functions'
-platform (CPython 3.12 on x86_64 Linux), and installs again when a lock file
-has changed since its last run. The packages are not in git, and the Gateway
-stack refuses to synthesize a function whose directory does not hold the
-packages of its current lock file. Change a range in `requirements.in`,
+`gateway/refresher/requirements.txt` is a lock file: exact versions with
+hashes, generated from the `requirements.in` beside it (the command is in the
+file's header; run it from the repository root, with `--upgrade` to move the
+versions). `scripts/vendor-gateway-packages.sh --refresher` (which `deploy.sh`
+runs when the model refresher is on) installs it with `--require-hashes` as
+the function's platform (CPython 3.12 on x86_64 Linux), and installs again
+when the lock file has changed since its last run. The packages are not in
+git, and the Gateway stack refuses to synthesize the function when its
+directory does not hold the packages of its current lock file. Change a range in `requirements.in`,
 regenerate, commit both files, and run the command again before the next
 synthesis or test run in that checkout.
 
@@ -119,13 +118,13 @@ npm ci
 npm run build
 npx tsc --noEmit
 npm test
-../scripts/vendor-gateway-packages.sh   # add --refresher for -c enableModelRefresh=true
+../scripts/vendor-gateway-packages.sh --refresher   # only for -c enableModelRefresh=true
 npm run synth:offline
 ```
 
-The Gateway stack packages two functions with their own Python packages,
-which are not in git, and refuses to synthesize until the command has
-installed them from the current lock files. In a checkout where it has never
+With the model refresher on, the Gateway stack packages one function with
+its own Python packages, which are not in git, and refuses to synthesize
+until the command has installed them from the current lock file. In a checkout where it has never
 run, the tests stand in a placeholder for the length of a run, which counts
 nowhere else; where it has run, they use what it left, so after a lock file
 changes they refuse, as a synthesis does, until it has run again.

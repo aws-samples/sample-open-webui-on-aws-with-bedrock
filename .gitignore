@@ -30,21 +30,9 @@ build/
 # OS
 .DS_Store
 
-# Packages vendored into the gateway provisioner Lambda at deploy time (the
-# runtime's bundled boto3 is too old for inference targets), and the record of
-# which lock file they came from. See gateway/provisioner/requirements.txt.
-gateway/provisioner/boto3*/
-gateway/provisioner/botocore*/
-gateway/provisioner/s3transfer*/
-gateway/provisioner/jmespath*/
-gateway/provisioner/dateutil*/
-gateway/provisioner/python_dateutil*/
-gateway/provisioner/urllib3*/
-gateway/provisioner/six*
-gateway/provisioner/bin/
-gateway/provisioner/.vendored
-
-# The same for the opt-in model-refresher Lambda (boto3 + requests). See
+# Packages vendored into the opt-in model-refresher Lambda at deploy time
+# (boto3 + requests: the runtime's bundled boto3 is too old for inference
+# targets), and the record of which lock file they came from. See
 # gateway/refresher/requirements.txt.
 gateway/refresher/boto3*/
 gateway/refresher/botocore*/

@@ -652,10 +652,10 @@ The supported script:
    absent, unreadable or below the pinned CDK CLI's, or always with
    `--bootstrap`, or never with `--skip-bootstrap`, and optionally builds the
    metering console;
-5. vendors the SDK packages the provisioner/refresher assets need, by running
-   `scripts/vendor-gateway-packages.sh` (with `--refresher` when the model
-   refresher is on): from each directory's `requirements.txt` (exact versions
-   with hashes), and again whenever that file has changed since the last run;
+5. when the model refresher is on, vendors the SDK packages its asset needs,
+   by running `scripts/vendor-gateway-packages.sh --refresher`: from the
+   directory's `requirements.txt` (exact versions with hashes), and again
+   whenever that file has changed since the last run;
 6. pins the Open WebUI image to a digest and keeps it in
    `infra/deploy.config.json`;
 7. finds the application's address (below); and
@@ -702,20 +702,20 @@ A bare `npx cdk deploy --all` deploys the same stacks when it is given the
 same input: `-c openWebuiImage=<digest>` and, without a custom domain,
 `-c appHost=<the distribution's name>` (or `-c appHostPending=true` for the
 first run of a new deployment), after the preparation steps 4 and 5. Step 5
-is one command, from the repository root; it needs Python 3 with pip and the
-package index, no AWS credentials, and makes no AWS call:
+applies only with `-c enableModelRefresh=true`. It is one command, from the
+repository root; it needs Python 3 with pip and the package index, no AWS
+credentials, and makes no AWS call:
 
 ```bash
-scripts/vendor-gateway-packages.sh               # the target's hand-over function
-scripts/vendor-gateway-packages.sh --refresher   # with -c enableModelRefresh=true: the refresher too
+scripts/vendor-gateway-packages.sh --refresher   # with -c enableModelRefresh=true
 ```
 
 Synthesis refuses to run without an image digest or without an address, and
-refuses a custom domain that has no certificate. It also refuses to package
-`gateway/provisioner` (and, with the model refresher on, `gateway/refresher`)
-when that command has not installed the directory's current
-`requirements.txt`: the packages are not in git, and a function deployed
-without them fails only when it runs. The message names the command.
+refuses a custom domain that has no certificate. With the model refresher
+on, it also refuses to package `gateway/refresher` when that command has not
+installed the directory's current `requirements.txt`: the packages are not in
+git, and a function deployed without them fails only when it runs. The
+message names the command.
 
 ### Stack graph
 
@@ -1360,9 +1360,8 @@ intend to remove. From the repository root, prepare a clean clone for synthesis:
 
 ```bash
 npm --prefix infra ci
-# The Gateway stack's function packages (add --refresher when the deployment
-# has the model refresher on):
-scripts/vendor-gateway-packages.sh
+# Only when the deployment has the model refresher on: its packages.
+scripts/vendor-gateway-packages.sh --refresher
 # Required when the stack list includes OpenWebUI-Metering:
 npm --prefix console ci
 npm --prefix console run build

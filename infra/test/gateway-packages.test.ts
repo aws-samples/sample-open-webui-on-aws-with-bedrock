@@ -1,13 +1,13 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 /**
- * The two gateway functions that carry their own Python packages are never
- * packaged without them.
+ * The gateway function that carries its own Python packages, the model
+ * refresher, is never packaged without them.
  *
  * The packages are not in git. scripts/vendor-gateway-packages.sh installs
- * them from each directory's lock file and records what it installed in
+ * them from the directory's lock file and records what it installed in
  * `.vendored`; the Gateway stack reads that record and refuses to synthesize
- * a function whose directory has none, or one of another lock file
+ * the function when its directory has none, or one of another lock file
  * (lib/vendored-packages.ts). These tests run the real command against a
  * stand-in for pip, hold the stack's reading of the record to the command's,
  * and synthesize the real app with the record absent, stale and in place.
@@ -25,7 +25,7 @@ import { OFFLINE_ARGS, resourcesOfType, synthesize } from './offline';
 
 const REPO = path.join(__dirname, '..', '..');
 const COMMAND = 'scripts/vendor-gateway-packages.sh';
-const [PROVISIONER, REFRESHER] = VENDORED_DIRS;
+const [REFRESHER] = VENDORED_DIRS;
 
 // Stands for pip, as in deploy-script.test.ts: a directory and its metadata
 // for each `name==version` line of the -r file, into --target.
@@ -62,7 +62,7 @@ const AWS_STUB = '#!/bin/bash\necho "aws $*" >> "$STUB_LOG"\nexit 1\n';
 
 interface Run { status: number | null; out: string; calls: string[]; dir: string }
 
-/** The real command in a copy of the repository that holds the two lock files and nothing else. */
+/** The real command in a copy of the repository that holds the lock file and nothing else. */
 function vendor(args: string[] = [], opts: {
   dir?: string; pipRc?: number;
   /** Which pip there is: `pip3` (the default), only `python3 -m pip`, or none. */
@@ -70,12 +70,10 @@ function vendor(args: string[] = [], opts: {
 } = {}): Run {
   const dir = opts.dir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'vendor-command-'));
   if (!opts.dir) {
-    for (const d of ['bin', 'scripts', 'gateway/provisioner', 'gateway/refresher']) {
+    for (const d of ['bin', 'scripts', 'gateway/refresher']) {
       fs.mkdirSync(path.join(dir, d), { recursive: true });
     }
-    for (const d of ['gateway/provisioner', 'gateway/refresher']) {
-      fs.copyFileSync(path.join(REPO, d, 'requirements.txt'), path.join(dir, d, 'requirements.txt'));
-    }
+    fs.copyFileSync(path.join(REPO, 'gateway/refresher/requirements.txt'), path.join(dir, 'gateway/refresher/requirements.txt'));
     fs.copyFileSync(path.join(REPO, COMMAND), path.join(dir, COMMAND));
     fs.writeFileSync(path.join(dir, 'bin', 'aws'), AWS_STUB, { mode: 0o755 });
     fs.writeFileSync(path.join(dir, 'bin', 'pip3'), PIP_STUB, { mode: 0o755 });
@@ -106,28 +104,31 @@ function vendor(args: string[] = [], opts: {
   };
 }
 
-describe('scripts/vendor-gateway-packages.sh installs the lock files beside the handlers', () => {
+describe('scripts/vendor-gateway-packages.sh installs the lock file beside the handler', () => {
   const dirOf = (r: Run, d: string) => path.join(r.dir, 'gateway', d);
 
-  test('with no argument: the provisioner only, hashes required, wheels only, as the function\'s platform', () => {
-    const r = vendor();
+  test('with no argument: nothing is installed, pip is not asked for, and it says so', () => {
+    for (const pip of ['pip3', 'none'] as const) {
+      const r = vendor([], { pip });
+      expect(r.status).toBe(0);
+      expect(r.calls).toEqual([]);
+      expect(r.out).toContain('nothing to vendor');
+      expect(r.out).not.toContain('pip is required');
+      expect(fs.readdirSync(dirOf(r, 'refresher'))).toEqual(['requirements.txt']);
+    }
+  });
+
+  test('--refresher: hashes required, wheels only, as the function\'s platform, and a second run installs nothing', () => {
+    const r = vendor(['--refresher']);
     expect(r.status).toBe(0);
     expect(r.calls).toHaveLength(1);
     for (const flag of [
       'pip3 install', '--require-hashes', '--only-binary=:all:', '--no-compile', VENDOR_WHEELS,
-      `-r ${path.join(dirOf(r, 'provisioner'), 'requirements.txt')}`,
+      `-r ${path.join(dirOf(r, 'refresher'), 'requirements.txt')}`,
     ]) {
       expect(r.calls[0]).toContain(flag);
     }
-    expect(fs.existsSync(path.join(dirOf(r, 'provisioner'), 'boto3', 'version'))).toBe(true);
-    expect(fs.existsSync(path.join(dirOf(r, 'refresher'), '.vendored'))).toBe(false);
-  });
-
-  test('--refresher: both, and a second run installs nothing', () => {
-    const r = vendor(['--refresher']);
-    expect(r.status).toBe(0);
-    expect(r.calls).toHaveLength(2);
-    expect(r.calls[1]).toContain(`-r ${path.join(dirOf(r, 'refresher'), 'requirements.txt')}`);
+    expect(fs.existsSync(path.join(dirOf(r, 'refresher'), 'boto3', 'version'))).toBe(true);
     expect(fs.existsSync(path.join(dirOf(r, 'refresher'), 'requests', 'version'))).toBe(true);
     const again = vendor(['--refresher'], { dir: r.dir });
     expect(again.status).toBe(0);
@@ -152,26 +153,26 @@ describe('scripts/vendor-gateway-packages.sh installs the lock files beside the 
   });
 
   test('a failed install stops it, and the record is not written', () => {
-    const r = vendor([], { pipRc: 1 });
+    const r = vendor(['--refresher'], { pipRc: 1 });
     expect(r.status).toBe(1);
-    expect(r.out).toContain('Failed to vendor the provisioner packages');
-    expect(fs.existsSync(path.join(dirOf(r, 'provisioner'), '.vendored'))).toBe(false);
-    expect(vendoredPackagesProblem(dirOf(r, 'provisioner'))).toContain('no .vendored record');
+    expect(r.out).toContain('Failed to vendor the refresher packages');
+    expect(fs.existsSync(path.join(dirOf(r, 'refresher'), '.vendored'))).toBe(false);
+    expect(vendoredPackagesProblem(dirOf(r, 'refresher'))).toContain('no .vendored record');
   });
 
   test('without pip3 it installs with python3 -m pip, the same flags', () => {
-    const r = vendor([], { pip: 'module' });
+    const r = vendor(['--refresher'], { pip: 'module' });
     expect(r.status).toBe(0);
     expect(r.calls).toHaveLength(1);
     expect(r.calls[0]).toMatch(/^python3 -m pip install .*--require-hashes .*--only-binary=:all: /);
-    expect(vendoredPackagesProblem(dirOf(r, 'provisioner'))).toBeUndefined();
+    expect(vendoredPackagesProblem(dirOf(r, 'refresher'))).toBeUndefined();
   });
 
   test('with no pip at all it stops and says so; with nothing to install it does not ask for pip', () => {
-    const none = vendor([], { pip: 'none' });
+    const none = vendor(['--refresher'], { pip: 'none' });
     expect(none.status).toBe(1);
     expect(none.out).toContain('python3 with pip is required');
-    expect(fs.existsSync(path.join(dirOf(none, 'provisioner'), '.vendored'))).toBe(false);
+    expect(fs.existsSync(path.join(dirOf(none, 'refresher'), '.vendored'))).toBe(false);
 
     const filled = vendor(['--refresher']);
     const again = vendor(['--refresher'], { dir: filled.dir, pip: 'none' });
@@ -199,10 +200,10 @@ describe('scripts/vendor-gateway-packages.sh installs the lock files beside the 
 });
 
 describe('the placeholder of a test run stands for the packages only inside that run', () => {
-  /** A copy of the two directories, with the command, as a checkout that was never vendored. */
+  /** A copy of the directory, with the command, as a checkout that was never vendored. */
   const checkout = () => {
     const r = vendor(['--help']);
-    return { root: r.dir, dirs: ['provisioner', 'refresher'].map((d) => path.join(r.dir, 'gateway', d)) };
+    return { root: r.dir, dirs: ['refresher'].map((d) => path.join(r.dir, 'gateway', d)) };
   };
   /** Runs `during` as outside a test run: without the variable the run sets. */
   function outsideTheRun<T>(during: () => T): T {
@@ -238,7 +239,7 @@ describe('the placeholder of a test run stands for the packages only inside that
     placePlaceholders(dirs);
     const r = vendor(['--refresher'], { dir: root });
     expect(r.status).toBe(0);
-    expect(r.calls).toHaveLength(2);
+    expect(r.calls).toHaveLength(1);
     for (const dir of dirs) {
       expect(fs.existsSync(path.join(dir, TEST_PLACEHOLDER))).toBe(false);
       expect(outsideTheRun(() => vendoredPackagesProblem(dir))).toBeUndefined();
@@ -247,17 +248,25 @@ describe('the placeholder of a test run stands for the packages only inside that
 
   test('a directory the command filled is left as it is: the record, and what it names', () => {
     const { root, dirs } = checkout();
-    expect(vendor([], { dir: root }).status).toBe(0);
-    const [provisioner, refresher] = dirs;
-    const record = fs.readFileSync(path.join(provisioner, '.vendored'), 'utf-8');
-    // A record of an older lock file is not replaced either: the tests then refuse as a synthesis does.
-    fs.writeFileSync(path.join(refresher, '.vendored'), 'stale\nrequests\n');
+    expect(vendor(['--refresher'], { dir: root }).status).toBe(0);
+    const [refresher] = dirs;
+    const record = fs.readFileSync(path.join(refresher, '.vendored'), 'utf-8');
     placePlaceholders(dirs);
     removePlaceholders(dirs);
-    expect(fs.readFileSync(path.join(provisioner, '.vendored'), 'utf-8')).toBe(record);
-    expect(fs.existsSync(path.join(provisioner, 'boto3', 'version'))).toBe(true);
-    expect(fs.existsSync(path.join(provisioner, TEST_PLACEHOLDER))).toBe(false);
+    expect(fs.readFileSync(path.join(refresher, '.vendored'), 'utf-8')).toBe(record);
+    expect(fs.existsSync(path.join(refresher, 'boto3', 'version'))).toBe(true);
+    expect(fs.existsSync(path.join(refresher, TEST_PLACEHOLDER))).toBe(false);
+  });
+
+  test('a record of an older lock file is not replaced either: the tests then refuse as a synthesis does', () => {
+    const { dirs } = checkout();
+    const [refresher] = dirs;
+    fs.writeFileSync(path.join(refresher, '.vendored'), 'stale\nrequests\n');
+    placePlaceholders(dirs);
+    expect(vendoredPackagesProblem(refresher)).toContain('another requirements.txt or platform');
+    removePlaceholders(dirs);
     expect(fs.readFileSync(path.join(refresher, '.vendored'), 'utf-8')).toBe('stale\nrequests\n');
+    expect(fs.existsSync(path.join(refresher, TEST_PLACEHOLDER))).toBe(false);
   });
 
   test('the name is the same in the command and in the stack\'s check', () => {
@@ -267,9 +276,9 @@ describe('the placeholder of a test run stands for the packages only inside that
 });
 
 describe('the stack reads the record as the command wrote it', () => {
-  test('what the command left is accepted, for each directory', () => {
+  test('what the command left is accepted', () => {
     const r = vendor(['--refresher']);
-    for (const d of ['provisioner', 'refresher']) {
+    for (const d of ['refresher']) {
       const dir = path.join(r.dir, 'gateway', d);
       expect(vendoredPackagesProblem(dir)).toBeUndefined();
       expect(vendoredPackagesDir(dir, COMMAND)).toBe(dir);
@@ -277,11 +286,11 @@ describe('the stack reads the record as the command wrote it', () => {
   });
 
   test('a lock file changed since is refused, until the command has run again', () => {
-    const r = vendor();
-    const dir = path.join(r.dir, 'gateway', 'provisioner');
+    const r = vendor(['--refresher']);
+    const dir = path.join(r.dir, 'gateway', 'refresher');
     fs.writeFileSync(path.join(dir, 'requirements.txt'), 'boto3==2.0.0 \\\n    --hash=sha256:00\n');
     expect(vendoredPackagesProblem(dir)).toContain('another requirements.txt or platform');
-    expect(vendor([], { dir: r.dir }).status).toBe(0);
+    expect(vendor(['--refresher'], { dir: r.dir }).status).toBe(0);
     expect(vendoredPackagesProblem(dir)).toBeUndefined();
   });
 
@@ -296,8 +305,8 @@ describe('the stack reads the record as the command wrote it', () => {
     ['an empty record', () => '', 'another requirements.txt or platform'],
     ['a key that ends in a carriage return', (k: string) => `${k}\r\nboto3\r\n`, 'another requirements.txt or platform'],
   ] as Array<[string, ((k: string) => string) | null, string]>)('a directory with %s is refused, and the message names the command', (_what, text, why) => {
-    const r = vendor();
-    const dir = path.join(r.dir, 'gateway', 'provisioner');
+    const r = vendor(['--refresher']);
+    const dir = path.join(r.dir, 'gateway', 'refresher');
     const record = path.join(dir, '.vendored');
     const key = fs.readFileSync(record, 'utf-8').split('\n')[0];
     expect(key).toBe(recordKey(dir));
@@ -308,22 +317,22 @@ describe('the stack reads the record as the command wrote it', () => {
   });
 
   test('a record with no newline after its last name is accepted, as the command accepts it', () => {
-    const r = vendor();
-    const dir = path.join(r.dir, 'gateway', 'provisioner');
+    const r = vendor(['--refresher']);
+    const dir = path.join(r.dir, 'gateway', 'refresher');
     const record = path.join(dir, '.vendored');
     fs.writeFileSync(record, fs.readFileSync(record, 'utf-8').trimEnd());
     expect(vendoredPackagesProblem(dir)).toBeUndefined();
-    expect(vendor([], { dir: r.dir }).calls).toEqual([]);
+    expect(vendor(['--refresher'], { dir: r.dir }).calls).toEqual([]);
   });
 
   test('spaces and tabs around a line are not part of it, for the stack as for the command', () => {
-    const r = vendor();
-    const dir = path.join(r.dir, 'gateway', 'provisioner');
+    const r = vendor(['--refresher']);
+    const dir = path.join(r.dir, 'gateway', 'refresher');
     const record = path.join(dir, '.vendored');
     const [key, ...names] = fs.readFileSync(record, 'utf-8').split('\n').filter(Boolean);
     fs.writeFileSync(record, [` ${key}\t`, ...names.map((n) => `\t${n} `)].join('\n') + '\n');
     expect(vendoredPackagesProblem(dir)).toBeUndefined();
-    expect(vendor([], { dir: r.dir }).calls).toEqual([]);
+    expect(vendor(['--refresher'], { dir: r.dir }).calls).toEqual([]);
   });
 
   test('a directory with no lock file is refused', () => {
@@ -350,24 +359,6 @@ describe('the synthesis refuses a function it would package without its packages
     resourcesOfType(s.templates['OpenWebUI-Gateway'], 'AWS::Lambda::Function')
       .filter(({ id }) => id.startsWith(handlerDir));
 
-  test('no record in gateway/provisioner: refused, and the message names the command', () => {
-    const s = withRecord(PROVISIONER, null, () => synthesize(OFFLINE_ARGS));
-    expect(s.status).not.toBe(0);
-    expect(s.output).toContain('gateway/provisioner cannot be packaged');
-    expect(s.output).toContain('no .vendored record');
-    expect(s.output).toContain(`Run ${COMMAND} from the repository root`);
-    expect(s.templates).toEqual({});
-  }, 240_000);
-
-  test('a record of another lock file in gateway/provisioner: refused', () => {
-    const stale = `${'0'.repeat(64)} ${VENDOR_WHEELS}\nboto3\n`;
-    const s = withRecord(PROVISIONER, stale, () => synthesize(OFFLINE_ARGS));
-    expect(s.status).not.toBe(0);
-    expect(s.output).toContain('gateway/provisioner cannot be packaged');
-    expect(s.output).toContain('the packages are stale');
-    expect(s.output).toContain(`Run ${COMMAND} from the repository root`);
-  }, 240_000);
-
   test('the refresher on and no record in gateway/refresher: refused, and the message names the command with --refresher', () => {
     const s = withRecord(REFRESHER, null, () => synthesize([...OFFLINE_ARGS, ...REFRESH]));
     expect(s.status).not.toBe(0);
@@ -384,16 +375,16 @@ describe('the synthesis refuses a function it would package without its packages
   }, 240_000);
 
   test('a placeholder outside a test run: refused, as a record that is not of the packages', () => {
-    const record = `${recordKey(PROVISIONER)}\n${TEST_PLACEHOLDER}\n`;
-    const file = path.join(PROVISIONER, TEST_PLACEHOLDER);
+    const record = `${recordKey(REFRESHER)}\n${TEST_PLACEHOLDER}\n`;
+    const file = path.join(REFRESHER, TEST_PLACEHOLDER);
     // Where the command has not run, this run's own placeholder is that record and that file.
     const own = fs.existsSync(file);
     if (!own) fs.writeFileSync(file, 'left behind\n');
     try {
-      const outside = withRecord(PROVISIONER, record, () => synthesize(OFFLINE_ARGS, [TEST_PLACEHOLDER_ENV]));
+      const outside = withRecord(REFRESHER, record, () => synthesize([...OFFLINE_ARGS, ...REFRESH], [TEST_PLACEHOLDER_ENV]));
       expect(outside.status).not.toBe(0);
       expect(outside.output).toContain('the placeholder of a test run, not the packages');
-      expect(outside.output).toContain(`Run ${COMMAND} from the repository root`);
+      expect(outside.output).toContain(`Run ${COMMAND} --refresher from the repository root`);
     } finally {
       if (!own) fs.rmSync(file);
     }
@@ -402,15 +393,23 @@ describe('the synthesis refuses a function it would package without its packages
   test('the refresher off: its directory is not packaged, so its record is not asked for', () => {
     const s = withRecord(REFRESHER, null, () => synthesize(OFFLINE_ARGS));
     expect(s.status).toBe(0);
-    expect(functionsOf('TargetProvisioner', s)).toHaveLength(1);
     expect(functionsOf('ModelRefresher', s)).toHaveLength(0);
   }, 240_000);
 
-  test('both records in place, the refresher on: synthesizes, with both functions', () => {
+  test('the record in place, the refresher on: synthesizes, with the function', () => {
     const s = synthesize([...OFFLINE_ARGS, ...REFRESH]);
     expect(s.output).toContain('Successfully synthesized');
     expect(s.status).toBe(0);
-    expect(functionsOf('TargetProvisioner', s)).toHaveLength(1);
     expect(functionsOf('ModelRefresher', s)).toHaveLength(1);
   }, 240_000);
+
+  test('no directory but the refresher\'s is packaged through the check', () => {
+    const stack = fs.readFileSync(path.join(REPO, 'infra', 'lib', 'gateway-stack.ts'), 'utf-8');
+    expect(stack.match(/vendoredPackagesDir\(/g)).toHaveLength(1);
+    // The earlier provisioner's source is gone. (The packages an earlier
+    // deployment vendored beside it are untracked, and are not this test's.)
+    const source = ['index.py', 'requirements.in', 'requirements.txt']
+      .filter((f) => fs.existsSync(path.join(REPO, 'gateway', 'provisioner', f)));
+    expect(source).toEqual([]);
+  });
 });

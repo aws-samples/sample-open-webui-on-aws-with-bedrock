@@ -1,9 +1,9 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 //
-// The Gateway stack refuses to package gateway/provisioner and
-// gateway/refresher until scripts/vendor-gateway-packages.sh has installed
-// their lock files (lib/vendored-packages.ts). The tests synthesize the real
+// The Gateway stack refuses to package gateway/refresher until
+// scripts/vendor-gateway-packages.sh has installed its lock file
+// (lib/vendored-packages.ts). The tests synthesize the real
 // app and read templates, not the functions' packages, and must not need pip
 // or the package index: for the length of a test run, a directory with no
 // record gets one that matches its lock file and names one placeholder file.
@@ -22,7 +22,7 @@ import * as path from 'path';
 import { TEST_PLACEHOLDER, TEST_PLACEHOLDER_ENV, VENDOR_WHEELS } from '../lib/vendored-packages';
 
 const REPO = path.join(__dirname, '..', '..');
-export const VENDORED_DIRS = ['provisioner', 'refresher'].map((d) => path.join(REPO, 'gateway', d));
+export const VENDORED_DIRS = ['refresher'].map((d) => path.join(REPO, 'gateway', d));
 
 /** The first line of a directory's record: its lock file's SHA-256 and the wheels asked for. */
 export function recordKey(dir: string): string {

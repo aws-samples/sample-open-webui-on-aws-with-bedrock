@@ -6,8 +6,8 @@ import * as path from 'path';
 
 /**
  * The wheels scripts/vendor-gateway-packages.sh asks pip for: those of the
- * functions as gateway-stack.ts declares them (CPython 3.12 on x86_64 Linux).
- * The command writes this text into each directory's record, after the lock
+ * function as gateway-stack.ts declares it (CPython 3.12 on x86_64 Linux).
+ * The command writes this text into the directory's record, after the lock
  * file's SHA-256.
  */
 export const VENDOR_WHEELS = '--platform manylinux2014_x86_64 --implementation cp --python-version 3.12';

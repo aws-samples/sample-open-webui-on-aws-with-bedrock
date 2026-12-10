@@ -2,32 +2,36 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
 #
-# Vendors the Python packages of the gateway functions that carry their own.
+# Vendors the Python packages of the gateway function that carries its own:
+# the model refresher (enableModelRefresh).
 #
-#   scripts/vendor-gateway-packages.sh               the target provisioner
-#   scripts/vendor-gateway-packages.sh --refresher   and the model refresher
-#                                                    (enableModelRefresh)
+#   scripts/vendor-gateway-packages.sh --refresher   the model refresher
+#   scripts/vendor-gateway-packages.sh               nothing: a deployment
+#                                                    without the refresher
+#                                                    packages no function that
+#                                                    needs this command
 #
 # The Lambda python3.12 runtime bundles boto3 < 1.43, which does not know the
-# AgentCore "inference" gateway-target parameter, so each function's asset
+# AgentCore "inference" gateway-target parameter, so the function's asset
 # carries its own packages. They are not in git: this command installs them
 # beside the handler, and the synthesis refuses to package a directory this
 # command has not filled from its current lock file
-# (infra/lib/vendored-packages.ts). deploy.sh runs it; a deployment that does
-# not come through deploy.sh runs it before `cdk synth` or `cdk deploy`.
+# (infra/lib/vendored-packages.ts). deploy.sh runs it; a deployment with the
+# refresher that does not come through deploy.sh runs it before `cdk synth` or
+# `cdk deploy`.
 #
 # It needs python3 with pip and the package index. It reads no AWS credentials
 # and makes no AWS call.
 #
-# requirements.txt in each directory is a lock file: exact versions with
+# requirements.txt in the directory is a lock file: exact versions with
 # hashes, compiled from requirements.in by the command its header names. pip
 # installs nothing whose hash is not in it. The wheels asked for are the
 # function's (CPython 3.12 on x86_64 Linux, as infra/lib/gateway-stack.ts
 # declares it), not this machine's, so the packages are the same wherever the
 # command runs. The asset's hash is not: pip writes the packages' console
 # scripts under bin/ with the path of the Python that ran it, and their hashes
-# into the packages' RECORD files, so a function's asset differs from one
-# machine to another in those files alone. The functions run none of them.
+# into the packages' RECORD files, so the function's asset differs from one
+# machine to another in those files alone. The function runs none of them.
 # The directory's .vendored file holds the lock file's SHA-256
 # with the platform asked for, and the names installed: a lock file or a
 # platform that changed since, or a name that is gone, installs again, and
@@ -62,7 +66,7 @@ find_pip() {   # asked only when there is something to install
   elif python3 -m pip --version >/dev/null 2>&1; then
     PIP="python3 -m pip"
   else
-    err "python3 with pip is required to vendor the gateway functions' packages."
+    err "python3 with pip is required to vendor the gateway function's packages."
     exit 1
   fi
 }
@@ -121,7 +125,8 @@ vendor_requirements() {   # vendor_requirements DIR WHAT
   log "$what packages vendored into ${dir#"$REPO_DIR"/}"
 }
 
-vendor_requirements "$REPO_DIR/gateway/provisioner" "provisioner"
 if [[ "$REFRESHER" == true ]]; then
   vendor_requirements "$REPO_DIR/gateway/refresher" "refresher"
+else
+  log "nothing to vendor: only the model refresher carries packages (--refresher)"
 fi

@@ -13,7 +13,6 @@ infra/                              TypeScript AWS CDK application
 gateway/
   interceptor/index.py              AgentCore request interceptor/model filtering
   metering-interceptor/index.py     Admission, reservation, quota, and attribution logic
-  provisioner/index.py              Hand-over of the inference target to the stack's own resource
   refresher/index.py                Optional capability probing and connector refresh
 metering/
   pricing/                          Shared pricing resolver and offer normalization
@@ -31,7 +30,7 @@ scripts/
   probe-model-capabilities.py       Regenerates model capability data
   diagnose-model-pricing.py         Runs the production pricing pipeline per model (why (un)priced)
   pricing-rate-diff.py              Pre-deploy effective-rate diff between two pricing snapshots
-  vendor-gateway-packages.sh        Installs the gateway functions' Python packages from their lock files
+  vendor-gateway-packages.sh        Installs the model refresher's Python packages from its lock file
 docs/                               Deployment, integration, metering, cost, and upgrade guides
 deploy.sh                           End-to-end deployment/update entry point
 .env.example                        Safe application configuration template
@@ -40,7 +39,7 @@ deploy.sh                           End-to-end deployment/update entry point
 ## Architectural boundaries
 
 - `infra/bin/app.ts` wires Network → Data/Auth → Gateway → optional Metering → Compute; keep orchestration there and resource definitions in the matching `infra/lib/` stack.
-- Put gateway request transformation/filtering in `gateway/interceptor/`, admission and reservation in `gateway/metering-interceptor/`, and the refresh of the inference target in `gateway/refresher/`. The target itself is a resource of `infra/lib/gateway-stack.ts`; `gateway/provisioner/` is its hand-over from the earlier custom resource.
+- Put gateway request transformation/filtering in `gateway/interceptor/`, admission and reservation in `gateway/metering-interceptor/`, and the refresh of the inference target in `gateway/refresher/`. The target itself is a resource of `infra/lib/gateway-stack.ts` (`AWS::BedrockAgentCore::GatewayTarget`); no function creates or deletes it.
 - Put settlement, pricing, recovery, reconciliation, canaries, and administrative APIs in `metering/` rather than Open WebUI integration code.
 - The gateway→pricing join lives in the pricing refresher: it reads the served capability list (`gateway/served_caps.py`: the model refresher's row of the metering table, or the packaged snapshot) + the live gateway catalog and writes a `PRICING#_COVERAGE` item (alarmed via `UnpricedGatewayModels`), keeping metering optional and DynamoDB the single pricing store.
 - Put Open WebUI runtime integration, usage capture, and startup seeding in `pipe/`; avoid modifying upstream Open WebUI code.

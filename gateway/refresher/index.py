@@ -223,9 +223,7 @@ def _resnapshot_connector():
         # The description is sent back as it was read; an update without it
         # could clear it. It is a property of the stack's target
         # (AWS::BedrockAgentCore::GatewayTarget), which CloudFormation would
-        # report as drifted, and on a target the earlier custom resource made
-        # it is how that resource knows the target as its own
-        # (gateway/provisioner/index.py).
+        # report as drifted.
         **({"description": match["description"]} if match.get("description") else {}),
         targetConfiguration={"inference": {"connector": {"source": {"connectorId": CONNECTOR_ID}}}},
         credentialProviderConfigurations=[{"credentialProviderType": "GATEWAY_IAM_ROLE"}],

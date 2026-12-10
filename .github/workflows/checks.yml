@@ -120,9 +120,9 @@ jobs:
       - name: Type check
         working-directory: infra
         run: npx tsc --noEmit
-      # The synthesis refuses to package the two gateway functions without
-      # their Python packages. Hash-locked wheels, no credentials.
-      - name: Vendor the gateway functions' packages
+      # The synthesis refuses to package the model refresher without its
+      # Python packages. Hash-locked wheels, no credentials.
+      - name: Vendor the model refresher's packages
         run: scripts/vendor-gateway-packages.sh --refresher
       - name: Synthesize, metering off
         working-directory: infra

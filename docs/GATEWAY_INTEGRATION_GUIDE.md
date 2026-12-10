@@ -109,7 +109,6 @@ event. It runs in the background and does not replace or patch upstream code.
 | [`infra/lib/gateway-stack.ts`](../infra/lib/gateway-stack.ts) | AgentCore gateway, JWT authorizer, interceptor selection, IAM role, inference target, optional model refresher |
 | [`gateway/interceptor/index.py`](../gateway/interceptor/index.py) | Base native-lane model-list short circuit and request passthrough |
 | [`gateway/metering-interceptor/index.py`](../gateway/metering-interceptor/index.py) | Model listing plus optional quota admission, reservation, request mutation, and attribution headers |
-| [`gateway/provisioner/index.py`](../gateway/provisioner/index.py) | The earlier custom resource of the inference target, kept for one release as the [hand-over](#the-first-update-from-a-release-with-the-custom-resource) |
 | [`config/model-capabilities.json`](../config/model-capabilities.json) | Checked-in, dated lane snapshot for a specific probe context |
 | [`gateway/refresher/`](../gateway/refresher/) | Optional scheduled catalog probe, collapse guard, write of the served list, target refresh, and SNS diff |
 | [`pipe/seed.py`](../pipe/seed.py) | Idempotent installation of runtime connections and pipe |
@@ -258,99 +257,36 @@ target. It needs `bedrock-agentcore:CreateGatewayTarget` on the gateway, and
 service lists the connector's models with the gateway's role, which the stack
 already allows. The stack adds no IAM statement for the target.
 
-### The first update from a release with the custom resource
+### A deployment made before the target was this type
 
-Earlier releases made the target with a custom resource (`MantleTarget`, the
-function in [`gateway/provisioner/index.py`](../gateway/provisioner/index.py)).
-A target's name is unique on its gateway, so the type cannot create `bedrock`
-while that target has it. This release keeps the custom resource as the
-hand-over: in one stack update it deletes its target, and `InferenceTarget`
-then creates the new one. Both come after every other resource of the stack.
+Earlier releases made the target with a custom resource (`MantleTarget`) and
+a function of the stack. One release handed it over: in a single stack update
+the custom resource deleted its target and `InferenceTarget` created the new
+one. This release has neither the custom resource nor its function, its role,
+or the role's `bedrock-agentcore` statement.
 
-- **The gateway has no `READY` target for about 10 seconds** (measured: 10 s
-  from the old target's deletion to the new one `READY`). Model requests
-  through the gateway fail in that time. The gateway, its address, and the
-  target's name do not change; the target's ID does.
-- A later deployment of this release changes nothing on the target.
-- **Do not replace the gateway in the same update.** The hand-over's function
-  may delete targets of the stack's current gateway only, so it leaves the
-  earlier target where it is, and the earlier gateway, which still has a
-  target, is not deleted: the update completes, its cleanup reports
-  `DELETE_FAILED` for the earlier gateway, and both stay until the target is
-  deleted by hand. After the hand-over a gateway is replaced as described
-  above: the hand-over resource then makes no call, at that update and when
-  it is deleted (by the release that removes it, or with the stack), because
-  its target is gone and its function may not call the earlier gateway.
-- **An earlier release cannot be deployed over this one.** Its function
-  finds the type's target under the name; the update fails and rolls back,
-  and the type's target keeps serving.
-- A new deployment, which never had the custom resource's target, makes one
-  target, of the type.
-- [`UPGRADE_RUNBOOK.md`](UPGRADE_RUNBOOK.md#the-inference-targets-hand-over)
-  has the check to make before the upgrade, and why this release cannot be
-  skipped.
-
-### When the hand-over update fails
-
-An update that fails before the hand-over (any other resource of the stack)
-rolls back with the earlier target untouched. An update in which the type's
-create is refused before a target is made (the deploying role is not allowed,
-for one) rolls back too: the earlier release's function makes its target
-again, and the gateway has been without one for about half a minute
-(measured: 24 s and 28 s).
-
-Two failures do not roll back. Both end with the gateway stack in
-`UPDATE_ROLLBACK_FAILED`, and the failed resource is `MantleTarget`.
-
-1. **The type's create leaves a target that is `FAILED`. The gateway has no
-   serving target until you act.** `InferenceTarget` shows `CREATE_FAILED`
-   with `NotStabilized`. CloudFormation keeps the failed target, and with it
-   the name, until the end of the rollback, so the earlier release's function
-   cannot make its target again.
-2. **The update fails after the type's target is `READY`** (the update was
-   canceled, for one). **That target keeps serving.** The earlier release's
-   function finds the name in use.
-
-In both, the status reason of `MantleTarget` (`UPDATE_FAILED`) is one of
-these, by the release the stack had before:
-
-```text
-gateway <gateway id> already has a target named 'bedrock' (<target id>: connector '<connector>', credential providers ['GATEWAY_IAM_ROLE']) that this resource did not make; it was left as it is
-```
-
-```text
-An error occurred (ConflictException) when calling the CreateGatewayTarget operation: A target with name 'bedrock' already exists in this gateway
-```
-
-To tell the two cases apart, read the target (`GATEWAY_ID` is the gateway
-stack's `GatewayId` output; `GATEWAY_STACK` below is that stack's name,
-`OpenWebUI-Gateway` unless the deployment names an environment):
-
-```bash
-aws bedrock-agentcore-control list-gateway-targets --gateway-identifier GATEWAY_ID
-```
-
-**The way out is the same for both:** continue the rollback without the
-hand-over resource, then deploy this release, or a later one, again.
-
-```bash
-aws cloudformation continue-update-rollback \
-  --stack-name GATEWAY_STACK --resources-to-skip MantleTarget
-# when the stack is UPDATE_ROLLBACK_COMPLETE:
-./deploy.sh --profile YOUR_PROFILE --region us-east-1   # with the flags of the deployment
-```
-
-- The end of the rollback deletes the type's target. From then until the new
-  deployment's target is `READY` the gateway has none: 49 seconds, measured
-  with the deployment started at once, when the target was serving. In the
-  first case the gateway has been without a target since the hand-over; the
-  measured run was 2 minutes 31 seconds in all.
-- **Deploy this release or a later one, not the earlier one.** After the skip
-  the stack is the earlier release's without a target, and a deployment of
-  that release makes none: its function makes no call when its properties did
-  not change.
-- Find the cause of the first failure in the stack events before you deploy
-  again; in the first case it is in the target's `statusReasons`.
+- **A deployment that has `InferenceTarget` already** loses the custom
+  resource, its provider, the function, and their roles at the first update
+  to this release. The target is not touched: it keeps its ID and stays
+  `READY`. The custom resource's delete, answered by the hand-over
+  release's function, makes one `DeleteGatewayTarget` call on the earlier
+  target's ID. That target went at the hand-over, so the answer is
+  `ResourceNotFoundException`, which the function takes as done; CloudTrail
+  shows the call. `InferenceTarget` is not called. A stack first created at
+  the hand-over release never had an earlier target, and its delete makes no
+  call.
+- **A deployment that still has the custom resource's target must deploy the
+  hand-over release first.** Deployed over it, this release's create of
+  `InferenceTarget` finds the name `bedrock` in use (`CREATE_FAILED`,
+  `AlreadyExists`, 409), and the update rolls back with the earlier target
+  untouched and serving.
+  [`UPGRADE_RUNBOOK.md`](UPGRADE_RUNBOOK.md#the-inference-targets-hand-over)
+  has the check that tells the two apart, how to find the hand-over release,
+  and what its update does.
+- **A release from before the hand-over cannot be deployed over this one.**
+  Its function finds the type's target under the name; the update fails and
+  rolls back, and the type's target keeps serving.
+- A new deployment makes one target, of the type.
 
 ## Optional metering interceptor
 

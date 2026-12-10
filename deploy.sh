@@ -704,13 +704,13 @@ if [[ "${METERING:-off}" == "on" ]]; then
     || { err "Metering console build failed (need node+npm; see console/README.md)."; exit 1; }
 fi
 
-# ── Vendor the gateway functions' Python packages ───────────
-# The provisioner's asset (and, when it is on, the model refresher's) carries
-# its own boto3: scripts/vendor-gateway-packages.sh installs each directory's
-# lock file beside the handler and says why. The synthesis refuses a directory
-# that command has not filled, so a `cdk deploy` without this script runs it
-# first. The refresher's packages are vendored only when the flag is on, so
-# default deploys stay lean.
+# ── Vendor the model refresher's Python packages ────────────
+# When it is on, the model refresher's asset carries its own boto3:
+# scripts/vendor-gateway-packages.sh installs the directory's lock file beside
+# the handler and says why. The synthesis refuses a directory that command has
+# not filled, so a `cdk deploy` with the refresher and without this script
+# runs it first. With the refresher off the command installs nothing and
+# does not reach the package index.
 header "Vendoring gateway function dependencies"
 VENDOR_ARGS=()
 if [[ "$(cd "$INFRA_DIR" && npx --no-install cdk context 2>/dev/null | grep -c 'enableModelRefresh.*true')" != "0" \

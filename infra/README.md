@@ -40,9 +40,9 @@ cp .env.example .env
 
 See the [deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md). Do not present
 `npx cdk deploy --all` as an equivalent quick start: it needs the image
-digest, the address and the vendored dependencies first
-(`scripts/vendor-gateway-packages.sh`, from the repository root; synthesis
-refuses without them).
+digest and the address first, and with the model refresher on its vendored
+dependencies (`scripts/vendor-gateway-packages.sh --refresher`, from the
+repository root; that synthesis refuses without them).
 
 ## Configuration precedence
 
@@ -147,12 +147,12 @@ npm ci
 npm run build
 npx tsc --noEmit
 npm test
-../scripts/vendor-gateway-packages.sh   # add --refresher for -c enableModelRefresh=true
+../scripts/vendor-gateway-packages.sh --refresher   # only for -c enableModelRefresh=true
 npm run synth:offline
 ```
 
-The Gateway stack refuses to synthesize until that command has installed the
-packages of its two functions that carry their own (Python 3 with pip, no
+With the model refresher on, the Gateway stack refuses to synthesize until
+that command has installed the refresher's packages (Python 3 with pip, no
 credentials); the tests stand in a placeholder where it has never run.
 `synth:offline` needs no credentials and makes no AWS call: it pins a
 placeholder account, `us-east-1`, and that region's CloudFront origin-facing
