@@ -553,7 +553,7 @@ is one command, from the repository root; it needs Python 3 with pip and the
 package index, no AWS credentials, and makes no AWS call:
 
 ```bash
-scripts/vendor-gateway-packages.sh               # the target provisioner
+scripts/vendor-gateway-packages.sh               # the target's hand-over function
 scripts/vendor-gateway-packages.sh --refresher   # with -c enableModelRefresh=true: the refresher too
 ```
 

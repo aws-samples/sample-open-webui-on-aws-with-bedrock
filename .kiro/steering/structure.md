@@ -13,7 +13,7 @@ infra/                              TypeScript AWS CDK application
 gateway/
   interceptor/index.py              AgentCore request interceptor/model filtering
   metering-interceptor/index.py     Admission, reservation, quota, and attribution logic
-  provisioner/index.py              Inference-target lifecycle custom resource
+  provisioner/index.py              Hand-over of the inference target to the stack's own resource
   refresher/index.py                Optional capability probing and connector refresh
 metering/
   pricing/                          Shared pricing resolver and offer normalization
@@ -40,7 +40,7 @@ deploy.sh                           End-to-end deployment/update entry point
 ## Architectural boundaries
 
 - `infra/bin/app.ts` wires Network → Data/Auth → Gateway → optional Metering → Compute; keep orchestration there and resource definitions in the matching `infra/lib/` stack.
-- Put gateway request transformation/filtering in `gateway/interceptor/`, admission and reservation in `gateway/metering-interceptor/`, and inference-target lifecycle logic in `gateway/provisioner/` and `gateway/refresher/`.
+- Put gateway request transformation/filtering in `gateway/interceptor/`, admission and reservation in `gateway/metering-interceptor/`, and the refresh of the inference target in `gateway/refresher/`. The target itself is a resource of `infra/lib/gateway-stack.ts`; `gateway/provisioner/` is its hand-over from the earlier custom resource.
 - Put settlement, pricing, recovery, reconciliation, canaries, and administrative APIs in `metering/` rather than Open WebUI integration code.
 - The gateway→pricing join lives in the pricing refresher: it reads the served capability list (`gateway/served_caps.py`: the model refresher's row of the metering table, or the packaged snapshot) + the live gateway catalog and writes a `PRICING#_COVERAGE` item (alarmed via `UnpricedGatewayModels`), keeping metering optional and DynamoDB the single pricing store.
 - Put Open WebUI runtime integration, usage capture, and startup seeding in `pipe/`; avoid modifying upstream Open WebUI code.

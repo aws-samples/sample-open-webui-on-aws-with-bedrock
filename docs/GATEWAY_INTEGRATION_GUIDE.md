@@ -103,10 +103,10 @@ event. It runs in the background and does not replace or patch upstream code.
 
 | Source | Responsibility |
 |---|---|
-| [`infra/lib/gateway-stack.ts`](../infra/lib/gateway-stack.ts) | AgentCore gateway, JWT authorizer, interceptor selection, IAM role, target custom resource, optional model refresher |
+| [`infra/lib/gateway-stack.ts`](../infra/lib/gateway-stack.ts) | AgentCore gateway, JWT authorizer, interceptor selection, IAM role, inference target, optional model refresher |
 | [`gateway/interceptor/index.py`](../gateway/interceptor/index.py) | Base native-lane model-list short circuit and request passthrough |
 | [`gateway/metering-interceptor/index.py`](../gateway/metering-interceptor/index.py) | Model listing plus optional quota admission, reservation, request mutation, and attribution headers |
-| [`gateway/provisioner/index.py`](../gateway/provisioner/index.py) | Inference-target create/update/delete lifecycle |
+| [`gateway/provisioner/index.py`](../gateway/provisioner/index.py) | The earlier custom resource of the inference target, kept for one release as the [hand-over](#the-first-update-from-a-release-with-the-custom-resource) |
 | [`config/model-capabilities.json`](../config/model-capabilities.json) | Checked-in, dated lane snapshot for a specific probe context |
 | [`gateway/refresher/`](../gateway/refresher/) | Optional scheduled catalog probe, collapse guard, write of the served list, target refresh, and SNS diff |
 | [`pipe/seed.py`](../pipe/seed.py) | Idempotent installation of runtime connections and pipe |
@@ -224,60 +224,130 @@ whenever the row is absent, held without a list or not valid.
 
 ## Inference target lifecycle
 
-The inference target is a custom resource of the gateway stack
-([`gateway/provisioner/index.py`](../gateway/provisioner/index.py)). Its
-properties are the gateway, the target name, and the connector ID; the stack
-sets the name `bedrock` and the connector `bedrock-mantle`.
+The inference target is a resource of the gateway stack, of CloudFormation's
+type `AWS::BedrockAgentCore::GatewayTarget` (`InferenceTarget` in
+[`infra/lib/gateway-stack.ts`](../infra/lib/gateway-stack.ts)). It holds the
+gateway, the name `bedrock`, the connector `bedrock-mantle`, the gateway's own
+role as its only credential, and the description
+`Inference target of <stack name>`. CloudFormation creates, updates, and
+deletes it with the credentials of the deployment:
 
-- **Create** looks for a target of that name on the gateway first, and takes
-  over only a target this resource made. The function writes a mark in the
-  description of each target it creates: a digest of the stack ID and the
-  resource's logical ID. A target with that mark, the requested connector, and
-  the gateway's own role as its only credential is taken over, so a deployment
-  retried after a lost or timed-out answer ends with one target. A target with
-  the mark that failed, or that holds another configuration, is deleted and
-  created again. Any other target of that name is left as it is, and the
-  deployment fails with its ID, connector, and credential types. That covers a
-  target made by hand, one made by another stack, and one made for this
-  resource under another logical ID: moving the resource to a new logical ID
-  takes a new target name, or the old target's deletion first.
-- **Update, nothing of the target changed:** no call to the gateway, and no
-  check that the target still exists.
-- **Update, another target name:** the new target is created and must be
-  `READY` before CloudFormation deletes the old one, which serves until then.
-  The stack's `TargetName` alone is not a rename: the interceptors'
-  `TARGET_PREFIX`, the refresher's `CONNECTOR_TARGET_NAME`, and the pipe's
-  model prefix name `bedrock` too and change with it.
-- **Update, the same name with another connector:** the resource's old target
-  is deleted before the new one is created, because the name is in use until
-  then. The
-  gateway has no inference target while that runs. If the new target fails,
-  CloudFormation's rollback is the same step back to the old connector, and
-  the gateway has no target until that ends. Changing a target in place would
-  take `UpdateGatewayTarget`, which the provisioner's role is not granted.
-  Plan this change for a quiet period.
-- **Delete** of a target that is already gone succeeds. A delete the service
-  refuses, or one that is not finished when the function's time ends, fails
-  the resource's deletion; run the stack operation again.
+- **A change of the connector or the description** is one update in place.
+  The target keeps its ID and is not `READY` for a few seconds.
+- **A new gateway** (another logical ID) gets its target before the old target
+  and the old gateway are deleted.
+- **The name is not a setting.** The interceptors' `TARGET_PREFIX`, the
+  refresher's `CONNECTOR_TARGET_NAME`, and the pipe's model prefix name
+  `bedrock` too and would change with it.
+- **A name that is in use** on the gateway fails the create (`AlreadyExists`),
+  and the update rolls back with the other target untouched.
 
-A target the function created that ends `FAILED` is deleted again, and the
-deployment fails with the target's status reasons. A target still being
-created when the function's time ends is left: the deployment fails naming its
-status, and the next deployment of the same resource with that name takes it
-over. After a rollback to another name it stays on the gateway under the new
-name until it is deleted by hand or that deployment is run again.
+The model refresher updates the same target outside CloudFormation and sends
+the description back unchanged.
 
-A target made by a version of the function that wrote no mark stays the
-resource's own through the ID CloudFormation holds for it: updates treat it
-as above, and its successor carries the mark. When a rename is rolled back,
-that ID is the new target's; the update then takes the old target again if it
-has no description and still holds the requested connector and credential. Do not edit the description of
-the inference target; without the mark a retried deployment no longer
-recognizes it. The model refresher sends the description back unchanged when
-it updates the target.
+### What the deploying role needs
 
-A target whose later update or synchronization failed (`UPDATE_UNSUCCESSFUL`,
-`SYNCHRONIZE_UNSUCCESSFUL`) is taken over as it is; the function's log says so.
+The role CloudFormation deploys the gateway stack with (the CDK bootstrap's
+execution role, unless you deploy with another) calls the service for the
+target. It needs `bedrock-agentcore:CreateGatewayTarget` on the gateway, and
+`bedrock-agentcore:GetGatewayTarget`, `UpdateGatewayTarget`, and
+`DeleteGatewayTarget` on the gateway's targets. At each create and update the
+service lists the connector's models with the gateway's role, which the stack
+already allows. The stack adds no IAM statement for the target.
+
+### The first update from a release with the custom resource
+
+Earlier releases made the target with a custom resource (`MantleTarget`, the
+function in [`gateway/provisioner/index.py`](../gateway/provisioner/index.py)).
+A target's name is unique on its gateway, so the type cannot create `bedrock`
+while that target has it. This release keeps the custom resource as the
+hand-over: in one stack update it deletes its target, and `InferenceTarget`
+then creates the new one. Both come after every other resource of the stack.
+
+- **The gateway has no `READY` target for about 10 seconds** (measured: 10 s
+  from the old target's deletion to the new one `READY`). Model requests
+  through the gateway fail in that time. The gateway, its address, and the
+  target's name do not change; the target's ID does.
+- A later deployment of this release changes nothing on the target.
+- **Do not replace the gateway in the same update.** The hand-over's function
+  may delete targets of the stack's current gateway only, so it leaves the
+  earlier target where it is, and the earlier gateway, which still has a
+  target, is not deleted: the update completes, its cleanup reports
+  `DELETE_FAILED` for the earlier gateway, and both stay until the target is
+  deleted by hand. After the hand-over a gateway is replaced as described
+  above: the hand-over resource then makes no call, at that update and when
+  it is deleted (by the release that removes it, or with the stack), because
+  its target is gone and its function may not call the earlier gateway.
+- **An earlier release cannot be deployed over this one.** Its function
+  finds the type's target under the name; the update fails and rolls back,
+  and the type's target keeps serving.
+- A new deployment, which never had the custom resource's target, makes one
+  target, of the type.
+- [`UPGRADE_RUNBOOK.md`](UPGRADE_RUNBOOK.md#the-inference-targets-hand-over)
+  has the check to make before the upgrade, and why this release cannot be
+  skipped.
+
+### When the hand-over update fails
+
+An update that fails before the hand-over (any other resource of the stack)
+rolls back with the earlier target untouched. An update in which the type's
+create is refused before a target is made (the deploying role is not allowed,
+for one) rolls back too: the earlier release's function makes its target
+again, and the gateway has been without one for about half a minute
+(measured: 24 s and 28 s).
+
+Two failures do not roll back. Both end with the gateway stack in
+`UPDATE_ROLLBACK_FAILED`, and the failed resource is `MantleTarget`.
+
+1. **The type's create leaves a target that is `FAILED`. The gateway has no
+   serving target until you act.** `InferenceTarget` shows `CREATE_FAILED`
+   with `NotStabilized`. CloudFormation keeps the failed target, and with it
+   the name, until the end of the rollback, so the earlier release's function
+   cannot make its target again.
+2. **The update fails after the type's target is `READY`** (the update was
+   canceled, for one). **That target keeps serving.** The earlier release's
+   function finds the name in use.
+
+In both, the status reason of `MantleTarget` (`UPDATE_FAILED`) is one of
+these, by the release the stack had before:
+
+```text
+gateway <gateway id> already has a target named 'bedrock' (<target id>: connector '<connector>', credential providers ['GATEWAY_IAM_ROLE']) that this resource did not make; it was left as it is
+```
+
+```text
+An error occurred (ConflictException) when calling the CreateGatewayTarget operation: A target with name 'bedrock' already exists in this gateway
+```
+
+To tell the two cases apart, read the target (`GATEWAY_ID` is the gateway
+stack's `GatewayId` output; `GATEWAY_STACK` below is that stack's name,
+`OpenWebUI-Gateway` unless the deployment names an environment):
+
+```bash
+aws bedrock-agentcore-control list-gateway-targets --gateway-identifier GATEWAY_ID
+```
+
+**The way out is the same for both:** continue the rollback without the
+hand-over resource, then deploy this release, or a later one, again.
+
+```bash
+aws cloudformation continue-update-rollback \
+  --stack-name GATEWAY_STACK --resources-to-skip MantleTarget
+# when the stack is UPDATE_ROLLBACK_COMPLETE:
+./deploy.sh --profile YOUR_PROFILE --region us-east-1   # with the flags of the deployment
+```
+
+- The end of the rollback deletes the type's target. From then until the new
+  deployment's target is `READY` the gateway has none: 49 seconds, measured
+  with the deployment started at once, when the target was serving. In the
+  first case the gateway has been without a target since the hand-over; the
+  measured run was 2 minutes 31 seconds in all.
+- **Deploy this release or a later one, not the earlier one.** After the skip
+  the stack is the earlier release's without a target, and a deployment of
+  that release makes none: its function makes no call when its properties did
+  not change.
+- Find the cause of the first failure in the stack events before you deploy
+  again; in the first case it is in the target's `statusReasons`.
 
 ## Optional metering interceptor
 

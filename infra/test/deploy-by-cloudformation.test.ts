@@ -331,6 +331,9 @@ describe('a named environment (-c environment=dev) with metering on', () => {
     'AWS::RDS::DBCluster.DBClusterParameterGroupName',
     'AWS::CodeDeploy::DeploymentGroup.DeploymentConfigName',
     'AWS::CloudFormation::CustomResource.TargetName',
+    // The inference target's name is unique on its gateway only, and is the
+    // prefix of the model ids (test/inference-target.test.ts holds it).
+    'AWS::BedrockAgentCore::GatewayTarget.Name',
     'AWS::Cognito::UserPoolGroup.GroupName',
     'AWS::Lambda::Alias.Name',
     'AWS::ApiGatewayV2::Stage.StageName',

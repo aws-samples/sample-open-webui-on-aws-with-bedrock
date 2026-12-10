@@ -237,6 +237,59 @@ new schema, do not repeatedly restart it against that database. Execute the
 predefined Aurora restore/replacement plan and preserve the failed environment
 for diagnosis if policy allows.
 
+## The inference target's hand-over
+
+Releases before this one made the gateway's inference target with a custom
+resource; from this one it is CloudFormation's type
+`AWS::BedrockAgentCore::GatewayTarget`. The release that brings the type also
+carries the hand-over: its first update deletes the custom resource's target
+and creates the type's, and the gateway has no `READY` target for about
+10 seconds. The
+[gateway guide](GATEWAY_INTEGRATION_GUIDE.md#the-first-update-from-a-release-with-the-custom-resource)
+has what the update does and the failures; the section before it there has
+what the deploying role needs. The commands below name the gateway stack
+`OpenWebUI-Gateway`; a deployment with a named environment has its prefix in
+the stack's name.
+
+- **Before the upgrade, check that the existing target reads `READY`:**
+
+  ```bash
+  aws bedrock-agentcore-control list-gateway-targets \
+    --gateway-identifier "$(aws cloudformation describe-stacks --stack-name OpenWebUI-Gateway \
+      --query "Stacks[0].Outputs[?OutputKey=='GatewayId'].OutputValue" --output text)" \
+    --query "items[].[name,targetId,status]" --output text
+  ```
+
+  One target, `bedrock`, `READY`. Do not upgrade over a target in another
+  status: the same connector on the same gateway and role is what the type
+  creates seconds after the old target is deleted. With the model refresher
+  on, do not upgrade while its scheduled run is updating the target.
+- **Do not skip the hand-over release.** A later release has no custom
+  resource. Deployed over a release that still has the custom resource's
+  target, its create of the type's target finds the name `bedrock` in use
+  (`CREATE_FAILED`, `AlreadyExists`, 409), and the update rolls back with the
+  earlier target untouched and serving. Deploy the hand-over release first,
+  then the later one.
+- **If the hand-over update ends `UPDATE_ROLLBACK_FAILED`,** the failed
+  resource is `MantleTarget`, with a reason that says a target named
+  `bedrock` already exists or was not made by this resource. When the type's
+  target is `FAILED`, the gateway serves no model until you act; when it is
+  `READY`, it keeps serving. For both:
+
+  ```bash
+  aws cloudformation continue-update-rollback \
+    --stack-name OpenWebUI-Gateway --resources-to-skip MantleTarget
+  ```
+
+  and, once the stack is `UPDATE_ROLLBACK_COMPLETE`, deploy the hand-over
+  release or a later one again. The end of the rollback deletes the type's
+  target, so the gateway has none until that deployment's target is `READY`
+  (measured: 49 seconds when the target was serving; 2 minutes 31 seconds in
+  all when it was `FAILED`). A deployment of the earlier release at that
+  point makes no target. The
+  [gateway guide](GATEWAY_INTEGRATION_GUIDE.md#when-the-hand-over-update-fails)
+  has both reason texts.
+
 ## Capability refresh is a separate change
 
 An Open WebUI upgrade does not require a model-capability refresh. Keep image

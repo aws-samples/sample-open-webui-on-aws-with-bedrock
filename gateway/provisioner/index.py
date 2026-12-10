@@ -3,12 +3,18 @@
 """
 CloudFormation custom resource: AgentCore Gateway inference *target*.
 
-CloudFormation supports AWS::BedrockAgentCore::Gateway natively, but there is
-no CFN resource type for inference targets yet. This Lambda is the onEvent
-handler for a CDK `custom-resources.Provider`, so it follows the *framework*
-contract: it RETURNS a result object ({"PhysicalResourceId", "Data"}) rather
-than POSTing to a response URL. The provider framework relays that to
-CloudFormation and polls isComplete if configured.
+The gateway stack's inference target is CloudFormation's own type now
+(AWS::BedrockAgentCore::GatewayTarget). Before that type existed this function
+made the target, and the stack keeps the resource for one release with the
+property `HandOver`: see "The hand-over" below. The rest of this text is what
+the function does for a resource without that property, as earlier releases
+of the stack had it.
+
+This Lambda is the onEvent handler for a CDK `custom-resources.Provider`, so
+it follows the *framework* contract: it RETURNS a result object
+({"PhysicalResourceId", "Data"}) rather than POSTing to a response URL. The
+provider framework relays that to CloudFormation and polls isComplete if
+configured.
 
 It creates/deletes the inference connector target on the gateway via the
 bedrock-agentcore-control API, so the whole gateway lifecycle stays in CDK. The gateway's own execution role provides outbound auth (GATEWAY_IAM_ROLE),
@@ -50,6 +56,37 @@ Update:
     of this case is the same case with the connectors swapped.
 
 Delete addresses the gateway named in the physical id.
+
+The hand-over (the property `HandOver`, whatever it holds):
+  - Create makes nothing. The stack never had this function's target; the
+    physical id is "<gateway id>/none".
+  - Update, from properties without `HandOver`: deletes the target named in
+    the physical id, waits until it is gone and answers with the same
+    physical id, so CloudFormation sends no Delete for it. The name is then
+    free for the type's target, which the stack creates next. A target that
+    is gone already is no error, so an Update repeated does the same.
+  - Update, from properties that had `HandOver` already (the gateway was
+    replaced after the hand-over): no call. The target was deleted then.
+  - Update that names another gateway than the physical id does (the gateway
+    is replaced in the update that hands over): no call. This function's
+    role holds the current gateway's targets only, and the name is free on a
+    new gateway. The earlier target stays on the earlier gateway, as it did
+    when an earlier release replaced a gateway.
+  - Delete is the Delete above: for a target that is gone, one call that
+    finds nothing. A physical id that names another gateway than the one
+    asked for (either case before this one leaves it so) gets no call: the
+    role would be refused there, and the deletion of the resource, and of the
+    stack with it, would fail. That target was deleted at the hand-over or
+    left on the earlier gateway.
+No target is created, adopted or looked for by name: a target of the name
+that this resource did not make is never touched.
+
+When the stack update that hands over fails later, CloudFormation's rollback
+sends the Update to the function code the stack had before, with the earlier
+properties. The code of the release before this one makes the target again
+only when the name or the connector differs between the two sets of
+properties, which is why the stack gives the hand-over a `ConnectorId` that
+is not the earlier one. This code does not read it.
 """
 
 import hashlib
@@ -272,12 +309,21 @@ def handler(event, context):
     physical_id = event.get("PhysicalResourceId") or ""
     # The physical id says where the target is.
     old_gateway_id, _, old_target_id = physical_id.partition("/")
-    if old_target_id == "none":  # the id a Delete with no physical id was answered with
+    # "none": the id of a resource that has no target (a hand-over's Create,
+    # a Delete with no physical id).
+    if old_target_id == "none":
         old_target_id = ""
     deadline = _deadline(context)
 
+    handing_over = bool((event.get("ResourceProperties") or {}).get("HandOver"))
+
     if request_type == "Delete":
-        if old_target_id:
+        if old_target_id and handing_over and gateway_id and old_gateway_id != gateway_id:
+            # Not this role's to reach, and nothing of this resource's is there
+            # to delete: see "The hand-over" above.
+            print(f"handed over: target {old_target_id} is of gateway {old_gateway_id}, "
+                  f"not the stack's ({gateway_id}); no call")
+        elif old_target_id:
             _delete(old_gateway_id, old_target_id, deadline)
         return {"PhysicalResourceId": physical_id or f"{gateway_id}/none"}
 
@@ -285,6 +331,21 @@ def handler(event, context):
         raise ValueError(f"unexpected RequestType {request_type}")
     if not gateway_id:
         raise KeyError("GatewayIdentifier")
+
+    if handing_over:
+        if request_type != "Update" or not old_target_id:
+            print("handing over: this resource has no target; no call")
+        elif (event.get("OldResourceProperties") or {}).get("HandOver"):
+            print(f"handed over before: target {old_target_id} was deleted then; no call")
+        elif old_gateway_id != gateway_id:
+            # This function's role holds the targets of the stack's gateway
+            # as it is now, and the name is free on a new gateway.
+            print(f"handing over on a new gateway: target {old_target_id} is left "
+                  f"on gateway {old_gateway_id}; no call")
+        else:
+            print(f"handing over: deleting target {old_target_id} of gateway {old_gateway_id}")
+            _delete(old_gateway_id, old_target_id, deadline)
+        return {"PhysicalResourceId": physical_id or f"{gateway_id}/none"}
 
     if request_type == "Update":
         old = _held(event.get("OldResourceProperties"))

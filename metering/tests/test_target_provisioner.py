@@ -905,6 +905,237 @@ def test_update_with_no_usable_physical_id_ensures_the_target(control, clock):
     assert result["PhysicalResourceId"] == f"{GW}/T001"
 
 
+# ── The hand-over to CloudFormation's own type ──────────────────────────────
+# The properties the stack gives the resource for the hand-over
+# (infra/lib/gateway-stack.ts): the name as before, a connector id that is not
+# the earlier one, and `HandOver`.
+
+HANDED_OVER = "handed-over"
+
+
+def _hand_over(**extra):
+    return _props(connector=HANDED_OVER, HandOver="InferenceTarget", **extra)
+
+
+def test_hand_over_update_deletes_its_target_and_keeps_the_physical_id(control, clock):
+    target = control.put("bedrock")
+    control.delete_reads = 2
+
+    result = prov.handler(
+        _event("Update", props=_hand_over(), old=_props(), physical_id=f"{GW}/{target}"),
+        Context())
+
+    # The same physical id: CloudFormation sends no Delete for a replacement.
+    assert result == {"PhysicalResourceId": f"{GW}/{target}"}
+    assert control.targets == {}
+    # Answered once the target is gone, so the name is free for the type.
+    assert control.mutations == [("delete", target), ("gone", target)]
+    assert clock.slept == [prov.POLL_SECONDS] * 2
+    assert control.called("create") == [] and control.called("list") == []
+
+
+def test_hand_over_update_deletes_a_target_made_before_the_mark(control, clock):
+    target = control.put("bedrock", description=None)
+
+    result = prov.handler(
+        _event("Update", props=_hand_over(), old=_props(), physical_id=f"{GW}/{target}"),
+        Context())
+
+    assert result == {"PhysicalResourceId": f"{GW}/{target}"}
+    assert control.targets == {}
+
+
+def test_hand_over_update_repeated_finds_the_target_gone(control, clock):
+    result = prov.handler(
+        _event("Update", props=_hand_over(), old=_props(), physical_id=f"{GW}/T404"),
+        Context())
+
+    assert result == {"PhysicalResourceId": f"{GW}/T404"}
+    assert control.calls == [("delete", GW, "T404")]
+
+
+def test_hand_over_update_after_the_hand_over_makes_no_call(control, clock):
+    """An Update of a resource that had `HandOver` already: its target was
+    deleted by the Update that brought the property."""
+    result = prov.handler(
+        _event("Update", props=_hand_over(Other="changed"), old=_hand_over(),
+               physical_id=f"{GW}/T404"),
+        Context())
+
+    assert result == {"PhysicalResourceId": f"{GW}/T404"}
+    assert control.calls == []
+
+
+def test_hand_over_update_after_the_gateway_was_replaced_makes_no_call(control, clock):
+    """The function's role holds the targets of the stack's current gateway
+    only: a call for the gateway in the physical id would be refused, and the
+    update that replaces the gateway would fail."""
+    result = prov.handler(
+        _event("Update", props=_hand_over(gateway="gw-new"), old=_hand_over(),
+               physical_id=f"{GW}/T404"),
+        Context())
+
+    assert result == {"PhysicalResourceId": f"{GW}/T404"}
+    assert control.calls == []
+
+
+def test_hand_over_update_touches_only_the_target_in_the_physical_id(control, clock):
+    """The type's target has the name by then when an Update comes again, and
+    another target may be on the gateway: neither is this resource's."""
+    ours = control.put("web-search", description=None)
+    theirs = control.put("bedrock", description="Inference target of Gateway")
+
+    prov.handler(
+        _event("Update", props=_hand_over(), old=_props(), physical_id=f"{GW}/T404"), Context())
+
+    assert sorted(t for _, t in control.targets) == [ours, theirs]
+    assert control.called("list") == []
+
+
+def test_hand_over_update_on_a_new_gateway_leaves_the_earlier_target(control, clock):
+    """The gateway is replaced in the update that hands over. The role cannot
+    reach the earlier gateway's target, and the name is free on the new one."""
+    target = control.put("bedrock", gateway="gw-old")
+
+    result = prov.handler(
+        _event("Update", props=_hand_over(), old=_props(gateway="gw-old"),
+               physical_id=f"gw-old/{target}"),
+        Context())
+
+    assert result == {"PhysicalResourceId": f"gw-old/{target}"}
+    assert control.calls == []
+    assert [t for _, t in control.targets] == [target]
+
+
+def test_hand_over_update_fails_when_the_target_cannot_be_deleted(control, clock):
+    target = control.put("bedrock")
+    control.delete_conflicts = True
+
+    with pytest.raises(Conflict):
+        prov.handler(
+            _event("Update", props=_hand_over(), old=_props(), physical_id=f"{GW}/{target}"),
+            Context())
+    assert control.names() == ["bedrock"]
+
+
+def test_hand_over_update_that_does_not_finish_is_an_error(control, clock):
+    target = control.put("bedrock")
+    control.delete_reads = 10_000
+
+    with pytest.raises(RuntimeError, match=f"{target} is still DELETING after its delete"):
+        prov.handler(
+            _event("Update", props=_hand_over(), old=_props(), physical_id=f"{GW}/{target}"),
+            Context())
+
+
+@pytest.mark.parametrize("physical_id", [None, "", f"{GW}/none"])
+def test_hand_over_update_with_no_target_in_the_physical_id_makes_no_call(
+        control, clock, physical_id):
+    result = prov.handler(
+        _event("Update", props=_hand_over(), old=_hand_over(), physical_id=physical_id),
+        Context())
+
+    assert result == {"PhysicalResourceId": physical_id or f"{GW}/none"}
+    assert control.calls == []
+
+
+def test_hand_over_create_makes_nothing(control, clock):
+    control.put("bedrock", description="Inference target of Gateway")
+
+    result = prov.handler(_event("Create", props=_hand_over()), Context())
+
+    assert result == {"PhysicalResourceId": f"{GW}/none"}
+    assert control.calls == []
+
+
+def test_hand_over_without_a_gateway_fails_before_any_call(control, clock):
+    with pytest.raises(KeyError):
+        prov.handler(_event("Create", props={"HandOver": "InferenceTarget"}), Context())
+    assert control.calls == []
+
+
+def test_hand_over_delete_after_the_hand_over_finds_the_target_gone(control, clock):
+    """The stack's deletion, or the removal of the resource in a later release:
+    the physical id still names the target the hand-over deleted."""
+    theirs = control.put("bedrock", description="Inference target of Gateway")
+
+    result = prov.handler(
+        _event("Delete", props=_hand_over(), physical_id=f"{GW}/T404"), Context())
+
+    assert result == {"PhysicalResourceId": f"{GW}/T404"}
+    assert control.calls == [("delete", GW, "T404")]
+    assert list(control.targets) == [(GW, theirs)]
+
+
+def test_hand_over_delete_after_the_gateway_was_replaced_makes_no_call(control, clock):
+    """The gateway was replaced after the hand-over: the physical id still
+    names the earlier gateway, where this function's role is refused. The
+    target was deleted at the hand-over."""
+    result = prov.handler(
+        _event("Delete", props=_hand_over(gateway="gw-new"), physical_id=f"{GW}/T404"),
+        Context())
+
+    assert result == {"PhysicalResourceId": f"{GW}/T404"}
+    assert control.calls == []
+
+
+def test_hand_over_delete_after_a_hand_over_on_a_new_gateway_makes_no_call(control, clock):
+    """The gateway was replaced in the update that handed over: the earlier
+    target was left on the earlier gateway, and is left there by the Delete."""
+    target = control.put("bedrock", gateway="gw-old")
+
+    result = prov.handler(
+        _event("Delete", props=_hand_over(), physical_id=f"gw-old/{target}"), Context())
+
+    assert result == {"PhysicalResourceId": f"gw-old/{target}"}
+    assert control.calls == []
+    assert [t for _, t in control.targets] == [target]
+
+
+def test_delete_without_the_hand_over_still_addresses_the_gateway_of_the_physical_id(
+        control, clock):
+    """Only the hand-over leaves a physical id on another gateway with
+    nothing to delete; a resource of an earlier release is deleted where it is."""
+    target = control.put("bedrock", gateway="gw-old")
+
+    prov.handler(_event("Delete", props=_props(), physical_id=f"gw-old/{target}"), Context())
+
+    assert control.called("delete") == [("delete", "gw-old", target)]
+
+
+def test_hand_over_rolled_back_by_the_code_without_it_makes_the_target_again(control, clock):
+    """A stack update that fails after the hand-over is rolled back by the
+    function code the stack had before: the path of this function for
+    properties without `HandOver`, which that code has too. It makes the
+    target again because the connector differs between the two sets of
+    properties; with the same name and connector it would make no call."""
+    result = prov.handler(
+        _event("Update", props=_props(), old=_hand_over(), physical_id=f"{GW}/T404"),
+        Context())
+
+    assert result["PhysicalResourceId"] == f"{GW}/T001"
+    assert control.targets[(GW, "T001")]["status"] == "READY"
+    assert control.targets[(GW, "T001")]["description"] == OURS
+
+    same = _props(HandOver="InferenceTarget")
+    assert prov._held(same) == prov._held(_props())
+    assert prov._held(_hand_over()) != prov._held(_props())
+
+
+def test_hand_over_rolled_back_leaves_the_type_s_target_and_fails(control, clock):
+    """When the type's target exists by the time of the rollback, the earlier
+    code finds a target of the name that is not its own (it has a description
+    that is not the mark) and fails: the target is left serving."""
+    theirs = control.put("bedrock", description="Inference target of Gateway")
+
+    with pytest.raises(RuntimeError, match="that this resource did not make"):
+        prov.handler(
+            _event("Update", props=_props(), old=_hand_over(), physical_id=f"{GW}/T404"),
+            Context())
+    assert control.targets[(GW, theirs)]["status"] == "READY"
+    assert control.called("delete") == [] and control.called("create") == []
+
+
 # ── Delete ──────────────────────────────────────────────────────────────────
 
 def test_delete_removes_the_target_and_waits_until_it_is_gone(control, clock):
@@ -1006,10 +1237,13 @@ class _Updates:
 @pytest.mark.parametrize("summary, sent", [
     ({"description": OURS}, {"description": OURS}),
     ({}, {}),  # a target made before the mark: no description is invented
+    # the stack's own target (AWS::BedrockAgentCore::GatewayTarget)
+    ({"description": "Inference target of Gateway"}, {"description": "Inference target of Gateway"}),
 ])
 def test_the_refresher_s_update_sends_the_target_s_description_back(refresher, summary, sent):
-    """The refresher sends the target's whole configuration again; the mark
-    the provisioner knows its target by must be in it."""
+    """The refresher sends the target's whole configuration again; the
+    description must be in it as it was read: it is a property of the stack's
+    target, and it was the mark of the target the provisioner made."""
     fake = _Updates([{"targetId": "T001", "name": "bedrock", **summary}])
     refresher._agc = fake
 

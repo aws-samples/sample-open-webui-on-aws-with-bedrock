@@ -32,6 +32,11 @@ export interface GatewayStackProps extends cdk.StackProps {
   metering?: boolean;
 }
 
+/** The inference target's name: the prefix of the model ids the gateway lists. */
+const INFERENCE_TARGET_NAME = 'bedrock';
+/** What the hand-over resource holds in place of a connector id. */
+const HANDED_OVER = 'handed-over';
+
 /**
  * AgentCore Gateway that fronts Amazon Bedrock's OpenAI-compatible endpoint
  * (bedrock-mantle) as a single, governed inference endpoint for Open WebUI.
@@ -46,8 +51,10 @@ export interface GatewayStackProps extends cdk.StackProps {
  *    the probed capability snapshot (config/model-capabilities.json). The
  *    snapshot reduces API-lane mismatches but is not a permanent availability
  *    guarantee.
- *  - The bedrock-mantle inference *target* is created via a custom resource
- *    (no native CFN type for inference targets yet).
+ *  - The bedrock-mantle inference *target* is CloudFormation's own type
+ *    (AWS::BedrockAgentCore::GatewayTarget). The custom resource that made it
+ *    before stays for one release as the hand-over: its update deletes the
+ *    target it made, so that the type can create the one of the same name.
  */
 export class GatewayStack extends cdk.Stack {
   public readonly gatewayUrl: string;
@@ -315,7 +322,17 @@ export class GatewayStack extends cdk.Stack {
     this.gatewayId = gateway.getAtt('GatewayIdentifier').toString();
     this.gatewayUrl = gateway.getAtt('GatewayUrl').toString();
 
-    // ── Inference target (bedrock-mantle connector) via custom resource ────
+    // ── The hand-over of the inference target ──────────────────────────────
+    // Before the target was CloudFormation's own type (InferenceTarget, below)
+    // this custom resource made it. A target's name is unique on its gateway,
+    // so the type cannot create `bedrock` while the custom resource's target
+    // has it. Both stay for one release: this resource's Update deletes the
+    // target named in its physical id and answers with the same physical id,
+    // and InferenceTarget, which depends on it, then creates the target, all
+    // in one stack update. A stack that never had the custom resource's
+    // target gets a Create, which makes nothing. The function, its role and
+    // this resource go in the release after this one
+    // (docs/UPGRADE_RUNBOOK.md, "The inference target's hand-over").
     const provisioner = new lambda.Function(this, 'TargetProvisioner', {
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: 'index.handler',
@@ -349,15 +366,63 @@ export class GatewayStack extends cdk.Stack {
     const targetProvider = new cr.Provider(this, 'TargetProvider', {
       onEventHandler: provisioner,
     });
-    const target = new cdk.CustomResource(this, 'MantleTarget', {
+    const handOver = new cdk.CustomResource(this, 'MantleTarget', {
       serviceToken: targetProvider.serviceToken,
       properties: {
         GatewayIdentifier: this.gatewayId,
-        TargetName: 'bedrock',
-        ConnectorId: 'bedrock-mantle',
+        TargetName: INFERENCE_TARGET_NAME,
+        // Not a connector: the value differs from the one the resource had
+        // (`bedrock-mantle`) on purpose. When this update fails after the
+        // hand-over, CloudFormation's rollback is answered by the function
+        // code the stack had before, and that code makes the target again
+        // only when the name or the connector it is given back differs from
+        // the one it is rolled back from. `HandOver` alone is a property it
+        // does not read: the rollback would end without a target.
+        ConnectorId: HANDED_OVER,
+        HandOver: 'InferenceTarget',
       },
     });
-    target.node.addDependency(gateway);
+    handOver.node.addDependency(gateway);
+    const handOverResource = handOver.node.defaultChild as cdk.CfnResource;
+
+    // ── Inference target (bedrock-mantle connector) ────────────────────────
+    // The target's name is the prefix of every model id the gateway lists
+    // (the interceptors' TARGET_PREFIX, the refresher's CONNECTOR_TARGET_NAME).
+    // The description says whose the target is; the custom resource's code of
+    // earlier releases takes over a target of the name only when it has no
+    // description or its own mark, so it never takes this one for its own.
+    const inferenceTarget = new cdk.CfnResource(this, 'InferenceTarget', {
+      type: 'AWS::BedrockAgentCore::GatewayTarget',
+      properties: {
+        GatewayIdentifier: this.gatewayId,
+        Name: INFERENCE_TARGET_NAME,
+        Description: `Inference target of ${cdk.Aws.STACK_NAME}`,
+        TargetConfiguration: {
+          Inference: { Connector: { Source: { ConnectorId: 'bedrock-mantle' } } },
+        },
+        CredentialProviderConfigurations: [{ CredentialProviderType: 'GATEWAY_IAM_ROLE' }],
+      },
+    });
+    // At the create the service lists the connector's models as the gateway's
+    // role, so the role's policy is in place first.
+    inferenceTarget.node.addDependency(gatewayRole);
+    // The name is free once the hand-over has deleted the earlier target.
+    inferenceTarget.addResourceDependency(handOverResource);
+
+    // The hand-over, then the target, come after every other resource of this
+    // stack, wherever it was added (but AWS::CDK::Metadata, which the CDK adds
+    // after this runs and which makes nothing). An update that fails elsewhere then fails
+    // before the earlier target is deleted, and nothing is left to fail once
+    // the new one exists: a failure after that point cannot be rolled back
+    // (the earlier code finds a target of the name that is not its own).
+    cdk.Aspects.of(this).add({
+      visit: (node) => {
+        if (node instanceof cdk.CfnResource && cdk.Stack.of(node) === this
+            && node !== handOverResource && node !== inferenceTarget) {
+          handOverResource.addResourceDependency(node);
+        }
+      },
+    });
 
     // ── Opt-in: scheduled model-capability refresher ───────────────────────
     // Bedrock Mantle adds/moves models over time. When enabled, a scheduled
