@@ -217,6 +217,61 @@ def test_unmatched_names_recorded_not_priced():
     assert not any("haiku" in k.lower() and "3" in k for k in _published(fake))
 
 
+def test_marketplace_name_with_provider_binds_to_the_control_plane_model():
+    """A marketplace product is listed as "<provider> <name>" ("OpenAI GPT-6
+    Astra (Amazon Bedrock Edition)") and the control plane has name and
+    provider apart. Read as a name alone it bound nothing, and the model was
+    admitted at $0 (dev, 2026-12-10: 12 of 15 unpriced models)."""
+    mod = _load_refresher()
+    fake = FakeDdb()
+    offer = {"version": "V", "products": {}, "terms": {"OnDemand": {}}}
+    for i, (ut, usd) in enumerate([
+            ("USE1-MP:USE1_input_tokens_standard-Units", "11"),
+            ("USE1-MP:USE1_output_tokens_standard-Units", "55"),
+            ("USE1-MP:USE1_input_tokens_ultrafast-Units", "66"),
+            ("USE1-MP:USE1_output_tokens_ultrafast-Units", "330")]):
+        sku = f"S{i}"
+        offer["products"][sku] = {"attributes": {
+            "regionCode": "us-east-1", "usagetype": ut,
+            "servicename": "OpenAI GPT-6 Astra (Amazon Bedrock Edition)"}}
+        offer["terms"]["OnDemand"][sku] = {"t": {"priceDimensions": {"d": {
+            "unit": "1M tokens", "pricePerUnit": {"USD": usd}}}}}
+    empty = {"version": "V", "products": {}, "terms": {"OnDemand": {}}}
+    mod.ddb = fake
+    mod._metric = lambda *a, **k: None
+    mod._list_cp_models = lambda: [("openai.gpt-6-astra", "GPT-6 Astra", "OpenAI")]
+    mod._mantle_catalog = lambda: ["openai.gpt-6-astra"]
+    mod._served_caps = lambda: {}
+    mod._fetch_offer = lambda svc: offer if svc == "AmazonBedrockFoundationModels" else empty
+    out = mod.handler({}, None)
+    assert out["unmatched"] == 0 and out["unclassified"] == 0 and out["rate_conflicts"] == 0
+    assert out["coverage"]["invokable_unpriced"] == 0 and out["unpriced"] == []
+    row = _published(fake)["openai.gpt-6-astra"]
+    assert row["resolved_via"]["S"] == "control-plane-name"
+    tiers = row["rates"]["M"]["in_region"]["M"]
+    assert tiers["standard"]["M"]["default"]["M"]["input"]["N"] == "11"
+    assert tiers["ultrafast"]["M"]["default"]["M"]["output"]["N"] == "330"
+    # with no provider on the control-plane model the name stays unmatched
+    fake = FakeDdb()
+    mod.ddb = fake
+    mod._list_cp_models = lambda: [("openai.gpt-6-astra", "GPT-6 Astra", "")]
+    # a model the capability list names and the catalog no longer serves is
+    # not counted, and so not named
+    mod._mantle_catalog = lambda: ["openai.gpt-6-astra", "zai.glm-4.6"]
+    mod._served_caps = lambda: {"chat_completions": ["zai.glm-4.6", "gone.model-1"]}
+    logged, info = [], mod.log.info
+    mod.log.info = lambda msg, *a: logged.append(msg)
+    try:
+        out = mod.handler({}, None)
+    finally:
+        mod.log.info = info
+    assert out["unmatched"] == 1 and out["coverage"]["invokable_unpriced"] == 2
+    # the run's log line names the models the gauge counts, sorted
+    assert out["unpriced"] == ["openai.gpt-6-astra", "zai.glm-4.6"]
+    assert json.loads(logged[-1])["unpriced"] == out["unpriced"]
+    assert "openai.gpt-6-astra" not in _published(fake)
+
+
 def test_operator_alias_binds_and_outranks_inference():
     mod = _load_refresher()
     fake = FakeDdb()

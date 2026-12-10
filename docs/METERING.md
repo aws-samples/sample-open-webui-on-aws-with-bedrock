@@ -629,6 +629,22 @@ files, Bedrock control-plane model metadata, the Mantle catalog, the served
 capability list, and operator aliases. It writes model-keyed rates,
 unmatched-review rows, refresh metadata, and `PRICING#_COVERAGE`.
 
+A Price List row that names a model, not a model id, is bound to the Bedrock
+control-plane model of the same name. A marketplace product is listed with its
+provider in front (`OpenAI GPT-6 Astra (Amazon Bedrock Edition)`), so a name
+that matches no model's name is compared once more with each model's provider
+and name together. Both comparisons take the whole name, normalized the same way; a name with no
+match or more than one stays in the unmatched review list.
+
+The published grid has one leaf per service tier the Price List names:
+`standard`, `batch`, `flex`, `priority`, `latency_optimized` and `ultrafast`.
+Settlement reads the tier from the usage event and takes `standard` when the
+event names none, and no emitter (the pipe, the filter, the gateway
+interceptor, the sweeper) sets one; admission asks for `standard`. A call that
+AWS bills at another tier is therefore metered at the model's standard rate, which is lower than the
+`priority` or `ultrafast` rate (`ultrafast` is three to six times standard in
+the Price List of December 2026).
+
 A new deployment does not synchronously seed the pricing catalog. After the
 first metering deploy, sign in to the console as an admin and select **Model
 pricing → Refresh from AWS**, or wait for the daily schedule, before treating

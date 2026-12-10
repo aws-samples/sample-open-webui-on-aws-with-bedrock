@@ -10,8 +10,9 @@ current AWS Bedrock offer files, and prints, per model:
   * SKUs (token price dimensions) found per service code,
   * each dimension's classification (direction/tier/routing/context) or the
     named reason it was excluded / left unclassified,
-  * the identity join outcome (direct id, control-plane name, operator alias,
-    or unmatched — and why),
+  * the identity join outcome (direct id, control-plane name — the model's
+    name, or its provider and name together — operator alias, or unmatched —
+    and why),
   * the final effective standard in-region grid the resolver returns, and
   * if unpriced, the named reason (no-pricing-row / null-rates).
 
@@ -111,6 +112,7 @@ def build_join(parsed_by_service: dict, cp_models: list, aliases: dict):
     """
     cp_index = identity.build_index(mid for mid, _, _ in cp_models)
     name_index = identity.build_name_index((mid, name) for mid, name, _ in cp_models)
+    provider_name_index = identity.build_provider_name_index(cp_models)
     cp_by_id = {mid: name for mid, name, _ in cp_models}
     cp_provider = {mid: prov for mid, _, prov in cp_models}
 
@@ -129,7 +131,7 @@ def build_join(parsed_by_service: dict, cp_models: list, aliases: dict):
                 if bound:
                     canonical, via, members = bound, "alias", {bound}
                 else:
-                    hit = name_index.get(identity.normalize_name(pl_name))
+                    hit = identity.match_name(pl_name, name_index, provider_name_index)
                     if hit and hit[0]:
                         canonical, members = hit[0], set(hit[1])
                         via = "control-plane-name"

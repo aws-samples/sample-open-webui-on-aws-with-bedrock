@@ -107,6 +107,124 @@ def test_parse_offer_accounts_all_non_grid_dimensions():
     assert gridded > 0
 
 
+# ── the `ultrafast` tier: a grid leaf of its own ────────────────────────────
+
+# The 16 usage types each of three marketplace products carries at this tier
+# (AmazonBedrockFoundationModels 20261208131252, us-east-1): four directions,
+# with and without the long-context and the global marker.
+_ULTRAFAST_DIRECTIONS = {
+    "input_tokens": "input",
+    "output_tokens": "output",
+    "cache_read_tokens": "cache_read",
+    "cache_write_tokens_30m": "cache_write_30m",
+}
+_ULTRAFAST_SHAPES = [
+    (f"USE1-MP:USE1_{stem}{ctx}{routing}_ultrafast-Units", direction,
+     "global" if routing else "in_region", "long" if ctx else "default")
+    for stem, direction in _ULTRAFAST_DIRECTIONS.items()
+    for ctx in ("", "_long_ctx")
+    for routing in ("", "_global")
+]
+
+
+def test_ultrafast_is_a_tier_of_its_own_on_all_16_shapes():
+    assert len(_ULTRAFAST_SHAPES) == 16
+    for ut, direction, routing, context in _ULTRAFAST_SHAPES:
+        v = classify_usagetype(ut, "AmazonBedrockFoundationModels")
+        assert v.kind == GRID, ut
+        assert v.classified == offers.Classified(direction, "ultrafast", routing, context), ut
+        # the same shape at the standard tier is a different leaf
+        std = classify_usagetype(ut.replace("_ultrafast-", "_standard-"),
+                                 "AmazonBedrockFoundationModels")
+        assert std.kind == GRID and std.classified == offers.Classified(
+            direction, "standard", routing, context), ut
+
+
+def _mp_offer(rows):
+    """A marketplace offer file of one product: [(usage type, USD per 1M)]."""
+    products, terms = {}, {}
+    for i, (ut, usd) in enumerate(rows):
+        sku = f"SKU{i}"
+        products[sku] = {"attributes": {
+            "regionCode": "us-east-1", "usagetype": ut,
+            "servicename": "Vendor Model X (Amazon Bedrock Edition)"}}
+        terms[sku] = {f"{sku}.T": {"effectiveDate": "2026-12-01T00:00:00Z", "priceDimensions": {
+            f"{sku}.T.D": {"unit": "1M tokens", "pricePerUnit": {"USD": usd}}}}}
+    return {"version": "TEST", "products": products, "terms": {"OnDemand": terms}}
+
+
+def test_ultrafast_rates_grid_apart_from_standard_and_leave_it_unchanged():
+    from pricing.resolver import UNIT_PER_1M, resolve_rate
+
+    # one price per shape, so a rate on the wrong leaf is a wrong number
+    price = {ut: 100.0 + i for i, (ut, *_) in enumerate(_ULTRAFAST_SHAPES)}
+    rows = [(ut, str(usd)) for ut, usd in price.items()]
+    rows += [("USE1-MP:USE1_input_tokens_standard-Units", "2"),
+             ("USE1-MP:USE1_output_tokens_standard-Units", "8")]
+    acc = ParseAccounting()
+    rates, _ = offers.parse_offer(_mp_offer(rows), "us-east-1",
+                                  "AmazonBedrockFoundationModels", acc)
+    assert acc.unclassified == [] and acc.excluded == []
+    assert len(rates) == 18
+    assert sum(r.tier == "ultrafast" for r in rates) == 16
+    grid: dict = {}
+    for r in rates:
+        merge_rate(grid, r, acc)
+    # no ultrafast rate landed on a standard leaf (merge_rate would have kept
+    # the higher of the two and recorded a conflict)
+    assert acc.rate_conflicts == []
+    assert grid["in_region"]["standard"]["default"] == {"input": 2.0, "output": 8.0}
+    assert set(grid["in_region"]["ultrafast"]) == {"default", "long"}
+    assert set(grid["global"]) == {"ultrafast"}
+    for ut, direction, routing, context in _ULTRAFAST_SHAPES:
+        assert grid[routing]["ultrafast"][context][direction] == price[ut], ut
+
+    entry = {"published": {"rates": grid, "_UNIT": UNIT_PER_1M, "offer_version": "TEST"}}
+    # a settle that names no tier is priced at standard, as before
+    std = resolve_rate(entry, "input")
+    assert (std.usd_per_1m, std.matched_tier, std.fallback) == (2.0, "standard", False)
+    # one that names the tier reads its own leaf, with no substitution
+    fast = resolve_rate(entry, "input", tier="ultrafast", context="long")
+    assert (fast.usd_per_1m, fast.matched_tier, fast.matched_context, fast.fallback) == (
+        price["USE1-MP:USE1_input_tokens_long_ctx_ultrafast-Units"], "ultrafast", "long", False)
+
+
+# ── `cached_input_tokens`: the cache-read rate, not a second input rate ─────
+
+def test_cached_input_tokens_is_cache_read():
+    for ut, context in (
+            ("USE1-MP:USE1_cached_input_tokens_standard-Units", "default"),
+            ("USE1-MP:USE1_cached_input_tokens_long_ctx_standard-Units", "long")):
+        v = classify_usagetype(ut, "AmazonBedrockFoundationModels")
+        assert v.kind == GRID, ut
+        assert v.classified == offers.Classified("cache_read", "standard", "in_region", context), ut
+    # a model name that ends in "cached" is still only a name before `output`
+    v = classify_usagetype("USE1-cached-output-tokens", "AmazonBedrock")
+    assert v.classified.direction == "output"
+    # only the token directly before `input` counts
+    v = classify_usagetype("USE1-cached-foo-input-tokens", "AmazonBedrock")
+    assert v.classified.direction == "input"
+    # the qualifiers after it are read as on any other direction
+    v = classify_usagetype("USE1-MP:USE1_cached_input_tokens_long_ctx_global_priority-Units",
+                           "AmazonBedrockFoundationModels")
+    assert v.classified == offers.Classified("cache_read", "priority", "global", "long")
+
+
+def test_cached_input_rate_does_not_conflict_with_the_input_rate():
+    acc = ParseAccounting()
+    rates, _ = offers.parse_offer(_mp_offer([
+        ("USE1-MP:USE1_input_tokens_standard-Units", "5.5"),
+        ("USE1-MP:USE1_cached_input_tokens_standard-Units", "0.55"),
+        ("USE1-MP:USE1_output_tokens_standard-Units", "33"),
+    ]), "us-east-1", "AmazonBedrockFoundationModels", acc)
+    grid: dict = {}
+    for r in rates:
+        merge_rate(grid, r, acc)
+    assert acc.rate_conflicts == [] and acc.unclassified == []
+    assert grid["in_region"]["standard"]["default"] == {
+        "input": 5.5, "cache_read": 0.55, "output": 33.0}
+
+
 # ── D7: deterministic merge ─────────────────────────────────────────────────
 
 def _rate(direction, usd, routing="in_region", tier="standard", context="default",

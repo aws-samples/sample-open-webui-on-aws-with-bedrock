@@ -23,6 +23,9 @@ Three concerns, all pure functions (no AWS calls):
    `bedrock:ListFoundationModels`. Names are normalized on BOTH sides of a
    name-to-name comparison; a model id is never normalized. Zero or
    multiple candidates mean unresolved, never a guess (Requirement 2.7).
+   `match_name` is the one lookup the refresher and the diagnosis script
+   share: the model's name first, then its provider and name together, the
+   form a marketplace product is listed under ("OpenAI GPT-6 Astra").
 """
 
 from __future__ import annotations
@@ -196,3 +199,34 @@ def build_name_index(id_name_pairs) -> dict[str, tuple[str | None, tuple[str, ..
         canonical = min(ids, key=lambda i: (len(i), i)) if len(bases) == 1 else None
         out[n] = (canonical, tuple(sorted(ids)))
     return out
+
+
+def build_provider_name_index(id_name_provider) -> dict[str, tuple[str | None, tuple[str, ...]]]:
+    """Index control-plane models by normalized "<provider> <name>".
+
+    Input: iterable of (model_id, model_name, provider_name) from
+    ListFoundationModels. Same output and the same ambiguity rule as
+    `build_name_index`. A marketplace product's Price List name carries the
+    provider where the control plane keeps it apart: "OpenAI GPT-6 Astra
+    (Amazon Bedrock Edition)" is the control plane's "GPT-6 Astra" of provider
+    "OpenAI". The two strings are compared whole after normalization, an
+    exact equivalence like the others here and no similarity match.
+    """
+    return build_name_index(
+        (mid, f"{provider} {name}") for mid, name, provider in id_name_provider
+        if provider and name)
+
+
+def match_name(pl_name: str, name_index: dict, provider_name_index: dict | None = None):
+    """The control-plane group a Price List name binds to, or None.
+
+    The model's own name is asked first and its answer stands, an ambiguous
+    one too, so the provider-qualified form only ever binds a name that had no
+    candidate at all. Returns `build_name_index`'s value: (canonical id |
+    None when ambiguous, all ids of the group).
+    """
+    key = normalize_name(pl_name)
+    hit = name_index.get(key)
+    if hit is None and provider_name_index:
+        hit = provider_name_index.get(key)
+    return hit
