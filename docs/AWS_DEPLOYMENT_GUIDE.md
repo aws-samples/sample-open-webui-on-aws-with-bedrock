@@ -234,7 +234,7 @@ from the distribution.
 
 ### Data layer: backups and failover
 
-Three settings of the Data stack. None has a `deploy.sh` flag: give each as
+Four settings of the Data stack. None has a `deploy.sh` flag: give each as
 a key of `infra/deploy.config.json`, which `deploy.sh` and a bare
 `cdk deploy` both read, or, with bare CDK, as context
 (`-c auroraBackupRetentionDays=14`). In the file, a deployment made with `--environment` reads its own key
@@ -244,7 +244,8 @@ A value a setting does not take stops the synthesis.
 | Setting | Default | Values | What it does |
 |---|---|---|---|
 | `auroraBackupRetentionDays` | `7` | `1` to `35` | Days Aurora keeps its automated backups: how far back a point-in-time restore can reach. |
-| `redisSnapshotRetentionDays` | `1` | `0` to `35` | Days ElastiCache keeps each daily snapshot of the Redis node. `0` takes no snapshot. |
+| `redisSnapshotRetentionDays` | `0` | `0` to `35` | Days ElastiCache keeps each daily snapshot of the Redis node. `0`, the default, takes no snapshot. |
+| `redisSnapshotNode` | unset | a node id | The Redis node the snapshot is taken from. Only for turning snapshots on in a deployment that exists (below); refused while `redisSnapshotRetentionDays` is `0`. |
 | `redisFailover` | `off` | `on`, `off` | `on` adds a second Redis node in another Availability Zone and lets ElastiCache promote it when the first fails. |
 
 Know these before you change them:
@@ -257,26 +258,72 @@ Know these before you change them:
   ElastiCache stores one snapshot for each cache without charge and bills
   the rest per GiB-month. `redisFailover=on` runs two nodes instead of one:
   it doubles what the cache costs.
+- **Redis snapshots are off unless you turn them on.** In a new deployment,
+  set `redisSnapshotRetentionDays` before the first deploy: the days alone
+  are enough. In a deployment that exists and takes no snapshot, the days
+  alone fail the Data stack's update, which rolls back: ElastiCache answers
+  "Must specify both SnapshotRetentionLimit and SnapshottingClusterId to
+  turn on snapshots". Give it the node as well, `redisSnapshotNode`. The
+  node's id is the replication group's id and `-001`. The commands below
+  print the group's nodes under `MemberClusters` (the stack is
+  `OpenWebUI-Data`, or `OpenWebUI-Dev-Data` and `OpenWebUI-Prod-Data` for a
+  named environment). A node belongs to one deployment: for a named
+  environment use its own key, `devRedisSnapshotNode` or
+  `prodRedisSnapshotNode`.
+
+  ```bash
+  GROUP=$(aws cloudformation describe-stack-resources --stack-name OpenWebUI-Data \
+    --query "StackResources[?ResourceType=='AWS::ElastiCache::ReplicationGroup'].PhysicalResourceId" \
+    --output text)
+  aws elasticache describe-replication-groups --replication-group-id "$GROUP" \
+    --query 'ReplicationGroups[0].[SnapshotRetentionLimit,SnapshottingClusterId,MemberClusters]'
+  ```
+
+  The stack cannot name the node for you: CloudFormation generates the
+  group's id, and a resource cannot refer to itself. Once snapshots are on,
+  the group keeps its node: you can change the days with or without
+  `redisSnapshotNode`, and taking it out changes nothing. With
+  `redisFailover=on` the group has a second node, `-002`; which of the two
+  to name there, and whether these updates pass on two nodes, has not been
+  tried.
 - **A snapshot is taken on the node that serves the application.** With one
   node there is no replica to take it from, and the copy needs memory and
   CPU of a `cache.t3.micro` while it runs (see
   [Snapshot and restore](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/backups.html)).
   ElastiCache chooses the daily window. If the cache slows down during it,
-  set `redisSnapshotRetentionDays` to `0`.
+  set `redisSnapshotRetentionDays` back to `0` and take `redisSnapshotNode`
+  out.
 - **What a Redis snapshot is for.** Redis holds state the application's
   tasks share (WebSocket sessions among it), not chats or files. A snapshot is restored
   into a new cache, never into the running one; the stack does not do that
   for you.
-- **In place.** All three change an existing deployment without replacing
-  the cluster or the replication group. CloudFormation documents the Redis
-  properties they set as updated without interruption. For the cluster's
-  retention period its reference says "some interruptions" and the Aurora
-  guide says an outage doesn't occur during this change
+- **In place.** None of the four replaces the cluster or the replication
+  group. For the cluster's retention period CloudFormation's reference says
+  "some interruptions" and the Aurora guide says an outage doesn't occur
+  during this change
   ([Modifying an Aurora DB cluster](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Modifying.html)).
-  A redeploy of a deployment made before these settings existed moves
-  Aurora from 1 day to 7 and turns the daily Redis snapshot on. Going from
+  CloudFormation documents the Redis properties as updated without
+  interruption, which says nothing of whether ElastiCache takes the update:
+  see the snapshot's own point above. The snapshot updates were run on a
+  scratch group as this sample makes it (one node, Redis 7.1.0, 2026-12-10):
+  the days alone on a group with no snapshot (refused, and the stack rolled
+  back clean), the days with the node, a change of the days with and without
+  the node, and back to `0` each kept the same group. Every update of the
+  group, even one that changes nothing on it, left it in `modifying` for
+  half a minute to about three; nothing was connected to it, so whether
+  Redis answers the application meanwhile has not been tried. Going from
   `redisFailover=on` back to `off` removes the second node; that update has
   not been tried on a running group.
+- **What the next update does to a deployment that exists.** One made before
+  these settings existed: Aurora moves from 1 day to 7, and Redis keeps no
+  snapshot (the update still reaches the group, which is `modifying` for
+  about three minutes: see "In place"). One made while `redisSnapshotRetentionDays`
+  defaulted to `1`, and not set since, takes a daily Redis snapshot now, and
+  the update turns it off. Check for yourself: if the
+  `describe-replication-groups` command above prints a limit of `1` or more
+  and a node, set `redisSnapshotRetentionDays` to that number of days to keep
+  the snapshot. That deployment needs no `redisSnapshotNode`: its group has
+  named its node since it was made.
 
 ### 4. Review registration and groups
 
@@ -715,8 +762,8 @@ The query string of the sign-in callback carries the one-time authorization
 code. Objects expire after 90 days. Treat the bucket as personal data, and
 decide who may read it.
 
-Aurora keeps automated backups for 7 days and the Redis node is snapshotted
-daily, unless the deployment sets otherwise
+Aurora keeps automated backups for 7 days, and the Redis node is not
+snapshotted, unless the deployment sets otherwise
 ([Data layer: backups and failover](#data-layer-backups-and-failover)).
 Nothing in the sample tests a restore.
 

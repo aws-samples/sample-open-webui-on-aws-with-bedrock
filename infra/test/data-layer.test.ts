@@ -6,6 +6,12 @@
 // backups, whether the Redis node is snapshotted, and whether it has a
 // second node to fail over to. Each is a setting (lib/data-settings.ts) with
 // a default; these tests hold both.
+//
+// The Redis snapshot is off by default, and the default is the test: on a
+// replication group that takes no snapshot yet, ElastiCache refuses the days
+// without the node to take them from, so a default of a day or more fails
+// the update of every deployment that exists. The node is a setting of its
+// own, written only when given.
 
 import * as fs from 'fs';
 import * as os from 'os';
@@ -50,8 +56,9 @@ describe('the data layer, as deployed by default', () => {
     expect(cluster(data).BackupRetentionPeriod).toBe(7);
   });
 
-  test('the Redis node is snapshotted daily and the snapshot kept for 1 day', () => {
-    expect(redis(data).SnapshotRetentionLimit).toBe(1);
+  test('the Redis node is not snapshotted, said in the template, and no node is named', () => {
+    expect(redis(data).SnapshotRetentionLimit).toBe(0);
+    expect(redis(data)).not.toHaveProperty('SnapshottingClusterId');
   });
 
   test('Redis is one node with no failover', () => {
@@ -80,10 +87,31 @@ describe('the data layer\'s settings', () => {
     expect(cluster(data).BackupRetentionPeriod).toBe(14);
     const group = redis(data);
     expect(group.SnapshotRetentionLimit).toBe(5);
+    // The days alone, as a new deployment turns snapshots on: no node named.
+    expect(group).not.toHaveProperty('SnapshottingClusterId');
     // Failover: a second node, in another Availability Zone, promoted by ElastiCache.
     expect(group.NumCacheClusters).toBe(2);
     expect(group.AutomaticFailoverEnabled).toBe(true);
     expect(group.MultiAZEnabled).toBe(true);
+  }, TIMEOUT);
+
+  test('redisSnapshotNode names the node the snapshot is taken from, beside the days', () => {
+    const s = synthesize([...ARGS,
+      '-c', 'redisSnapshotRetentionDays=1', '-c', 'redisSnapshotNode=abcdefghij-001']);
+    expect(s.status).toBe(0);
+    const group = redis(s.templates['OpenWebUI-Data']);
+    expect(group.SnapshotRetentionLimit).toBe(1);
+    expect(group.SnapshottingClusterId).toBe('abcdefghij-001');
+    // It names a node of the group CloudFormation made: the group gets no id of its own.
+    expect(group).not.toHaveProperty('ReplicationGroupId');
+  }, TIMEOUT);
+
+  test('redisSnapshotNode with no snapshot stops the synthesis: at the default, and at 0', () => {
+    for (const days of [[], ['-c', 'redisSnapshotRetentionDays=0']]) {
+      const s = synthesize([...ARGS, ...days, '-c', 'redisSnapshotNode=abcdefghij-001']);
+      expect(s.status).not.toBe(0);
+      expect(s.output).toContain('redisSnapshotNode is "abcdefghij-001" and redisSnapshotRetentionDays is 0');
+    }
   }, TIMEOUT);
 
   test('redisSnapshotRetentionDays=0 turns snapshots off, and says so in the template', () => {
@@ -119,18 +147,22 @@ describe('the data layer\'s settings', () => {
 
   test('a named environment reads its own keys in the config file, not the default deployment\'s', () => {
     const s = withConfigFile(
-      { auroraBackupRetentionDays: 30, redisFailover: 'on', devRedisSnapshotRetentionDays: '3' },
+      { auroraBackupRetentionDays: 30, redisFailover: 'on', devRedisSnapshotRetentionDays: '3',
+        // The default deployment's node is not this environment's.
+        redisSnapshotNode: 'abcdefghij-001' },
       ['-c', 'environment=dev']);
     expect(s.status).toBe(0);
     const data = s.templates['OpenWebUI-Dev-Data'];
     expect(cluster(data).BackupRetentionPeriod).toBe(7);
     expect(redis(data).NumCacheClusters).toBe(1);
     expect(redis(data).SnapshotRetentionLimit).toBe(3);
+    expect(redis(data)).not.toHaveProperty('SnapshottingClusterId');
   }, TIMEOUT);
 
   test('a named environment: its own context key, then the plain context key, then its key in the file', () => {
     const s = withConfigFile(
-      { devAuroraBackupRetentionDays: 30, devRedisSnapshotRetentionDays: 4, devRedisFailover: 'off' },
+      { devAuroraBackupRetentionDays: 30, devRedisSnapshotRetentionDays: 4, devRedisFailover: 'off',
+        devRedisSnapshotNode: 'abcdefghij-001' },
       ['-c', 'environment=dev',
         // Its own key in context wins over the plain one beside it.
         '-c', 'devRedisFailover=on', '-c', 'redisFailover=off',
@@ -143,6 +175,8 @@ describe('the data layer\'s settings', () => {
     expect(redis(data).NumCacheClusters).toBe(2);
     expect(cluster(data).BackupRetentionPeriod).toBe(9);
     expect(redis(data).SnapshotRetentionLimit).toBe(4);
+    // The environment's own key in the file, with nothing in context.
+    expect(redis(data).SnapshottingClusterId).toBe('abcdefghij-001');
   }, TIMEOUT);
 
   test('a value the setting does not take stops the synthesis and names the setting', () => {
@@ -153,14 +187,61 @@ describe('the data layer\'s settings', () => {
 });
 
 describe('what each setting takes (lib/data-settings.ts)', () => {
-  test('nothing given is the defaults: 7 days, 1 day, no failover', () => {
+  test('nothing given is the defaults: 7 days, no Redis snapshot and no node named, no failover', () => {
     expect(DATA_SETTING_DEFAULTS).toEqual({
-      auroraBackupRetentionDays: 7, redisSnapshotRetentionDays: 1, redisFailover: false,
+      auroraBackupRetentionDays: 7, redisSnapshotRetentionDays: 0, redisSnapshotNode: undefined,
+      redisFailover: false,
     });
     expect(checkedDataSettings({})).toEqual(DATA_SETTING_DEFAULTS);
+    // toEqual takes a missing key for an undefined one: the node is held by itself.
+    expect(checkedDataSettings({}).redisSnapshotNode).toBeUndefined();
+    expect(checkedDataSettings({ redisSnapshotRetentionDays: 5 }).redisSnapshotNode).toBeUndefined();
     expect(checkedDataSettings({
-      auroraBackupRetentionDays: '', redisSnapshotRetentionDays: null, redisFailover: undefined,
+      auroraBackupRetentionDays: '', redisSnapshotRetentionDays: null, redisSnapshotNode: '',
+      redisFailover: undefined,
     })).toEqual(DATA_SETTING_DEFAULTS);
+  });
+
+  test.each([
+    'abcdefghij-001',
+    'abcdefghij-002',
+    'a',
+    'my-cache-0001-001',
+    `a${'b'.repeat(49)}`,
+  ])('redisSnapshotNode takes %p, with a day or more', (node) => {
+    expect(checkedDataSettings({ redisSnapshotRetentionDays: 1, redisSnapshotNode: node }).redisSnapshotNode)
+      .toBe(node);
+  });
+
+  test.each([
+    'Abcdefghij-001',
+    '1bcdefghij-001',
+    'abcdefghij--001',
+    'abcdefghij-',
+    '-abcdefghij',
+    'abcdefghij_001',
+    'abcdefghij 001',
+    ' abcdefghij-001',
+    ' ',
+    'abcdefghij-001\n',
+    `a${'b'.repeat(50)}`,
+    'arn:aws:elasticache:us-east-1:123456789012:cluster:abcdefghij-001',
+    1,
+    true,
+    ['abcdefghij-001'],
+  ])('redisSnapshotNode refuses %p', (node) => {
+    expect(() => checkedDataSettings({ redisSnapshotRetentionDays: 1, redisSnapshotNode: node }))
+      .toThrow('redisSnapshotNode must be the id of a node of the Redis replication group');
+  });
+
+  test('redisSnapshotNode is refused while no snapshot is taken: the default, 0, and "0"', () => {
+    for (const days of [undefined, 0, '0']) {
+      expect(() => checkedDataSettings({ redisSnapshotRetentionDays: days, redisSnapshotNode: 'abcdefghij-001' }))
+        .toThrow('redisSnapshotNode is "abcdefghij-001" and redisSnapshotRetentionDays is 0');
+    }
+    // A form that is wrong is named first, whatever the days.
+    expect(() => checkedDataSettings({ redisSnapshotNode: 'ABC' }))
+      .toThrow('redisSnapshotNode must be the id of a node');
   });
 
   test.each([

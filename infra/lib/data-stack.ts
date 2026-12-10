@@ -20,8 +20,13 @@ export interface DataStackProps extends cdk.StackProps {
   auroraDeletionProtection?: boolean;
   /** Context `auroraBackupRetentionDays` (lib/data-settings.ts): 1 to 35. Default 7. */
   auroraBackupRetentionDays?: number;
-  /** Context `redisSnapshotRetentionDays`: 0 (no snapshot) to 35. Default 1. */
+  /** Context `redisSnapshotRetentionDays`: 0 (no snapshot) to 35. Default 0. */
   redisSnapshotRetentionDays?: number;
+  /**
+   * Context `redisSnapshotNode`: the node the snapshot is taken from, for an
+   * existing group that takes none yet. Default: not named.
+   */
+  redisSnapshotNode?: string;
   /** Context `redisFailover`: a second node and automatic failover. Default off. */
   redisFailover?: boolean;
   /** Environment name the alarms' and the topic's names start with ("dev", "prod"). */
@@ -159,6 +164,11 @@ export class DataStack extends cdk.Stack {
       // A daily snapshot, kept this many days; 0 takes none. Written out
       // even when 0, so that an update turns snapshots off.
       snapshotRetentionLimit: redisSnapshotRetentionDays,
+      // The node the snapshot is taken from, only when the deployment names
+      // it. A new group takes the days alone. A group that exists and takes
+      // no snapshot is refused the days alone, and this stack cannot name
+      // the node for it (lib/data-settings.ts).
+      ...(props.redisSnapshotNode ? { snapshottingClusterId: props.redisSnapshotNode } : {}),
     });
 
     this.redisEndpoint = this.redisReplicationGroup.attrPrimaryEndPointAddress;
@@ -270,7 +280,8 @@ export class DataStack extends cdk.Stack {
       // or fewer, as cache.t3.micro is, the ElastiCache guide says to watch
       // CPUUtilization, and to set the threshold at 90 % of ONE core because
       // Redis runs its commands on one thread: 90 / 2 = 45 %. Fifteen
-      // minutes, so that the daily snapshot's copy does not notify. A node
+      // minutes, so that a daily snapshot's copy, where one is taken, does
+      // not notify. A node
       // type with more vCPUs wants EngineCPUUtilization at 90 instead.
       new cloudwatch.Alarm(this, `CacheCpuAlarm${node}`, {
         alarmName: `${alarmPrefix}-cache-cpu${suffix}`,

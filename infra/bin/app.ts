@@ -158,6 +158,7 @@ function getDataSetting(key: string): unknown {
 const dataSettings = checkedDataSettings({
   auroraBackupRetentionDays: getDataSetting('auroraBackupRetentionDays'),
   redisSnapshotRetentionDays: getDataSetting('redisSnapshotRetentionDays'),
+  redisSnapshotNode: getDataSetting('redisSnapshotNode'),
   redisFailover: getDataSetting('redisFailover'),
 });
 
@@ -187,6 +188,7 @@ const dataStack = new DataStack(app, `${prefix}Data`, {
   auroraDeletionProtection: envConfig?.auroraDeletionProtection,
   auroraBackupRetentionDays: dataSettings.auroraBackupRetentionDays,
   redisSnapshotRetentionDays: dataSettings.redisSnapshotRetentionDays,
+  redisSnapshotNode: dataSettings.redisSnapshotNode,
   redisFailover: dataSettings.redisFailover,
   environmentPrefix: envConfig?.environment,
   alarmEmail: alarmNotification.kind === 'email' ? alarmNotification.address : undefined,
