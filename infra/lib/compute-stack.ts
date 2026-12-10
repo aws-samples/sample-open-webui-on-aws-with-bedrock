@@ -181,16 +181,9 @@ export class ComputeStack extends cdk.Stack {
       },
     });
 
-    // No longer read by the task definition: OAUTH_CLIENT_SECRET comes from
-    // the Auth stack's secret (props.appClientSecret). This one and the
-    // execution role's read of it (below) stay for one release, because a
-    // task-definition revision registered before this change still names it,
-    // and an ECS rollback to such a revision fails at provisioning if the
-    // secret or the read is gone.
-    const cognitoClientSecret = new secretsmanager.Secret(this, 'CognitoClientSecret', {
-      secretName: `open-webui/${envPrefix}cognito-client-secret`,
-      description: 'Cognito User Pool Client Secret',
-    });
+    // The app client's secret is not here: OAUTH_CLIENT_SECRET comes from the
+    // Auth stack's secret (props.appClientSecret), and this stack holds no
+    // copy of it (test/client-secret.test.ts).
 
     // =====================
     // ECS Cluster
@@ -437,10 +430,8 @@ export class ComputeStack extends cdk.Stack {
     // task-definition revisions that still declare the secret fail at
     // provisioning if the role loses the grant.
     auroraCluster.secret!.grantRead(taskDefinition.executionRole!);
-    // The same for the client secret of earlier revisions (see
-    // CognitoClientSecret above). The read of the Auth stack's secret is
-    // granted by the `secrets` entry itself.
-    cognitoClientSecret.grantRead(taskDefinition.executionRole!);
+    // The read of the Auth stack's app client secret is granted by the
+    // `secrets` entry itself.
 
     // The pull of the GuardDuty Runtime Monitoring agent, which GuardDuty adds
     // to the task where the account has it on (lib/guardduty-agent-pull.ts).

@@ -650,10 +650,11 @@ image, address or domain from the file: each deployment is given its own.
 The Cognito app-client secret needs no step: the Auth stack stores it in
 Secrets Manager as `open-webui/app-client-secret`
 (`open-webui/<environment>-app-client-secret` when an environment is set) and
-the task definition reads it from there. The Compute stack's earlier
-`open-webui/cognito-client-secret` is no longer written or read by a new task
-definition; it stays for one release so that an ECS rollback to an earlier
-task-definition revision still starts.
+the task definition reads it from there. The Compute stack holds no copy of
+it: the earlier `open-webui/cognito-client-secret` and the execution role's
+read of it are gone. A deployment whose service still runs a task definition
+that names that secret takes one step first:
+[From a deployment that an earlier `deploy.sh` made](#from-a-deployment-that-an-earlier-deploysh-made).
 
 A bare `npx cdk deploy --all` deploys the same stacks when it is given the
 same input: `-c openWebuiImage=<digest>` and, without a custom domain,
@@ -847,9 +848,9 @@ architecture rather than describing the default as compliant.
   `bedrock-mantle:*` permissions on `*` in this implementation.
 - The Fargate task role has scoped bucket/secret access plus Mantle discovery
   permissions and log permissions.
-- The Fargate task execution role reads the secrets the task definition
-  names and the two that earlier task-definition revisions name, writes the
-  container's log stream, and can pull the GuardDuty security agent from
+- The Fargate task execution role reads the three secrets the task
+  definition names (the app client's, the signing key and the database's)
+  and no other, writes the container's log stream, and can pull the GuardDuty security agent from
   Amazon ECR
   ([Amazon GuardDuty Runtime Monitoring](#amazon-guardduty-runtime-monitoring)).
   It can pull from no repository of another name.
@@ -1071,6 +1072,44 @@ removed, because what they changed was undone by the next `cdk deploy`.
 
 The image stays at the pinned digest. To change it, follow the
 [upgrade runbook](UPGRADE_RUNBOOK.md) and record the resulting digest.
+
+### From a deployment that an earlier `deploy.sh` made
+
+Earlier versions of `deploy.sh` copied the Cognito app client's secret into
+the Compute stack's `open-webui/cognito-client-secret` after `cdk deploy` and
+registered a task definition of their own that reads it. This version's
+Compute stack deletes that secret and the execution role's read of it. A task
+definition that still names the secret then cannot start a task: ECS reads the
+secret when it provisions one.
+
+Before you deploy this version, read what the service runs:
+
+```bash
+CLUSTER=open-webui-cluster   # dev-open-webui-cluster, prod-open-webui-cluster
+SERVICE=$(aws ecs list-services --cluster "$CLUSTER" \
+  --query 'serviceArns[0]' --output text)
+TASK_DEFINITION=$(aws ecs describe-services --cluster "$CLUSTER" \
+  --services "$SERVICE" --query 'services[0].taskDefinition' --output text)
+aws ecs describe-task-definition --task-definition "$TASK_DEFINITION" \
+  --query "taskDefinition.containerDefinitions[].secrets[?name=='OAUTH_CLIENT_SECRET'].valueFrom" \
+  --output text
+```
+
+- The answer names `app-client-secret`: deploy this version.
+- The answer names `cognito-client-secret`: deploy the commit before this
+  change first (the last one whose `infra/lib/compute-stack.ts` declares
+  `CognitoClientSecret`). Its Compute stack registers a task definition that
+  reads the Auth stack's secret and moves the service to it, and it keeps the
+  old secret meanwhile. When the service is steady and the command above names
+  `app-client-secret`, deploy this version.
+
+After this version an ECS rollback to a task definition revision that names
+`cognito-client-secret` no longer starts. Roll back to a revision that names
+`app-client-secret`, or deploy an earlier commit whose task definition reads
+`app-client-secret`; the deploy registers a revision of its own. The secret is
+deleted with the stack update; nothing of the deployment reads it by then, and
+the app client's secret itself stays in the Auth stack's secret and in
+Cognito.
 
 ## Troubleshooting
 
