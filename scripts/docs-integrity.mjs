@@ -8,6 +8,7 @@
 // - quoted repository paths in inline code
 // - canonical diagram ownership and source-hash stamps
 // - accidental deployment identifiers in every tracked file (identifier-scan.mjs)
+// - copyright and SPDX header lines on authored source files (source-headers.mjs)
 
 import { createHash } from 'node:crypto';
 import {
@@ -21,6 +22,7 @@ import { dirname, extname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { scanTrackedFiles } from './identifier-scan.mjs';
+import { checkTrackedFiles } from './source-headers.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const errors = [];
@@ -340,6 +342,15 @@ try {
   errors.push(`public-identifier scan did not run: ${error.message}`);
 }
 
+let sourceFiles = 0;
+try {
+  const check = checkTrackedFiles(root);
+  sourceFiles = check.files;
+  for (const { path, problem } of check.findings) errors.push(`${path}: source file ${problem}`);
+} catch (error) {
+  errors.push(`source-header check did not run: ${error.message}`);
+}
+
 if (errors.length) {
   console.error(`docs-integrity: FAILED (${errors.length} issue${errors.length === 1 ? '' : 's'})`);
   for (const error of errors.sort()) console.error(`  - ${error}`);
@@ -347,5 +358,5 @@ if (errors.length) {
 }
 
 console.log(
-  `docs-integrity: OK (${markdownFiles().length} Markdown files, ${checkedLinks.size} local references, ${checkedImages.size} local assets, ${scannedFiles} tracked files scanned for identifiers)`,
+  `docs-integrity: OK (${markdownFiles().length} Markdown files, ${checkedLinks.size} local references, ${checkedImages.size} local assets, ${scannedFiles} tracked files scanned for identifiers, ${sourceFiles} source files checked for headers)`,
 );

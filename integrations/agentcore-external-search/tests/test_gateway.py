@@ -1,3 +1,5 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
 """Mocked documented MCP lifecycle coverage, not live AWS interoperability."""
 
 import asyncio

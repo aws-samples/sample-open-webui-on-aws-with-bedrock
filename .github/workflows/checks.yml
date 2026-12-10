@@ -39,6 +39,8 @@ jobs:
         run: node scripts/docs-integrity.mjs
       - name: Identifier scan tests
         run: node --test scripts/identifier-scan.test.mjs
+      - name: Source header check tests
+        run: node --test scripts/source-headers.test.mjs
       - name: Runtime documentation drift
         env:
           EVENT_NAME: ${{ github.event_name }}

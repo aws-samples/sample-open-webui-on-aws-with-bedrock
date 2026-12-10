@@ -1,3 +1,5 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
 """Normalize the managed AgentCore Web Search connector 1.2.0 contract.
 
 Only public citation links are returned; no URLs are fetched or resolved.

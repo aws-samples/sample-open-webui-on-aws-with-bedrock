@@ -556,7 +556,7 @@ test('a directory git cannot list is an error, not a clean scan', () => {
 function copyRepository(dir) {
   const paths = git(repo, 'ls-files', '-z').split('\0').filter(Boolean);
   // This test may run before its own files are tracked.
-  for (const path of new Set([...paths, 'scripts/identifier-scan.mjs', 'scripts/docs-integrity.mjs'])) {
+  for (const path of new Set([...paths, 'scripts/identifier-scan.mjs', 'scripts/source-headers.mjs', 'scripts/docs-integrity.mjs'])) {
     if (!existsSync(join(repo, path))) continue;
     mkdirSync(dirname(join(dir, path)), { recursive: true });
     copyFileSync(join(repo, path), join(dir, path));
@@ -587,6 +587,7 @@ test('docs-integrity fails when the tracked files cannot be listed', () => {
   });
   assert.equal(result.status, 1, result.stdout);
   assert.match(result.stderr, /public-identifier scan did not run: unable to enumerate tracked files/);
+  assert.match(result.stderr, /source-header check did not run: unable to enumerate tracked files/);
 });
 
 test('docs-integrity passes on the repository as it is', () => {
@@ -597,7 +598,10 @@ test('docs-integrity passes on the repository as it is', () => {
 
 test('docs-integrity fails on a real-looking ARN planted in a .ts and in a .json file', () => {
   for (const [path, text] of [
-    ['infra/lib/planted-stack.ts', `export const deployRole = '${arn}';\n`],
+    [
+      'infra/lib/planted-stack.ts',
+      `// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.\n// SPDX-License-Identifier: MIT-0\nexport const deployRole = '${arn}';\n`,
+    ],
     ['infra/planted.json', `{\n  "roleArn": "${arn}"\n}\n`],
   ]) {
     const result = integrityOnCopy({ [path]: text });

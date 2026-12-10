@@ -1,3 +1,5 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
 """Bounded MCP 2025-03-26 lifecycle using Lambda-role SigV4 credentials.
 
 Initialize, initialized notification, discovery, and invocation follow the older

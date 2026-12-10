@@ -48,6 +48,24 @@ changing the scan
 node --test scripts/identifier-scan.test.mjs
 ```
 
+It also checks that a tracked source file begins with the copyright line and
+the SPDX line, as its first two lines or right after a `#!` line:
+
+```text
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+```
+
+The kinds it reads, and the comment prefix of each (`# `, `// `, or `%% `),
+are in `scripts/source-headers.mjs`: Python, shell, TypeScript, JavaScript,
+YAML, and Mermaid sources. Markdown, HTML, JSON, lock files, requirement
+files, and images are outside it, and an empty file passes. The check keeps
+no list of exceptions. After changing the check, run its tests:
+
+```bash
+node --test scripts/source-headers.test.mjs
+```
+
 If diagram source changes, regenerate and recheck it:
 
 ```bash
@@ -146,7 +164,8 @@ bash -n scripts/vendor-gateway-packages.sh
 - Include tests for behavior changes where a practical seam exists.
 - Update the guide that owns changed behavior rather than duplicating prose.
 - Preserve the metering-off default and unmodified-upstream-image boundary.
-- Preserve copyright and SPDX headers on authored source files.
+- Preserve copyright and SPDX headers on authored source files, and begin a
+  new one with them; `docs-integrity.mjs` fails a source file without them.
 - Use inclusive language and accessible images/tables.
 - Respond to the repository's read-only workflows and reviewer findings
   without bypassing checks. `.github/workflows/checks.yml` runs every command
