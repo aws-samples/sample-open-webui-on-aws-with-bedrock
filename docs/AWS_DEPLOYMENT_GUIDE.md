@@ -250,7 +250,25 @@ A value a setting does not take stops the synthesis.
 | `redisSnapshotNode` | unset | a node id | The Redis node the snapshot is taken from. Only for turning snapshots on in a deployment that exists (below); refused while `redisSnapshotRetentionDays` is `0`. |
 | `redisFailover` | `off` | `on`, `off` | `on` adds a second Redis node in another Availability Zone and lets ElastiCache promote it when the first fails. |
 
-Know these before you change them:
+What keeps the data needs no setting. The stores a deployment cannot
+rebuild stay in the account when their stack is deleted or an update would
+replace them, and each has a second guard:
+
+| Store | Stack | What keeps it |
+|---|---|---|
+| Aurora cluster | Data | Automated backups (the setting above), deletion protection (off with `--environment dev`), encrypted storage. |
+| Upload bucket | Data | Versioning: an overwritten or deleted object's earlier versions stay 35 days, then expire. |
+| Cognito user pool | Auth | Deletion protection. The feature plan is Essentials, written in the template. |
+| Metering table (with `--metering`) | Metering | Point-in-time recovery over 35 days, deletion protection ([The table outlives the stack](METERING.md#the-table-outlives-the-stack)). |
+
+A deployment made before these were set gets them on its next deploy, as
+updates in place: no store is replaced. A pool that was on the Lite feature
+plan moves to Essentials with that deploy, which is priced per active user
+([Cognito pricing](https://aws.amazon.com/cognito/pricing/)); a pool this
+sample created is on Essentials already. To delete a pool or a table you
+first turn its deletion protection off yourself.
+
+Know these before you change the settings:
 
 - **Cost.** Aurora does not charge for backup storage up to the size of the
   cluster volume; what the retention period holds beyond that is billed per
@@ -1267,15 +1285,16 @@ verified.
 After stack removal, inventory and deliberately handle:
 
 - retained Aurora clusters/snapshots and deletion protection;
-- retained Cognito user pools/users;
+- retained Cognito user pools/users (the pool has deletion protection on);
 - retained or non-empty S3 buckets and object versions, the uploads bucket
-  and the distribution's access-log bucket among them (both are retained);
+  and the distribution's access-log bucket among them (both are retained;
+  the uploads bucket keeps earlier versions of an object for 35 days);
 - Secrets Manager secrets and recovery windows;
 - CloudWatch log groups, alarms, dashboards, and SNS subscriptions;
 - any Mantle Projects: archived ones, and active ones the provisioner did not
   archive (see [Team attribution](METERING.md#team-attribution));
-- the metering table, which is retained when its stack is deleted, and its
-  backups (see [The table outlives the stack](METERING.md#the-table-outlives-the-stack));
+- the metering table, which is retained when its stack is deleted and has
+  deletion protection on, and its backups (see [The table outlives the stack](METERING.md#the-table-outlives-the-stack));
   and
 - NAT, endpoints, ENIs, or network resources blocked by retained dependencies.
 

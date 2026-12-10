@@ -5,7 +5,10 @@
 // composition root (bin/app.ts): how long Aurora keeps its automated
 // backups, whether the Redis node is snapshotted, and whether it has a
 // second node to fail over to. Each is a setting (lib/data-settings.ts) with
-// a default; these tests hold both.
+// a default; these tests hold both. They also hold what keeps the stores a
+// deployment cannot rebuild: the database, the upload bucket and the user
+// pool stay when their stack goes, the bucket keeps earlier versions for 35
+// days, and the pool refuses a delete call.
 //
 // The Redis snapshot is off by default, and the default is the test: on a
 // replication group that takes no snapshot yet, ElastiCache refuses the days
@@ -25,7 +28,7 @@ const TIMEOUT = 240_000;
 
 function only(template: Template, type: string): Record<string, any> {
   const found = resourcesOfType(template, type);
-  if (found.length !== 1) throw new Error(`expected one ${type} in the Data stack, found ${found.length}`);
+  if (found.length !== 1) throw new Error(`expected one ${type} in the stack, found ${found.length}`);
   return found[0].resource.Properties;
 }
 const cluster = (data: Template) => only(data, 'AWS::RDS::DBCluster');
@@ -46,10 +49,12 @@ function withConfigFile(content: Record<string, unknown>, extra: string[]) {
 
 describe('the data layer, as deployed by default', () => {
   let data: Template;
+  let auth: Template;
   beforeAll(() => {
     const s = synthesize(ARGS);
     if (s.status !== 0) throw new Error(s.output);
     data = s.templates['OpenWebUI-Data'];
+    auth = s.templates['OpenWebUI-Auth'];
   }, TIMEOUT);
 
   test('Aurora keeps its automated backups for 7 days', () => {
@@ -75,6 +80,44 @@ describe('the data layer, as deployed by default', () => {
     expect(group.TransitEncryptionEnabled).toBe(true);
     expect(group.AtRestEncryptionEnabled).toBe(true);
     expect(group.CacheNodeType).toBe('cache.t3.micro');
+  });
+
+  // The stores a deployment cannot rebuild: the database, the uploads and
+  // the user directory. (The metering table is the fourth, held in
+  // metering-durability.test.ts.) Each stays in the account when its stack
+  // is deleted and when an update would replace it.
+  test('the database, the upload bucket and the user pool outlive their stacks', () => {
+    const kept = [
+      ...resourcesOfType(data, 'AWS::RDS::DBCluster'),
+      ...resourcesOfType(data, 'AWS::S3::Bucket'),
+      ...resourcesOfType(auth, 'AWS::Cognito::UserPool'),
+    ];
+    expect(kept.map((k) => k.resource.Type).sort()).toEqual(
+      ['AWS::Cognito::UserPool', 'AWS::RDS::DBCluster', 'AWS::S3::Bucket'],
+    );
+    for (const { id, resource } of kept) {
+      expect([id, resource.DeletionPolicy]).toEqual([id, 'Retain']);
+      expect([id, resource.UpdateReplacePolicy]).toEqual([id, 'Retain']);
+    }
+  });
+
+  test('the upload bucket keeps earlier versions of an object 35 days, whatever its key', () => {
+    const bucket = only(data, 'AWS::S3::Bucket');
+    expect(bucket.VersioningConfiguration).toEqual({ Status: 'Enabled' });
+    const expiring = (bucket.LifecycleConfiguration.Rules as any[]).filter((r) => r.NoncurrentVersionExpiration);
+    expect(expiring).toHaveLength(1);
+    expect(expiring[0].Status).toBe('Enabled');
+    expect(expiring[0].NoncurrentVersionExpiration).toEqual({ NoncurrentDays: 35 });
+    // The rule is the whole bucket's: no prefix, tag or size narrows it.
+    for (const narrowing of ['Prefix', 'TagFilters', 'ObjectSizeGreaterThan', 'ObjectSizeLessThan']) {
+      expect(expiring[0]).not.toHaveProperty(narrowing);
+    }
+  });
+
+  test('the user pool refuses a delete call, and its feature plan is written out', () => {
+    const pool = only(auth, 'AWS::Cognito::UserPool');
+    expect(pool.DeletionProtection).toBe('ACTIVE');
+    expect(pool.UserPoolTier).toBe('ESSENTIALS');
   });
 });
 

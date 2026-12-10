@@ -92,11 +92,16 @@ describe('what the metering stack must not lose', () => {
     const tables = ofType('AWS::DynamoDB::Table');
     expect(tables).toHaveLength(1);
     const [, table] = tables[0];
-    // Kept on stack deletion; removed only by the rollback of the creation
-    // that made it, when it is still empty.
-    expect(table.DeletionPolicy).toBe('RetainExceptOnCreate');
+    // Kept on stack deletion, on replacement and on a rolled-back creation,
+    // and a delete call on the table itself is refused.
+    expect(table.DeletionPolicy).toBe('Retain');
     expect(table.UpdateReplacePolicy).toBe('Retain');
-    expect(table.Properties.PointInTimeRecoverySpecification).toEqual({ PointInTimeRecoveryEnabled: true });
+    expect(table.Properties.DeletionProtectionEnabled).toBe(true);
+    // A restore can reach back 35 days.
+    expect(table.Properties.PointInTimeRecoverySpecification).toEqual({
+      PointInTimeRecoveryEnabled: true,
+      RecoveryPeriodInDays: 35,
+    });
     // The fixed name is why a later stack does not adopt a retained table
     // (docs/METERING.md, "The table outlives the stack").
     expect(table.Properties.TableName).toBe('open-webui-metering');

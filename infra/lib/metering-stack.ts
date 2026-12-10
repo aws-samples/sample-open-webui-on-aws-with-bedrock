@@ -118,13 +118,17 @@ export class MeteringStack extends cdk.Stack {
       // The table is the ledger, the quota policies, the audit trail and the
       // price overrides: it outlives the stack. Deleting the stack, or an
       // update that would replace the table, leaves it in the account with
-      // its data and its point-in-time recovery. Only the rollback of a
-      // failed first creation removes it (it is empty then), so that a retry
-      // does not meet its own leftover. A stack created later under the same
-      // table name does not adopt the table: see docs/METERING.md,
-      // "The table outlives the stack".
-      removalPolicy: cdk.RemovalPolicy.RETAIN_ON_UPDATE_OR_DELETE,
-      pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+      // its data and its point-in-time recovery, and the table refuses a
+      // delete call until its deletion protection is turned off. That holds
+      // for the rollback of a failed first creation too: the empty table
+      // stays, and is deleted by hand before the retry. A stack created
+      // later under the same table name does not adopt the table: see
+      // docs/METERING.md, "The table outlives the stack".
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+      deletionProtection: true,
+      // A restore can reach back 35 days, the longest window the service
+      // keeps.
+      pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true, recoveryPeriodInDays: 35 },
     });
     // Sweeper lookup: OPEN estimates older than the max stream duration.
     // (Also serves the console's policy list via state=POLICY rows — D4.)

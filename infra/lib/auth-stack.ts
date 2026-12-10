@@ -73,6 +73,12 @@ export class AuthStack extends cdk.Stack {
         otp: true,
       },
       accountRecovery: cognito.AccountRecovery.EMAIL_ONLY,
+      // The pool is the user directory: it stays when the stack is deleted,
+      // and refuses a delete call until its deletion protection is turned
+      // off. The feature plan is written out (Essentials, what a pool
+      // created without one gets) so that the template says which one it is.
+      featurePlan: cognito.FeaturePlan.ESSENTIALS,
+      deletionProtection: true,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
 

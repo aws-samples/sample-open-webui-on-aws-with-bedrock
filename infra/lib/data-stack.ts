@@ -325,7 +325,7 @@ export class DataStack extends cdk.Stack {
       lifecycleRules: [
         {
           id: 'CleanupOldVersions',
-          noncurrentVersionExpiration: cdk.Duration.days(30),
+          noncurrentVersionExpiration: cdk.Duration.days(35),
         },
         {
           id: 'TransitionToIA',

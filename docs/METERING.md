@@ -1319,13 +1319,20 @@ The metering table holds the usage ledger, quota policies, the admin audit
 trail, and price overrides. It is retained: deleting the Metering stack, or an
 update that would replace the table, leaves the table in the account under its
 name (`open-webui-metering`, with the environment prefix when one is set), with
-its data, its stream, and point-in-time recovery still enabled. It keeps
-billing for storage until you delete it yourself. The one exception is the
-rollback of a failed first creation of the stack, which removes the still-empty
-table so that a retry starts clean.
+its data, its stream, and point-in-time recovery still enabled. Point-in-time
+recovery reaches back 35 days. It keeps billing for storage until you delete
+it yourself.
 
-A deployment whose table was created before it was retained gets the new
-deletion policy on its next deploy; the table and its data are not touched.
+The table also has deletion protection on: DynamoDB refuses to delete it
+until you turn that off on the table
+(`aws dynamodb update-table --table-name <name> --no-deletion-protection-enabled`).
+
+The rollback of a failed first creation of the stack keeps the table too,
+still empty. Delete that empty table (deletion protection off first) before
+you deploy again, or the retry stops on a table whose name exists.
+
+A deployment whose table was created before these settings gets them on its
+next deploy, as an update in place; the table and its data are not touched.
 
 Because the name is fixed, a Metering stack created later in the same account
 and Region does not adopt a retained table. Take an on-demand backup of the
@@ -1341,8 +1348,8 @@ retained table is not. Then decide what becomes of the old table:
   the template, so import the table alone and decline the rest. The sample
   neither automates nor tests this path; run drift detection on the stack
   afterwards.
-- **Start empty:** export or back up what you need, delete the table, then
-  deploy.
+- **Start empty:** export or back up what you need, turn the table's deletion
+  protection off, delete the table, then deploy.
 
 ### De-wire the module
 
