@@ -22,18 +22,22 @@ per request (docs/METERING.md, "Enforcement contract"):
                             5. else: clamp per-lane max tokens, force
                                stream_options.include_usage (chat lane), inject
                                the per-team attribution header, forward
-  anything else           → passthrough
+  anything else           → refused (ENFORCE), forwarded and counted (OBSERVE)
 
 The lane (chat completions, responses, messages) is read from the path once,
 by _lane; every later choice uses that lane, never the path.
 
 Failure posture, by mode (docs/METERING.md, "Assurance and failure posture"):
 
-  ENFORCE   An inference request is forwarded only once it has been metered:
-            a locally verified subject, a table, a JSON-object body and a
-            written estimate. One that cannot be metered is refused, each
-            cause with its own `Reason` on Metering/DenyDecisions (REFUSALS
-            below). The one exception is a quota store that fails, on the read
+  ENFORCE   A request is forwarded only on one of the three lanes, and only
+            once it has been metered: a locally verified subject, a table, a
+            JSON-object body and a written estimate. One that cannot be
+            metered is refused, each cause with its own `Reason` on
+            Metering/DenyDecisions (REFUSALS below); a path that names no
+            lane and is not the models listing is one of them (`path`): what
+            the interceptor does not know how to meter is not forwarded.
+            The one exception is a
+            quota store that fails, on the read
             or on the admission write: the request is forwarded within a
             bounded grace budget (GRACE_REQUESTS per subject, per container,
             per 5 minutes) and refused after it. Anything unhandled
@@ -44,7 +48,8 @@ Failure posture, by mode (docs/METERING.md, "Assurance and failure posture"):
             and counted with Mode=OBSERVE, and the request is forwarded (the
             runbook's G2 ramp).
 
-The models listing and non-inference paths are the same in both modes.
+The models listing is answered here and never forwarded, in both modes: with
+the list, or with the `internal` answer if the list cannot be made.
 """
 
 import base64
@@ -319,6 +324,12 @@ REFUSALS = {
         400, "invalid_request_error", "invalid_output_tokens",
         "The output-token limit (max_tokens or max_output_tokens) must be a positive integer.", None,
     ),
+    # the path names none of LANES and is not the models listing
+    "path": (
+        404, "invalid_request_error", "unsupported_path",
+        "This gateway serves chat completions, responses, messages and the model list. "
+        "The request named another path, so it was not sent to a model.", None,
+    ),
     "internal": (
         500, "internal_error", "internal_error",
         "The request could not be processed.", None,
@@ -343,8 +354,21 @@ def _refuse(reason: str, req: dict, path: str, sub: str = "unknown"):
     return _passthrough(req)
 
 
-def _is_models(path: str) -> bool:
-    return path.rstrip("/").endswith("/models")
+def _clean(path) -> str:
+    """The path as it is compared: without its query string, a fragment, white
+    space around it and trailing slashes, in lower case. One that is not text
+    is the empty path."""
+    if not isinstance(path, str):
+        return ""
+    p = path.strip().split("#", 1)[0].split("?", 1)[0]
+    return p.rstrip("/" + string.whitespace).lower()
+
+
+def _is_models(path) -> bool:
+    """The models listing: answered here (_models_response), never forwarded.
+    Read from the same form of the path as the lane, and only for a path that
+    names no lane."""
+    return _clean(path).endswith("/models")
 
 
 def _lane(path) -> str | None:
@@ -352,10 +376,7 @@ def _lane(path) -> str | None:
 
     The query string, a fragment, white space around the path, trailing
     slashes and letter case do not change the lane."""
-    if not isinstance(path, str):
-        return None
-    p = path.strip().split("#", 1)[0].split("?", 1)[0]
-    p = p.rstrip("/" + string.whitespace).lower()
+    p = _clean(path)
     for lane in LANES:
         if p.endswith("/" + lane):
             return lane
@@ -786,11 +807,12 @@ def _handle(event):
     if lane is None and _is_models(path):
         return _models_response(headers)
 
-    # other paths: passthrough untouched
+    # 3. any other path: not one this module meters, so not one it forwards.
+    # Decided on what the path is not, with no list of other paths.
     if lane is None:
-        return _passthrough(req)
+        return _refuse("path", req, path)
 
-    # 3. inference: identity → table → body → quota → mutate-and-forward.
+    # 4. inference: identity → table → body → quota → mutate-and-forward.
     # Each step that cannot be taken is a refusal of its own (_refuse).
     sub, groups, claims = "unknown", [], {}
     auth = headers.get("authorization")
@@ -902,17 +924,24 @@ def _handle(event):
 
 
 def _unhandled(event):
-    """What is answered when _handle raised. An inference request, or one whose
-    path cannot be read, was not metered: _refuse. The models listing, other
-    paths and the response phase are forwarded, as they are when nothing fails."""
+    """What is answered when _handle raised. A request on a lane, or one whose
+    path cannot be read: _refuse as `internal`. One on any other path: _refuse
+    as `path`, as when nothing fails. The models listing, whose answer could
+    not be made: the `internal` answer in both modes, since the listing is
+    never forwarded. Only the response phase is passed on."""
     http = event.get("http") if isinstance(event, dict) else None
     http = http if isinstance(http, dict) else {}
     req = http.get("gatewayRequest")
     req = req if isinstance(req, dict) else {}
     path = req.get("path")
     known = isinstance(path, str) and path != ""
-    if http.get("gatewayResponse") or (known and _lane(path) is None):
+    if http.get("gatewayResponse"):
         return _passthrough(req)
+    if known and _lane(path) is None:
+        if not _is_models(path):
+            return _refuse("path", req, path)
+        _refuse("internal", req, path)  # logged and counted; OBSERVE's forward is not used
+        return _refusal_response("internal")
     return _refuse("internal", req, path if known else "")
 
 
