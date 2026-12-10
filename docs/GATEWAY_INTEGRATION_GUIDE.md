@@ -318,7 +318,9 @@ contract—including what ENFORCE refuses and what OBSERVE forwards—is owned b
   of the deployed default.
 - `bedrock-mantle:*` remains broad on the gateway execution role because the
   connector's service authorization surface does not offer narrower resources
-  in this implementation.
+  in this implementation. With the metering module on, the role also denies
+  inference that names a service tier other than standard
+  ([METERING.md](METERING.md#the-service-tier-a-request-is-forwarded-at)).
 - Availability of AgentCore, Mantle APIs, and individual models changes. Verify
   the target account and region rather than relying on model counts in prose.
 

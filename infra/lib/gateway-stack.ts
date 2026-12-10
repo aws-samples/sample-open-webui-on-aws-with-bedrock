@@ -310,6 +310,26 @@ export class GatewayStack extends cdk.Stack {
       actions: ['bedrock-mantle:*'],
       resources: ['*'],
     }));
+    if (props.metering) {
+      // Metering counts a call at the model's standard rate, so with the
+      // module on the role itself asks for no other service tier: inference
+      // that names one (the condition key is present and is not `default`)
+      // is denied. The interceptor already forwards every request asking for
+      // standard (_hold_tier); this holds the same rule for a request that
+      // reaches the model endpoint without that rewrite. A request that names
+      // no tier, or `default`, is not matched. Written as "not default" and
+      // not as a list of tiers, so that a tier named later is denied too.
+      gatewayRole.addToPolicy(new iam.PolicyStatement({
+        sid: 'StandardServiceTierOnly',
+        effect: iam.Effect.DENY,
+        actions: ['bedrock-mantle:CreateInference'],
+        resources: ['*'],
+        conditions: {
+          StringNotEquals: { 'bedrock-mantle:ServiceTier': 'default' },
+          Null: { 'bedrock-mantle:ServiceTier': 'false' },
+        },
+      }));
+    }
     if (this.meteringInterceptorAlias) {
       this.meteringInterceptorAlias.grantInvoke(gatewayRole);
     } else {

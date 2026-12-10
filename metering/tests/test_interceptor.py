@@ -1653,3 +1653,204 @@ def test_a_path_that_is_not_text_names_no_lane():
     mod = load_interceptor(FakeDdb())
     assert mod._lane(None) is None and mod._lane(["/v1/messages"]) is None
     assert not mod._is_models(None) and not mod._is_models(["/v1/models"])
+
+
+# ── the service tier a request is forwarded asking for ──────────────────────
+
+LANE_PATHS = {"chat/completions": "/v1/chat/completions", "responses": "/v1/responses",
+              "messages": "/v1/messages"}
+
+
+def _tier_rewrites(mod):
+    """(Mode, Lane) of every Metering/TierRewrites datapoint the module sent."""
+    out = []
+    for call in mod.cw.put_metric_data.call_args_list:
+        for datum in call.kwargs["MetricData"]:
+            if datum["MetricName"] == "TierRewrites":
+                dims = {d["Name"]: d["Value"] for d in datum["Dimensions"]}
+                out.append((dims["Mode"], dims["Lane"]))
+    return out
+
+
+def _tier_body(tier):
+    return {"model": "bedrock/qwen.qwen3-32b", "messages": [{"role": "user", "content": "hi"}],
+            "service_tier": tier}
+
+
+# what a body asks for that is not the standard tier: the item's two values on
+# each lane they are taken on, the other tier names, a name no tier has, and
+# values that are not a name
+OTHER_TIERS = [(lane, tier) for lane in LANE_PATHS for tier in
+               ("priority", "flex", "auto", "scale", "reserved", "Default", "", None, 7, {"type": "priority"})]
+OTHER_TIERS += [("responses", "ultrafast"), ("messages", "default")]
+
+
+@pytest.mark.parametrize("mode", ["ENFORCE", "OBSERVE"])
+@pytest.mark.parametrize("lane,tier", OTHER_TIERS, ids=[f"{l}:{t!r}" for l, t in OTHER_TIERS])
+def test_a_request_for_another_tier_is_forwarded_asking_for_standard(lane, tier, mode):
+    ddb = FakeDdb()
+    seed_pricing(ddb)
+    mod = load_interceptor(ddb, enforce=mode)
+    with mock.patch.object(mod.log, "info") as info:
+        r = mod.lambda_handler(gw_event(LANE_PATHS[lane], _tier_body(tier), mint_jwt()), None)
+    body = _req_body(r)
+    assert "service_tier" not in body  # no tier named: served at standard
+    assert body["messages"] == _tier_body(tier)["messages"] and body["model"] == "bedrock/qwen.qwen3-32b"
+    assert "transformedGatewayResponse" not in r["http"]  # rewritten, not refused
+    assert _tier_rewrites(mod) == [(mode, lane)]
+    assert _deny_reasons(mod) == []
+    asked = tier if isinstance(tier, str) else type(tier).__name__
+    rewrite, decision = _decisions(info)
+    assert rewrite == {"decision": "tier_rewrite", "mode": mode, "lane": lane, "asked": asked,
+                       "path": LANE_PATHS[lane]}
+    assert (decision["decision"], decision["sub"], decision["tier_asked"]) == ("allow", "user-1", asked)
+    # metered as any other request: one estimate
+    assert len(_rows(ddb, "EST#")) == 1
+
+
+STANDARD_NAMES = [("chat/completions", "default"), ("responses", "default"), ("messages", "standard_only")]
+
+
+@pytest.mark.parametrize("lane,tier", STANDARD_NAMES, ids=[f"{l}:{t}" for l, t in STANDARD_NAMES])
+def test_a_request_for_the_standard_tier_keeps_its_field_and_is_not_counted(lane, tier):
+    ddb = FakeDdb()
+    mod = load_interceptor(ddb)
+    with mock.patch.object(mod.log, "info") as info:
+        r = mod.lambda_handler(gw_event(LANE_PATHS[lane], _tier_body(tier), mint_jwt()), None)
+    assert _req_body(r)["service_tier"] == tier
+    assert _tier_rewrites(mod) == []
+    (decision,) = _decisions(info)
+    assert decision["decision"] == "allow" and "tier_asked" not in decision
+
+
+@pytest.mark.parametrize("lane", list(LANE_PATHS))
+def test_a_request_that_names_no_tier_is_not_given_one(lane):
+    mod = load_interceptor(FakeDdb())
+    r = mod.lambda_handler(gw_event(LANE_PATHS[lane], CHAT_BODY, mint_jwt()), None)
+    assert "service_tier" not in _req_body(r)
+    assert _tier_rewrites(mod) == []
+
+
+def _store_down(mod, ddb):
+    ddb.fail = True
+
+
+# OBSERVE forwards a request it could not meter; id → (env, setup, token)
+OBSERVE_WAYS_OUT = {
+    "no token": ({}, None, lambda: None),
+    "token does not verify": ({}, None, lambda: "not-a-jwt"),
+    "no table": ({"TABLE": ""}, None, mint_jwt),
+    "quota store down": ({}, _store_down, mint_jwt),
+    "output-token limit that cannot be used": ({}, None, mint_jwt),
+}
+
+
+@pytest.mark.parametrize("lane", list(LANE_PATHS))
+@pytest.mark.parametrize("case", OBSERVE_WAYS_OUT, ids=list(OBSERVE_WAYS_OUT))
+def test_observe_forwards_what_it_could_not_meter_asking_for_standard(case, lane):
+    env_over, setup, token = OBSERVE_WAYS_OUT[case]
+    ddb = FakeDdb()
+    mod = load_interceptor(ddb, enforce="OBSERVE", **env_over)
+    if setup:
+        setup(mod, ddb)
+    sent = _tier_body("priority")
+    if case.startswith("output-token"):
+        sent["max_output_tokens" if lane == "responses" else "max_tokens"] = "many"
+    r = mod.lambda_handler(gw_event(LANE_PATHS[lane], sent, token()), None)
+    del sent["service_tier"]
+    assert _req_body(r) == sent  # as it came, but for the tier
+    assert "headers" not in r["http"]["transformedGatewayRequest"]
+    assert _tier_rewrites(mod) == [("OBSERVE", lane)]
+
+
+@pytest.mark.parametrize("fail", [_fail_after_admission, _fail_outermost],
+                         ids=["inside the handler", "outermost handler"])
+@pytest.mark.parametrize("lane", list(LANE_PATHS))
+def test_observe_forwards_on_an_unhandled_error_asking_for_standard(fail, lane):
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    with fail(mod):
+        r = mod.lambda_handler(gw_event(LANE_PATHS[lane], _tier_body("priority"), mint_jwt()), None)
+    assert "service_tier" not in _req_body(r)
+    assert _deny_reasons(mod) == [("OBSERVE", "internal")]
+    assert _tier_rewrites(mod) == [("OBSERVE", lane)]  # once, though the tier was taken out twice
+
+
+def test_each_request_is_counted_once_in_a_warm_container():
+    mod = load_interceptor(FakeDdb())
+    for _ in range(2):
+        mod.lambda_handler(gw_event("/v1/messages", _tier_body("priority"), mint_jwt()), None)
+    assert _tier_rewrites(mod) == [("ENFORCE", "messages")] * 2
+
+
+def test_the_logged_tier_is_cut_at_forty_characters():
+    mod = load_interceptor(FakeDdb())
+    with mock.patch.object(mod.log, "info") as info:
+        mod.lambda_handler(gw_event("/v1/responses", _tier_body("p" * 500), mint_jwt()), None)
+    assert _decisions(info)[0]["asked"] == "p" * 40
+
+
+def test_a_refused_request_that_asked_for_another_tier_is_counted_and_not_forwarded():
+    mod = load_interceptor(FakeDdb())
+    r = mod.lambda_handler(gw_event("/v1/chat/completions", _tier_body("priority"), None), None)
+    assert r["http"]["transformedGatewayResponse"]["statusCode"] == 401
+    assert "transformedGatewayRequest" not in r["http"]
+    assert _tier_rewrites(mod) == [("ENFORCE", "chat/completions")]
+
+
+def test_observe_forwards_a_body_it_cannot_read_as_it_came():
+    """Not a JSON object here: nothing to judge, so nothing rewritten or counted."""
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    ev = _raw_event(_b64('{"service_tier": "priority", not json'), mint_jwt())
+    assert _forwarded_untouched(mod.lambda_handler(ev, None), ev)
+    assert _tier_rewrites(mod) == []
+
+
+def test_observe_still_forwards_when_the_tier_cannot_be_taken_out():
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    ev = gw_event("/v1/chat/completions", _tier_body("priority"), mint_jwt())
+    with mock.patch.object(mod, "_hold_tier", side_effect=RuntimeError("boom")):
+        r = mod.lambda_handler(ev, None)
+    assert _forwarded_untouched(r, ev)
+    assert _deny_reasons(mod) == [("OBSERVE", "internal")]
+
+
+def test_enforce_refuses_when_the_tier_cannot_be_taken_out():
+    mod = load_interceptor(FakeDdb())
+    with mock.patch.object(mod, "_hold_tier", side_effect=RuntimeError("boom")):
+        r = mod.lambda_handler(gw_event("/v1/chat/completions", _tier_body("priority"), mint_jwt()), None)
+    assert r["http"]["transformedGatewayResponse"]["statusCode"] == 500
+    assert "transformedGatewayRequest" not in r["http"]
+
+
+def test_grace_forwards_asking_for_standard_in_enforce():
+    ddb = FakeDdb()
+    mod = load_interceptor(ddb)
+    ddb.fail = True
+    r = mod.lambda_handler(gw_event("/v1/responses", _tier_body("ultrafast"), mint_jwt()), None)
+    assert "service_tier" not in _req_body(r)
+    assert _tier_rewrites(mod) == [("ENFORCE", "responses")]
+
+
+@pytest.mark.parametrize("as_b64", [True, False], ids=["base64 body", "plain body"])
+@pytest.mark.parametrize("first,last", [("priority", "default"), ("default", "priority")])
+def test_the_forwarded_tier_is_the_one_that_was_read(first, last, as_b64):
+    """A body that names the field twice goes on with it once at most: the value judged."""
+    raw = ('{"model": "bedrock/qwen.qwen3-32b", "service_tier": "%s", '
+           '"messages": [{"role": "user", "content": "hi"}], "service_tier": "%s"}' % (first, last))
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE", TABLE="")
+    r = mod.lambda_handler(_raw_event(_b64(raw) if as_b64 else raw, mint_jwt()), None)
+    out = r["http"]["transformedGatewayRequest"]["body"]
+    out = base64.b64decode(out).decode() if as_b64 else out
+    if last == "default":
+        assert out.count("service_tier") == 1 and json.loads(out)["service_tier"] == "default"
+        assert _tier_rewrites(mod) == []
+    else:
+        assert "service_tier" not in out and "priority" not in out
+        assert _tier_rewrites(mod) == [("OBSERVE", "chat/completions")]
+
+
+def test_a_path_in_no_lane_is_not_read_for_a_tier():
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    ev = gw_event("/v1/embeddings", _tier_body("priority"), mint_jwt())
+    assert _forwarded_untouched(mod.lambda_handler(ev, None), ev)
+    assert _tier_rewrites(mod) == []

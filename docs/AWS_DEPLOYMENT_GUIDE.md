@@ -930,7 +930,9 @@ architecture rather than describing the default as compliant.
   ([Review registration and groups](#4-review-registration-and-groups)). With
   `gatewayGroupCheck=off` the app client alone decides.
 - The gateway and project-provisioning roles currently require broad
-  `bedrock-mantle:*` permissions on `*` in this implementation.
+  `bedrock-mantle:*` permissions on `*` in this implementation. With the
+  metering module on, the gateway role also denies inference that names a
+  service tier other than standard ([METERING.md](METERING.md#the-service-tier-a-request-is-forwarded-at)).
 - The Fargate task role has scoped bucket/secret access plus Mantle discovery
   permissions and log permissions.
 - The Fargate task execution role reads the three secrets the task

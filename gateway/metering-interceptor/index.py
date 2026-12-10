@@ -25,6 +25,12 @@ per request (docs/METERING.md, "Enforcement contract"):
                                the per-team attribution header, forward
   anything else           → refused (ENFORCE), forwarded and counted (OBSERVE)
 
+A request on a lane goes on asking for the standard service tier, the one it
+is counted at, in both modes and on each way out that forwards it: a
+`service_tier` in a body this function can read that names anything else is
+taken out before step 1 (_hold_tier), logged and counted
+(Metering/TierRewrites). For the tier, a request is rewritten, never refused.
+
 The lane (chat completions, responses, messages) is read from the path once,
 by _lane; every later choice uses that lane, never the path.
 
@@ -148,6 +154,17 @@ PRICING_CACHE_TTL = int(os.environ.get("PRICING_CACHE_TTL", str(_SHARED_PRICING_
 
 # The three metered lanes, as the EST row's `lane` names them.
 LANES = ("chat/completions", "responses", "messages")
+# The body field that asks for a service tier, the same name on the three
+# lanes, and per lane the values of it that ask for the standard tier. A
+# request without the field is served at standard, so any other value is
+# answered by taking the field out (_hold_tier): that is the one form of
+# "standard" every model on a lane accepts.
+TIER_FIELD = "service_tier"
+STANDARD_TIER = {
+    "chat/completions": ("default",),
+    "responses": ("default",),
+    "messages": ("standard_only",),
+}
 # Tries of the admission transaction for one request: the first, and one more
 # each time another write to the same counter got in between. Before a try
 # that follows a transaction conflict it waits a random time up to
@@ -345,7 +362,8 @@ def _refusal_response(reason: str):
 
 def _refuse(reason: str, req: dict, path: str, sub: str = "unknown"):
     """A request that cannot be metered: refused in ENFORCE, forwarded as it
-    came in OBSERVE. Both modes log the decision and count it by reason."""
+    came in OBSERVE (on a lane: as _hold_tier left it). Both modes log the
+    decision and count it by reason."""
     log.info(json.dumps({
         "decision": "deny", "mode": ENFORCE_MODE, "reason": reason, "sub": sub, "path": str(path)[:200],
     }))
@@ -770,6 +788,42 @@ def _mutate_request(parsed: dict, lane: str, out_tokens: int) -> dict:
     return parsed
 
 
+# Whether this invocation has logged and counted its request's tier: once per
+# request, also when _unhandled takes the tier out again after _handle did.
+_tier_recorded = [False]
+
+
+def _hold_tier(req: dict, lane: str, path) -> tuple[dict, str | None]:
+    """The request as it goes on from here, and the tier it asked for when
+    that was not standard (else None).
+
+    A JSON-object body that carries TIER_FIELD is serialized again from what
+    was read here, so the field that goes on is the one this function judged.
+    A value that is not one of the lane's STANDARD_TIER names (another tier,
+    a name not known here, or not a string) is taken out, which asks for
+    standard; the request is logged and counted once, in both modes, whether
+    or not it is then admitted. Any other body is returned untouched: it
+    carries no such field, or it is not a JSON object this function can
+    read."""
+    parsed, was_b64 = _decode_body(req.get("body"))
+    if not isinstance(parsed, dict) or TIER_FIELD not in parsed:
+        return req, None
+    value = parsed[TIER_FIELD]
+    asked = None
+    if not (isinstance(value, str) and value in STANDARD_TIER[lane]):
+        del parsed[TIER_FIELD]
+        asked = (value if isinstance(value, str) else type(value).__name__)[:40]
+    held = {**req, "body": _encode_body(parsed, was_b64)}
+    if asked is not None and not _tier_recorded[0]:
+        _tier_recorded[0] = True
+        log.info(json.dumps({
+            "decision": "tier_rewrite", "mode": ENFORCE_MODE, "lane": lane,
+            "asked": asked, "path": str(path)[:200],
+        }))
+        _metric("TierRewrites", dims={"Mode": ENFORCE_MODE, "Lane": lane})
+    return held, asked
+
+
 def _project_header(lane: str, claims: dict) -> dict:
     if not PROJECT_MAP:
         return {}
@@ -806,6 +860,11 @@ def _handle(event):
     # Decided on what the path is not, with no list of other paths.
     if lane is None:
         return _refuse("path", req, path)
+
+    # a lane's request whose body can be read asks for the standard tier
+    # from here on, whichever way it leaves (admitted, forwarded by OBSERVE,
+    # forwarded in grace); "as it came" below means as _hold_tier left it
+    req, tier_asked = _hold_tier(req, lane, path)
 
     # 4. inference: identity → table → body → quota → mutate-and-forward.
     # Each step that cannot be taken is a refusal of its own (_refuse).
@@ -904,6 +963,8 @@ def _handle(event):
         "decision": "allow" if allowed else "deny", "mode": ENFORCE_MODE, "sub": sub, "path": path,
         "est_usd": est_usd, "groups": groups[:5],
     }
+    if tier_asked is not None:
+        entry["tier_asked"] = tier_asked  # with the subject; forwarded as standard
     if not allowed:
         entry["reason"] = "rate" if rate else "quota"
     log.info(json.dumps(entry))
@@ -937,6 +998,11 @@ def _unhandled(event):
             return _refuse("path", req, path)
         _refuse("internal", req, path)  # logged and counted; OBSERVE's forward is not used
         return _refusal_response("internal")
+    if known and ENFORCE_MODE != "ENFORCE":
+        try:  # OBSERVE forwards it: asking for standard, if that much can be done
+            req, _ = _hold_tier(req, _lane(path), path)
+        except Exception:  # noqa: BLE001 - what failed in _handle may fail here; forwarded as it came
+            pass
     return _refuse("internal", req, path if known else "")
 
 
@@ -944,6 +1010,7 @@ def lambda_handler(event, context):
     # Outermost guard. The platform answers an exception with the Lambda error
     # and its stack trace (spike S7), so nothing may escape: the answer here is
     # either the request as it came or one fixed body, never the exception.
+    _tier_recorded[0] = False
     try:
         return _handle(event)
     except Exception as e:  # noqa: BLE001
