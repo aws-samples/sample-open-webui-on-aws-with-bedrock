@@ -72,10 +72,41 @@ jobs:
           .venv/bin/python -m pip install --require-hashes -r metering/tests/requirements.txt
           .venv/bin/python -m pytest metering/tests -q
 
+  # `npm test` in infra, cut into shards that run at the same time, each on a
+  # runner of its own. Every test file synthesizes the real app, so the whole
+  # suite on one runner took 20 to 30 minutes and grows with each file. Jest
+  # gives a file to a shard by a hash of its path: the same file is in the same
+  # shard on every run, and a new file joins one without a change here. Inside
+  # a shard it is still one file at a time (infra/jest.config.js). For one
+  # more shard, add a number to the list. The limit is at least twice the
+  # slowest shard's time, so that a runner half again as slow still ends with
+  # a quarter of it left; the same rule gives the next job its limit.
+  infra-tests:
+    name: Infrastructure tests (shard ${{ matrix.shard }} of ${{ strategy.job-total }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      # A failed shard does not stop the others: one run names every failure.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install
+        working-directory: infra
+        run: npm ci
+      - name: Unit tests
+        working-directory: infra
+        env:
+          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: npm test -- --shard="$SHARD"
+
   infra:
     name: Infrastructure and console
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -89,9 +120,6 @@ jobs:
       - name: Type check
         working-directory: infra
         run: npx tsc --noEmit
-      - name: Unit tests
-        working-directory: infra
-        run: npm test
       # The synthesis refuses to package the two gateway functions without
       # their Python packages. Hash-locked wheels, no credentials.
       - name: Vendor the gateway functions' packages
@@ -171,10 +199,14 @@ jobs:
 
   sample-checks:
     name: sample-checks
+    # `needs` holds one result for all the shards of infra-tests. A shard that
+    # reached its time limit made it `cancelled` (measured on the first head of
+    # this change), and anything but `success` everywhere fails this job.
     if: always()
     needs:
       - docs
       - metering
+      - infra-tests
       - infra
       - deploy-script
       - external-search
