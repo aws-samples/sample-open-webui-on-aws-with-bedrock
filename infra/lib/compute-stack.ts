@@ -191,7 +191,9 @@ export class ComputeStack extends cdk.Stack {
     this.ecsCluster = new ecs.Cluster(this, 'OpenWebUICluster', {
       vpc,
       clusterName: `${envPrefix}open-webui-cluster`,
-      containerInsights: true,
+      // Container Insights at the level the cluster had: `enabled`, not the
+      // enhanced observability level, which adds metrics and their charge.
+      containerInsightsV2: ecs.ContainerInsights.ENABLED,
     });
 
     // =====================

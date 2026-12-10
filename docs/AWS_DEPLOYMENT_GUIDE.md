@@ -124,6 +124,19 @@ does not know. A `.env` written by an earlier version of the script holds such
 derived lines; they can stay or be removed. `--env-file` naming a file that
 does not exist stops the deploy.
 
+Web search is two of the operator settings: `ENABLE_WEB_SEARCH=true` and
+`WEB_SEARCH_ENGINE=<engine>`, the names Open WebUI reads (in its `config.py`
+at v0.11.3, v0.13.5 and v0.14.0). An engine's key or address is not a line
+of `.env`: set it in the application (Admin Panel → Settings → Web Search).
+What you save there is the application's own, and it may keep it over the
+task's value, as it does the default role
+([Review registration and groups](#4-review-registration-and-groups)): on a
+deployment that exists, read the setting in the application after the
+deploy. `ENABLE_RAG_WEB_SEARCH` and `RAG_WEB_SEARCH_ENGINE` are not operator
+settings, and those releases do not read them: in `.env` such a line is named
+in the output and not passed on, and bare CDK refuses an `appEnv` that holds
+one. Write the two names above instead.
+
 ### 2. Select the upstream image behavior
 
 There is no default image. The first deploy names one, the script keeps its
@@ -152,7 +165,12 @@ itself. A custom registry has different provenance. Read the
 ### 3. Decide optional features
 
 - **Consumption governance:** add `--metering` to every deploy that should
-  wire the module.
+  wire the module. Its admin API takes 50 requests a second and a burst of
+  100, more than a person at the console sends; the settings
+  `adminApiRateLimit` and `adminApiBurstLimit` (keys of
+  `infra/deploy.config.json`, or `-c` with bare CDK) change that, and the
+  API writes a line for each request to a log group
+  ([Console and API](METERING.md#console-and-api)).
 - **Scheduled model refresh:** set `ENABLE_MODEL_REFRESH=true` in `.env` and,
   optionally, `MODEL_REFRESH_RATE_HOURS=24`. With `--metering`, read
   [the model list with the scheduled refresher](METERING.md#the-model-list-with-the-scheduled-refresher)
@@ -579,6 +597,39 @@ application session ([Establish an administrator](#2-establish-an-administrator)
 Do not rely on upstream first-user promotion as the role-management plan, and
 with `--self-signup` do not expose the URL before that administrator exists.
 
+Two settings of the pool's own directory, given like the data layer's: a key
+of `infra/deploy.config.json` (`devPasswordMinLength`, `prodMfa`, … for a
+deployment made with `--environment`), or `-c passwordMinLength=12 -c
+mfa=required` with bare CDK. There is no `deploy.sh` flag, and a value the
+setting does not take stops the synthesis. Neither given, the pool is as it
+was.
+
+| Setting | Default | Values | What it does |
+|---|---|---|---|
+| `passwordMinLength` | `8` | `8` to `99`; with metering on, to `24` | The least number of characters of a password. The other rules stay: a lower-case letter, an upper-case letter and a digit. |
+| `mfa` | `optional` | `optional`, `required`; with metering on, `optional` only | `optional`: a person may add an authenticator app (TOTP) as a second factor. `required`: every person signs in with one. |
+
+Know what each does to a pool that has people in it before you change it:
+
+- **`mfa=required`** asks every person of the pool's own directory who has no
+  authenticator app registered to set one up at their next sign-in through
+  Managed Login, before they get in (Amazon Cognito Developer Guide, "Adding
+  MFA to a user pool"). Tell them first. A person who signs in through an
+  identity provider is not asked by the pool: their second factor is the
+  provider's. An account that signs in with a password alone and no person
+  (a script of yours that calls the pool) is refused from then on.
+- **`passwordMinLength`** is the rule for a password as it is set: at
+  registration, when an administrator creates the account, and at a change
+  or reset. Cognito's documentation states it so ("All users must sign up or
+  be created with a password whose length is greater than or equal to this
+  value") and does not say what happens at the sign-in of an account whose
+  password is shorter than a new minimum. So the default stays `8`; if you
+  raise it on a pool with people in it, try the sign-in of an existing
+  account in a test deployment first.
+- **With metering on**, the module's canaries sign in to the pool with a
+  password of 24 characters and nothing else, so `mfa=required` and a
+  minimum above `24` are refused at synthesis.
+
 People sign in to the application through one app client of the pool,
 `open-webui-app`, and by default that client offers the pool's own directory
 alone: an e-mail address and a password. Where the pool has an identity
@@ -943,6 +994,9 @@ architecture rather than describing the default as compliant.
   It can pull from no repository of another name.
 - AgentCore Policy and Bedrock Guardrails are not deployed by default.
 - Cognito self-sign-up is off unless the deployment passes `--self-signup`.
+- With metering, the admin API's access log holds, for each request, the
+  subject of the caller's token and the address the request came from, for
+  30 days ([Console and API](METERING.md#console-and-api)).
 - With metering, the canary app client that the gateway also trusts offers only
   the administrative password flow: signing in through it takes
   `cognito-idp:AdminInitiateAuth` on the pool, which the canary functions hold.

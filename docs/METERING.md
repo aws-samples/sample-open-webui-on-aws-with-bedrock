@@ -927,7 +927,12 @@ did not apply on every run, so a hold is not forgotten.
 ## Team attribution
 
 [`config/metering-groups.json`](../config/metering-groups.json) defines ordered
-Cognito groups. The Gateway stack provisions a Mantle Project per configured
+Cognito groups: `admin`, `power-users` and `basic-users`, three of the groups
+the Auth stack creates. A name in the file that is not a group of the pool
+attributes nobody's requests. If you made a group of your own in the pool,
+add its name to the file, in the place its precedence has.
+
+The Gateway stack provisions a Mantle Project per configured
 group plus a catch-all and freezes the group→project map into the live
 interceptor version. The interceptor chooses the first configured group and
 adds:
@@ -944,6 +949,17 @@ whatever its name starts with. One it could not list or archive is named in the
 provisioner's log and stays active. Removing a group from the configuration, or
 changing the Mantle Region, leaves the projects that are no longer mapped active
 and names them in the log; archive them yourself once nothing sends their ids.
+
+A deployment made while the file had `admins` in the place of `admin` changes
+at its next deploy with metering on: a project for `admin` is made; requests
+of the members of `admin` are attributed to it from then on (before, to the
+next of their groups in the file, or to the catch-all); the interceptor gets
+the new map as a new version, through its staged deployment; and the `admins`
+project stays active with nothing mapped to it, named in the provisioner's
+log. Spend already attributed does not move. Admission is not touched: it is
+by person and by default, not by these groups; the ledger rows and the
+advisory group counters of those members carry `admin` from then on. If your
+pool has a group `admins` of your own, put that name back in the file.
 
 This creates an attribution path, not an automatic finance guarantee. Activate
 the project cost-allocation tags in Billing, account for propagation delay and
@@ -964,6 +980,24 @@ routes.
 - **Members of `admin`, `admins`, or `webui-admins`:** users/groups, policies,
   audit, estimates, metrics, alarms, subscriptions, pricing/coverage, counter
   resets, and pricing refresh.
+
+The API takes 50 requests a second and a burst of 100, set as the default of
+the routes of the `$default` stage (scripts) and of the console's `api` stage
+alike; above that the API answers 429. The console asks for a handful of
+things when a page opens and one for each action, so a person does not reach
+the limit. The settings `adminApiRateLimit` and `adminApiBurstLimit` change it
+([`infra/README.md`](../infra/README.md)). Both stages write one line for each
+request to the log group `/aws/vendedlogs/apigateway/open-webui-metering-admin`
+(with the environment's name before `open-webui` in a named environment), kept
+30 days: the request's id and time, the stage, the route, the status, the
+address the request came from, the subject of the token, the authorizer's or
+the integration's error, and the answer's size and time. The address is the
+one API Gateway records as the request's source; on `api`, which the
+console's requests reach through CloudFront, treat it as the browser's all
+the same. No header, query string or body is written. The
+subject and the address are personal data: who may read the group, and
+whether 30 days suits, are yours to decide. What an administrator changed is
+in the audit records, not here.
 
 Client-side navigation mirrors these roles, but the API is the authorization
 boundary. Admin mutations are audited. Self-targeted user policy changes,

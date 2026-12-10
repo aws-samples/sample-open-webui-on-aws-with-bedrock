@@ -21,6 +21,8 @@ import * as sqs from 'aws-cdk-lib/aws-sqs';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Construct } from 'constructs';
+import { ADMIN_API_SETTING_DEFAULTS } from './admin-api-settings';
+import { CANARY_PASSWORD_LENGTH } from './auth-settings';
 import { MeteringConsole } from './metering-console';
 import { METERING_CANARY_GROUP } from './gateway-settings';
 import { TemporaryDirectoryCode } from './temporary-asset';
@@ -52,6 +54,18 @@ export interface MeteringStackProps extends cdk.StackProps {
   userPoolDomainName: string;
   /** Resource-name prefix (e.g. "dev", "prod"). Empty for the default single-env deploy. */
   environmentPrefix?: string;
+  /**
+   * Requests a second the admin API's two stages take, as the default of
+   * their routes: the setting `adminApiRateLimit`
+   * (lib/admin-api-settings.ts). Not given: 50.
+   */
+  adminApiRateLimit?: number;
+  /**
+   * The burst of requests the admin API's two stages take above the rate,
+   * the setting `adminApiBurstLimit` (lib/admin-api-settings.ts). Not
+   * given: 100.
+   */
+  adminApiBurstLimit?: number;
 }
 
 /**
@@ -180,6 +194,9 @@ export class MeteringStack extends cdk.Stack {
     const debitDlq = new sqs.Queue(this, 'DebitDlq', {
       queueName: `${envPrefix}open-webui-metering-debit-dlq`,
       retentionPeriod: cdk.Duration.days(14),
+      // Written out, so that the template says the queue's messages are
+      // encrypted at rest with the key Amazon SQS manages.
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
     });
     const debitFn = new lambda.Function(this, 'DebitFn', {
       functionName: `${envPrefix}open-webui-metering-debit`,
@@ -369,7 +386,7 @@ export class MeteringStack extends cdk.Stack {
     // the whole JWT→interceptor→DDB path is exercised.
     const canaryPassword = new secretsmanager.Secret(this, 'CanaryPassword', {
       secretName: `open-webui/${envPrefix}metering-canary-password`,
-      generateSecretString: { excludePunctuation: false, passwordLength: 24 },
+      generateSecretString: { excludePunctuation: false, passwordLength: CANARY_PASSWORD_LENGTH },
     });
     const gatewayUrlParam = new ssm.StringParameter(this, 'GatewayUrlParam', {
       parameterName: `/${envPrefix || 'default-'}open-webui/metering/gateway-inference-url`,
@@ -723,12 +740,56 @@ export class MeteringStack extends cdk.Stack {
       description: 'Metering operator API (quotas, usage, overrides) — Cognito-JWT-gated',
     });
 
+    // Both stages of the API (`$default` for scripts, `api`
+    // for the console) take the same request limit, as the default of their
+    // routes, and write one line for each request to the same log group.
+    // The line holds who asked (the token's subject), what and the answer;
+    // no header, query string or body. The service that delivers the lines
+    // keeps its own permission to write to the group, and for a group whose
+    // name starts with /aws/vendedlogs/ that permission does not grow with
+    // each group; this stack states none.
+    const adminApiThrottle: apigwv2.ThrottleSettings = {
+      rateLimit: props.adminApiRateLimit ?? ADMIN_API_SETTING_DEFAULTS.adminApiRateLimit,
+      burstLimit: props.adminApiBurstLimit ?? ADMIN_API_SETTING_DEFAULTS.adminApiBurstLimit,
+    };
+    const adminApiAccessLog = new logs.LogGroup(this, 'AdminApiAccessLog', {
+      logGroupName: `/aws/vendedlogs/apigateway/${envPrefix}open-webui-metering-admin`,
+      retention: logs.RetentionDays.ONE_MONTH,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+    const adminApiAccessLogSettings: apigwv2.CfnStage.AccessLogSettingsProperty = {
+      destinationArn: adminApiAccessLog.logGroupArn,
+      format: JSON.stringify({
+        requestId: '$context.requestId',
+        requestTime: '$context.requestTime',
+        stage: '$context.stage',
+        routeKey: '$context.routeKey',
+        status: '$context.status',
+        sourceIp: '$context.identity.sourceIp',
+        subject: '$context.authorizer.claims.sub',
+        authorizerError: '$context.authorizer.error',
+        integrationError: '$context.integrationErrorMessage',
+        responseLength: '$context.responseLength',
+        responseLatency: '$context.responseLatency',
+      }),
+    };
+    // The $default stage is the one the API makes for itself; its limit and
+    // its log are set on that resource, which keeps its logical id.
+    const defaultStage = httpApi.defaultStage!.node.defaultChild as apigwv2.CfnStage;
+    defaultStage.defaultRouteSettings = {
+      throttlingRateLimit: adminApiThrottle.rateLimit,
+      throttlingBurstLimit: adminApiThrottle.burstLimit,
+    };
+    defaultStage.accessLogSettings = adminApiAccessLogSettings;
+
     // ── Admin console: static SPA + PKCE client + same-origin /api/* (D1/D2) ─
     const console_ = new MeteringConsole(this, 'Console', {
       userPool: props.userPool,
       userPoolDomainName: props.userPoolDomainName,
       httpApi,
       environmentPrefix: props.environmentPrefix,
+      apiThrottle: adminApiThrottle,
+      apiAccessLogSettings: adminApiAccessLogSettings,
     });
 
     const authorizer = new apigwv2Authorizers.HttpJwtAuthorizer(

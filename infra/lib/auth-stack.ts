@@ -4,6 +4,7 @@ import * as cdk from 'aws-cdk-lib';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import { Construct } from 'constructs';
+import { AUTH_SETTING_DEFAULTS, AuthSettings } from './auth-settings';
 
 export interface AuthStackProps extends cdk.StackProps {
   callbackUrls?: string[];
@@ -24,6 +25,17 @@ export interface AuthStackProps extends cdk.StackProps {
    * (context or deploy.config.json, bin/app.ts).
    */
   appClientIdentityProviders?: string[];
+  /**
+   * The least length of a password of the pool's own directory, the setting
+   * `passwordMinLength` (lib/auth-settings.ts). Not given: 8.
+   */
+  passwordMinLength?: number;
+  /**
+   * Whether a second factor (an authenticator app) is each person's choice
+   * or required of everyone in the pool's own directory, the setting `mfa`
+   * (lib/auth-settings.ts). Not given: optional.
+   */
+  mfa?: AuthSettings['mfa'];
   /** Environment name for resource name prefixing (e.g., "dev", "prod"). Undefined for backward compat. */
   environmentPrefix?: string;
 }
@@ -61,13 +73,15 @@ export class AuthStack extends cdk.Stack {
         },
       },
       passwordPolicy: {
-        minLength: 8,
+        minLength: props?.passwordMinLength ?? AUTH_SETTING_DEFAULTS.passwordMinLength,
         requireLowercase: true,
         requireUppercase: true,
         requireDigits: true,
         requireSymbols: false,
       },
-      mfa: cognito.Mfa.OPTIONAL,
+      mfa: (props?.mfa ?? AUTH_SETTING_DEFAULTS.mfa) === 'required'
+        ? cognito.Mfa.REQUIRED
+        : cognito.Mfa.OPTIONAL,
       mfaSecondFactor: {
         sms: false,
         otp: true,

@@ -21,6 +21,10 @@ export interface MeteringConsoleProps {
   httpApi: apigwv2.HttpApi;
   /** Environment name for resource name prefixing (e.g., "dev", "prod"). */
   environmentPrefix?: string;
+  /** The request limit of the console's `api` stage, as the default of its routes. */
+  apiThrottle: apigwv2.ThrottleSettings;
+  /** Where the `api` stage writes a line for each request, and its format. */
+  apiAccessLogSettings: apigwv2.CfnStage.AccessLogSettingsProperty;
 }
 
 /**
@@ -155,11 +159,13 @@ function handler(event) {
     // stage name doubles as the path prefix, so no URI rewriting is needed —
     // CloudFront forwards /api/users and the stage routes /users (D1). The
     // $default stage remains for scripts/set-quota.sh.
-    new apigwv2.HttpStage(this, 'ApiStage', {
+    const apiStage = new apigwv2.HttpStage(this, 'ApiStage', {
       httpApi: props.httpApi,
       stageName: 'api',
       autoDeploy: true,
+      throttle: props.apiThrottle,
     });
+    (apiStage.node.defaultChild as apigwv2.CfnStage).accessLogSettings = props.apiAccessLogSettings;
     const apiOrigin = new origins.HttpOrigin(
       `${props.httpApi.apiId}.execute-api.${stack.region}.${stack.urlSuffix}`,
       { protocolPolicy: cloudfront.OriginProtocolPolicy.HTTPS_ONLY },
