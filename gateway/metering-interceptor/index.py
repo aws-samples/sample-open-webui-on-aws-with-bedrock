@@ -24,6 +24,15 @@ per request (docs/METERING.md, "Enforcement contract"):
                                stream_options.include_usage (chat lane), inject
                                the per-team attribution header, forward
   anything else           → refused (ENFORCE), forwarded and counted (OBSERVE)
+  an MCP request          → the same, answered in the gateway's MCP shape
+
+The sample adds no MCP target to the gateway. The gateway hands a request for
+one (POST /mcp) to this function under `mcp` instead of `http`, and takes the
+answer only under the same key, with a JSON-RPC object as the body. Such a
+request is on no metered lane, so it is decided as `path`: OBSERVE passes it
+on unchanged; ENFORCE answers it with a JSON-RPC error that carries the
+request's `id`. A deployment that wants MCP tools with ENFORCE puts them on a
+gateway of their own (docs/METERING.md, "A path outside the metered lanes").
 
 A request on a lane goes on asking for the standard service tier, the one it
 is counted at, in both modes and on each way out that forwards it: a
@@ -48,9 +57,10 @@ Failure posture, by mode (docs/METERING.md, "Assurance and failure posture"):
             or on the admission write: the request is forwarded within a
             bounded grace budget (GRACE_REQUESTS per subject, per container,
             per 5 minutes) and refused after it. Anything unhandled
-            is refused with one fixed opaque body: the platform's own answer
-            to an exception carries a stack trace (spike S7), so nothing is
-            allowed to reach it.
+            is refused with one fixed opaque body (for an MCP request: the
+            same text as a JSON-RPC error with the request's `id`): the
+            platform's own answer to an exception carries a stack trace
+            (spike S7), so nothing is allowed to reach it.
   OBSERVE   Never refuses. Every decision ENFORCE would have taken is logged
             and counted with Mode=OBSERVE, and the request is forwarded (the
             runbook's G2 ramp).
@@ -64,6 +74,7 @@ import decimal
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import string
@@ -358,6 +369,91 @@ REFUSALS = {
 def _refusal_response(reason: str):
     status, etype, code, message, headers = REFUSALS[reason]
     return _short_circuit(status, {"error": {"message": message, "type": etype, "code": code}}, headers)
+
+
+# ── an MCP event: read and answered under `mcp` ─────────────────────────────
+# The gateway takes the answer to an MCP event only under `mcp`, and its body
+# as a JSON object (under `http` it is base64 text). A refusal is a JSON-RPC
+# error response: MCP_REFUSAL_STATUS as the HTTP status, since that is how a
+# JSON-RPC error is delivered and an MCP client reads 404 as a session that
+# ended; the error code is JSON-RPC's own for the refusal's type, and `data`
+# carries the type and code the `http` answer has.
+MCP_REFUSAL_STATUS = 200
+_RPC_CODES = {"invalid_request_error": -32600, "internal_error": -32603}
+
+
+def _mcp_part(event) -> dict | None:
+    """The event's `mcp` part when it is an MCP event: it has one, and its
+    `http` part is absent or empty. Reads only types, so it cannot fail on
+    any event."""
+    if not isinstance(event, dict) or not isinstance(event.get("mcp"), dict):
+        return None
+    http = event.get("http")
+    if isinstance(http, dict) and http:
+        return None
+    return event["mcp"]
+
+
+def _mcp_response(mcp: dict):
+    """The response an MCP event carries (response phase), or None. As under
+    `http`, an empty one is none."""
+    return mcp.get("gatewayResponse") or None
+
+
+def _mcp_request(mcp: dict) -> dict:
+    req = mcp.get("gatewayRequest")
+    return req if isinstance(req, dict) else {}
+
+
+def _mcp_passthrough(mcp: dict):
+    """An MCP event goes on as it came: the response it carries (response
+    phase), or else the request's JSON-RPC body."""
+    resp = _mcp_response(mcp)
+    if resp is not None:
+        resp = resp if isinstance(resp, dict) else {}
+        status = resp.get("statusCode")
+        # a later event of a streamed response carries no status: the gateway
+        # has sent it, and ignores this one
+        out = {"transformedGatewayResponse": {
+            "statusCode": status if isinstance(status, int) and not isinstance(status, bool) else 200,
+            "body": resp.get("body", {}),
+        }}
+    else:
+        body = _mcp_request(mcp).get("body")
+        out = {"transformedGatewayRequest": {"body": {} if body is None else body}}
+    return {"interceptorOutputVersion": "1.0", "mcp": out}
+
+
+def _mcp_refusal_response(reason: str, mcp: dict):
+    """The refusal of an MCP request: a JSON-RPC error with the request's own
+    `id` (null when it carries none that JSON-RPC allows and JSON can carry:
+    a notification, a batch, an id that is no text or finite number)."""
+    _status, etype, code, message, _headers = REFUSALS[reason]
+    body = _mcp_request(mcp).get("body")
+    rpc_id = body.get("id") if isinstance(body, dict) else None
+    if isinstance(rpc_id, bool) or not isinstance(rpc_id, (str, int, float)):
+        rpc_id = None
+    elif isinstance(rpc_id, float) and not math.isfinite(rpc_id):
+        rpc_id = None
+    return {"interceptorOutputVersion": "1.0", "mcp": {"transformedGatewayResponse": {
+        "statusCode": MCP_REFUSAL_STATUS,
+        "body": {"jsonrpc": "2.0", "id": rpc_id, "error": {
+            "code": _RPC_CODES[etype], "message": message, "data": {"type": etype, "code": code},
+        }},
+    }}}
+
+
+def _refuse_mcp(reason: str, mcp: dict):
+    """_refuse for an MCP request: the same decision line and count, the
+    line's path the MCP part's own; the answer in the MCP shape."""
+    log.info(json.dumps({
+        "decision": "deny", "mode": ENFORCE_MODE, "reason": reason, "sub": "unknown",
+        "path": str(_mcp_request(mcp).get("path", ""))[:200],
+    }))
+    _metric("DenyDecisions", dims={"Mode": ENFORCE_MODE, "Reason": reason})
+    if ENFORCE_MODE == "ENFORCE":
+        return _mcp_refusal_response(reason, mcp)
+    return _mcp_passthrough(mcp)
 
 
 def _refuse(reason: str, req: dict, path: str, sub: str = "unknown"):
@@ -841,6 +937,14 @@ def _project_header(lane: str, claims: dict) -> dict:
 # ── main handler ────────────────────────────────────────────────────────────
 
 def _handle(event):
+    # 0. an MCP request is on no lane: `path`, in the MCP shape. Its response
+    # phase is passed on.
+    mcp = _mcp_part(event)
+    if mcp is not None:
+        if _mcp_response(mcp) is not None:
+            return _mcp_passthrough(mcp)
+        return _refuse_mcp("path", mcp)
+
     http = event.get("http") or {}
     if http.get("gatewayResponse"):
         return {"interceptorOutputVersion": "1.0", "http": {}}
@@ -984,7 +1088,13 @@ def _unhandled(event):
     path cannot be read: _refuse as `internal`. One on any other path: _refuse
     as `path`, as when nothing fails. The models listing, whose answer could
     not be made: the `internal` answer in both modes, since the listing is
-    never forwarded. Only the response phase is passed on."""
+    never forwarded. Only the response phase is passed on. An MCP event is
+    answered as when nothing fails, in its own shape."""
+    mcp = _mcp_part(event)
+    if mcp is not None:
+        if _mcp_response(mcp) is not None:
+            return _mcp_passthrough(mcp)
+        return _refuse_mcp("path", mcp)
     http = event.get("http") if isinstance(event, dict) else None
     http = http if isinstance(http, dict) else {}
     req = http.get("gatewayRequest")
@@ -1009,7 +1119,8 @@ def _unhandled(event):
 def lambda_handler(event, context):
     # Outermost guard. The platform answers an exception with the Lambda error
     # and its stack trace (spike S7), so nothing may escape: the answer here is
-    # either the request as it came or one fixed body, never the exception.
+    # either the request as it came or one fixed body (in an MCP answer, with
+    # the request's id), never the exception.
     _tier_recorded[0] = False
     try:
         return _handle(event)
@@ -1019,10 +1130,23 @@ def lambda_handler(event, context):
         try:
             return _unhandled(event)
         except Exception:  # noqa: BLE001
-            if ENFORCE_MODE == "ENFORCE":
-                return _INTERNAL_REFUSAL
-            return {"interceptorOutputVersion": "1.0", "http": {}}
+            return _last_resort(event)
 
 
-# built at import, so the last resort above has nothing left that can fail
+def _last_resort(event):
+    """The answer when _unhandled raised too, in the shape of the event: the
+    fixed refusal in ENFORCE, the request as it came in OBSERVE. Nothing is
+    logged or counted here, and nothing here can fail: the MCP answers read
+    types and fixed tables only."""
+    mcp = _mcp_part(event)
+    if mcp is not None:
+        if ENFORCE_MODE == "ENFORCE" and _mcp_response(mcp) is None:
+            return _mcp_refusal_response("internal", mcp)
+        return _mcp_passthrough(mcp)
+    if ENFORCE_MODE == "ENFORCE":
+        return _INTERNAL_REFUSAL
+    return {"interceptorOutputVersion": "1.0", "http": {}}
+
+
+# built at import, so the `http` last resort above has nothing left that can fail
 _INTERNAL_REFUSAL = _refusal_response("internal")
