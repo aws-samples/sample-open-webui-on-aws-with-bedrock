@@ -5,6 +5,7 @@ import * as apigwv2 from 'aws-cdk-lib/aws-apigatewayv2';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
+import * as logs from 'aws-cdk-lib/aws-logs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
 import * as fs from 'fs';
@@ -66,6 +67,27 @@ export class MeteringConsole extends Construct {
       enforceSSL: true,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
       autoDeleteObjects: true,
+    });
+
+    // `autoDeleteObjects` adds one function to the stack, which empties the
+    // two buckets when they are deleted. The construct library gives it no
+    // log setting, and the log group Lambda creates for a function has no
+    // expiry: set one, on the group as Lambda names it. The same resource
+    // type sets it for the stack's other functions (`logRetention`), on a
+    // group that exists already as on one it has to create.
+    const emptier = stack.node.tryFindChild('Custom::S3AutoDeleteObjectsCustomResourceProvider')
+      ?.node.tryFindChild('Handler');
+    if (!cdk.CfnResource.isCfnResource(emptier)) {
+      throw new Error(
+        'The function that empties the console buckets was not found in the stack under the '
+        + 'name aws-cdk-lib gives it (Custom::S3AutoDeleteObjectsCustomResourceProvider/Handler), '
+        + 'so its log group would get no expiry. Find its name in this version of aws-cdk-lib '
+        + 'and set it in lib/metering-console.ts.',
+      );
+    }
+    new logs.LogRetention(this, 'BucketEmptierLogRetention', {
+      logGroupName: `/aws/lambda/${emptier.ref}`,
+      retention: logs.RetentionDays.ONE_MONTH,
     });
 
     // SPA deep-link routing WITHOUT distribution-wide errorResponses — a 404→
@@ -212,6 +234,8 @@ function handler(event) {
     // pool/client ids never get baked into the bundle (hygiene: no ids in git).
     new s3deploy.BucketDeployment(this, 'Deploy', {
       destinationBucket: siteBucket,
+      // The function that copies the files logs each deployment.
+      logRetention: logs.RetentionDays.ONE_MONTH,
       distribution: this.distribution,
       distributionPaths: ['/*'],
       sources: [

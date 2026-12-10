@@ -171,7 +171,12 @@ export class GatewayStack extends cdk.Stack {
         actions: ['bedrock-mantle:*'],
         resources: ['*'],
       }));
-      const projectsProvider = new cr.Provider(this, 'ProjectsProvider', { onEventHandler: projectsFn });
+      const projectsProvider = new cr.Provider(this, 'ProjectsProvider', {
+        onEventHandler: projectsFn,
+        // The provider's own function has a log group as well, which
+        // expires events like every other function's.
+        logRetention: logs.RetentionDays.ONE_MONTH,
+      });
       const projects = new cdk.CustomResource(this, 'MeteringProjects', {
         serviceToken: projectsProvider.serviceToken,
         properties: {

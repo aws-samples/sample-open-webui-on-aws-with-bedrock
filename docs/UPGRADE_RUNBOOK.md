@@ -303,10 +303,23 @@ environment has its prefix in the stack's name.
   gateway/provisioner, which git no longer tracks or ignores. Nothing reads
   them; delete the directory. The log groups of the two functions the
   update removed (`/aws/lambda/<stack name>-TargetProvisioner…` and
-  `…-TargetProviderframeworkonEvent…`) were never the stack's and stay;
-  delete them when their content is no longer wanted. A deployment without the model refresher no longer
-  installs any Python package: `scripts/vendor-gateway-packages.sh` has
-  only the refresher's to install.
+  `…-TargetProviderframeworkonEvent…`) were never the stack's and stay,
+  the first with 30 days of retention and the second with none. Neither
+  has a writer any more, and no stack resource names them. This lists them
+  with their retention and size (no other function of the stack has a name
+  that starts with `Target`):
+
+  ```bash
+  aws logs describe-log-groups \
+    --log-group-name-prefix "/aws/lambda/<stack name>-Target" \
+    --query 'logGroups[].[logGroupName,retentionInDays,storedBytes]' \
+    --output table
+  ```
+
+  Delete each with `aws logs delete-log-group --log-group-name <name>`
+  when its content is no longer wanted. A deployment without the model
+  refresher no longer installs any Python package:
+  `scripts/vendor-gateway-packages.sh` has only the refresher's to install.
 
 ## The gateway's group check reaches an existing deployment
 

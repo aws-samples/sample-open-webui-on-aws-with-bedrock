@@ -1086,6 +1086,20 @@ Use the Lambda log groups for gateway listing/admission, target provisioning,
 pricing, settlement, canaries, and admin API failures. Avoid copying access
 tokens or sensitive chat content into tickets or public issues.
 
+Each function writes to the log group `/aws/lambda/<function name>`, and the
+stacks set 30 days of retention on every one of them. With metering on,
+that includes the functions the AWS CDK adds for the stacks' custom
+resources: the provider framework function in the Gateway stack, the
+function that copies the console's files and the one that empties the
+console's buckets when they are deleted. One function in each stack that has functions
+is outside that: the one that sets the retention sets 1 day on its own group.
+A deployment creates a group that does not exist yet, and sets the retention
+on one that Lambda created earlier without changing its events. The
+functions' log groups are not stack resources, so they stay, with their
+retention, when a stack is removed (see [Cleanup](#cleanup)). The
+application's group, `/ecs/open-webui`, is a resource of the Compute stack,
+keeps 30 days and is deleted with that stack.
+
 ### Service health
 
 Check:
