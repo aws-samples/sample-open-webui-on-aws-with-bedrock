@@ -284,9 +284,9 @@ describe('who can sign in', () => {
         ]);
 
         const canaries = resourcesOfType(templates, 'AWS::Lambda::Function').filter((f) =>
-          /-(block|capture)-canary$/.test(String(f.resource.Properties.FunctionName)),
+          /-(block|capture|served)-canary$/.test(String(f.resource.Properties.FunctionName)),
         );
-        expect(canaries).toHaveLength(2);
+        expect(canaries).toHaveLength(3);
         const policies = resourcesOfType(templates, 'AWS::IAM::Policy');
         for (const fn of canaries) {
           const env = fn.resource.Properties.Environment.Variables;

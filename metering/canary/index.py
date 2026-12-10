@@ -1,10 +1,13 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
 """
-Metering canaries — prove both failure directions hourly (design §4.2/§4.8).
+Metering canaries — prove both failure directions, and that an admitted
+request is served, hourly (design §4.2/§4.8).
 
 Prior art shows metering and enforcement regress INDEPENDENTLY (LiteLLM
-#26672: spend tracked, blocking silently gone), so one canary per direction:
+#26672: spend tracked, blocking silently gone), so one canary per direction,
+and a third for the request neither of them sends: one the gateway admits and
+a model answers.
 
   MODE=block    a synthetic user pinned over a ~zero quota calls the gateway;
                 anything other than HTTP 429/quota_exceeded ⇒ BlockCanaryFailure.
@@ -14,6 +17,18 @@ Prior art shows metering and enforcement regress INDEPENDENTLY (LiteLLM
                 bus → debit → transactional-settle pipeline the seeded filter
                 feeds. (Filter emission itself is proven at deploy-verify and
                 watched by the capture-liveness alarm.)
+  MODE=served   a synthetic user whose limit admits it sends one request on
+                each lane named in SERVED_LANES (chat/completions, responses,
+                messages), asking for the fewest output tokens the lane takes;
+                any lane that does not answer 200 with a model's reply ⇒
+                ServedCanaryFailure. This is the only one of the three whose
+                request reaches a model: it exercises the gateway's
+                authorizer, the interceptor's admission, the gateway role's
+                call to Bedrock and the model's answer. After each reply it
+                sends the usage event the application's filter would have
+                sent, so the estimate the admission wrote is settled at the
+                reply's own token counts (docs/METERING.md, "The served
+                canary").
 
 The canary manages its own Cognito user at runtime (AdminGetUser →
 AdminCreateUser + AdminSetUserPassword from a Secrets Manager password), puts
@@ -22,7 +37,10 @@ group check lets that group through, and it gives no role in the application
 and no cost-center group) and
 discovers the gateway URL from SSM — both written by the gateway stack —
 so no CloudFormation cycle exists between the metering and gateway stacks.
-Canary traffic is tagged source=CANARY and excluded from spend metrics.
+Canary usage events are tagged source=CANARY, and so are their ledger rows.
+The debit function leaves a subject out of SettledUSD and SettledCalls only
+when its CANARY_SUBS names it, and the stack does not set that: the capture
+canary's event and the served canary's calls count in both.
 
 Every run that completes reports exactly one of <Mode>CanaryOK or
 <Mode>CanaryFailure; a run that ends in an error reports Failure and fails.
@@ -31,6 +49,7 @@ reported neither (metering-stack.ts, the "-canary-silent" alarms).
 """
 
 import base64
+import http.client
 import json
 import logging
 import os
@@ -47,7 +66,7 @@ from botocore.exceptions import ClientError
 log = logging.getLogger()
 log.setLevel(logging.INFO)
 
-MODE = os.environ["MODE"]  # block | capture
+MODE = os.environ["MODE"]  # block | capture | served
 TABLE = os.environ["TABLE"]
 BUS = os.environ.get("BUS", "")
 USER_POOL_ID = os.environ["USER_POOL_ID"]
@@ -60,6 +79,11 @@ USERNAME = os.environ.get("USERNAME", f"metering-{MODE}-canary@example.invalid")
 CANARY_GROUP = os.environ.get("CANARY_GROUP", "metering-canary")
 MODEL = os.environ.get("CANARY_MODEL", "qwen.qwen3-32b")
 TARGET_PREFIX = os.environ.get("TARGET_PREFIX", "bedrock/")
+# The served canary's lanes and the model it asks on each: a JSON object,
+# lane → model id (infra/lib/served-canary-settings.ts checks and sets it).
+SERVED_LANES = os.environ.get(
+    "SERVED_LANES", '{"chat/completions": "qwen.qwen3-32b", "responses": "openai.gpt-oss-20b"}'
+)
 
 idp = boto3.client("cognito-idp")
 ddb = boto3.client("dynamodb")
@@ -169,28 +193,38 @@ def _urlopen_https(target, timeout: float):
     return urllib.request.urlopen(target, timeout=timeout)  # nosec B310 — scheme allowlisted above
 
 
-def _chat(token: str, url: str) -> tuple[int, dict]:
-    body = json.dumps(
-        {
-            "model": f"{TARGET_PREFIX}{MODEL}",
-            "messages": [{"role": "user", "content": "canary"}],
-            "max_tokens": 4,
-        }
-    ).encode()
+def _post(token: str, url: str, payload: dict, timeout: float) -> tuple[int, dict]:
+    """POST a JSON body to the gateway as the canary user: (status, the
+    answer's JSON object; {} for an answer that is not one)."""
     req = urllib.request.Request(
-        f"{url}/v1/chat/completions",
-        data=body,
+        url,
+        data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
         method="POST",
     )
     try:
-        with _urlopen_https(req, timeout=45) as r:
-            return r.status, json.loads(r.read() or b"{}")
+        with _urlopen_https(req, timeout=timeout) as r:
+            status, raw = r.status, r.read()
     except urllib.error.HTTPError as e:
-        try:
-            return e.code, json.loads(e.read() or b"{}")
-        except (ValueError, TypeError):
-            return e.code, {}
+        status, raw = e.code, e.read()
+    try:
+        body = json.loads(raw or b"{}")
+    except (ValueError, TypeError):
+        return status, {}
+    return status, body if isinstance(body, dict) else {}
+
+
+def _chat(token: str, url: str) -> tuple[int, dict]:
+    return _post(
+        token,
+        f"{url}/v1/chat/completions",
+        {
+            "model": f"{TARGET_PREFIX}{MODEL}",
+            "messages": [{"role": "user", "content": "canary"}],
+            "max_tokens": 4,
+        },
+        timeout=45,
+    )
 
 
 # Tries of the block canary's write to its own counter: the first, and one
@@ -285,16 +319,183 @@ def run_capture(sub: str, token: str):
     log.error("CAPTURE CANARY FAILED: usage event did not settle within 60s")
 
 
+# ── The served canary ───────────────────────────────────────────────────────
+
+# The user's limit for a month, USD. Its own traffic cannot reach it: an
+# hourly run of three lanes is 2,232 calls in a 31-day month, each of a
+# prompt of one word and at most SERVED_OUT_TOKENS output tokens, so every
+# call would have to cost over $0.04: an output rate above $2,500 per
+# million tokens. The counter is the month's and starts again with the next.
+SERVED_LIMIT_USD = "100"
+# Seconds a lane's call may wait for the connection and for each read of the
+# answer. Three lanes that each give no answer and the sign-in fit the
+# function's two minutes; an answer that arrives a little at a time over
+# longer than that ends the run at the function's time-out, which the silent
+# alarm sees.
+SERVED_TIMEOUT_S = 30
+
+
+def _served_chat(model: str) -> dict:
+    return {"model": model, "messages": [{"role": "user", "content": "canary"}], "max_tokens": 1}
+
+
+def _served_responses(model: str) -> dict:
+    # 16 is the least the Responses API takes for max_output_tokens.
+    return {"model": model, "input": "canary", "max_output_tokens": 16}
+
+
+def _served_messages(model: str) -> dict:
+    return {
+        "model": model,
+        "anthropic_version": "bedrock-2023-05-31",
+        "messages": [{"role": "user", "content": "canary"}],
+        "max_tokens": 1,
+    }
+
+
+def _is_chat_reply(body: dict) -> bool:
+    choices = body.get("choices")
+    return isinstance(choices, list) and len(choices) > 0 and not body.get("error")
+
+
+def _is_responses_reply(body: dict) -> bool:
+    # "incomplete" is a reply cut at the output-token limit asked for; the
+    # output list of a reasoning model can be empty at that limit.
+    return body.get("object") == "response" and body.get("status") in ("completed", "incomplete") and not body.get("error")
+
+
+def _is_messages_reply(body: dict) -> bool:
+    return body.get("type") == "message" and isinstance(body.get("content"), list)
+
+
+# lane → (the request's body for a model, what a model's reply looks like,
+# the reply's input and output token counts in `usage`)
+SERVED = {
+    "chat/completions": (_served_chat, _is_chat_reply, ("prompt_tokens", "completion_tokens")),
+    "responses": (_served_responses, _is_responses_reply, ("input_tokens", "output_tokens")),
+    "messages": (_served_messages, _is_messages_reply, ("input_tokens", "output_tokens")),
+}
+
+
+def _served_lanes() -> dict:
+    """SERVED_LANES as lane → model id. A value that is not that fails the run."""
+    try:
+        lanes = json.loads(SERVED_LANES)
+    except ValueError:
+        lanes = None
+    if (
+        not isinstance(lanes, dict)
+        or not lanes
+        or any(lane not in SERVED or not isinstance(model, str) or not model for lane, model in lanes.items())
+    ):
+        raise ValueError(
+            f"SERVED_LANES must be a JSON object of lane ({', '.join(SERVED)}) to model id, got {SERVED_LANES[:200]!r}"
+        )
+    return lanes
+
+
+def _error_code(body: dict) -> str:
+    """The error code of a refusal: `error.code` as the gateway, the
+    interceptor and the OpenAI lanes write it, `error.type` as the Messages
+    lane does."""
+    error = body.get("error")
+    if isinstance(error, dict):
+        return str(error.get("code") or error.get("type") or "")[:64]
+    return ""
+
+
+def _count(usage, name: str) -> int:
+    value = usage.get(name) if isinstance(usage, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+def _settle_served(sub: str, lane: str, model: str, body: dict):
+    """Send the usage event of one served call, as the application's filter
+    does for a chat's: the debit function settles the admission's estimate at
+    the reply's own counts. It is not part of the verdict: an event that
+    cannot be sent leaves the estimate to the sweeper, which refunds it."""
+    _, _, (tokens_in, tokens_out) = SERVED[lane]
+    usage = body.get("usage")
+    reply_id = body.get("id")
+    try:
+        answer = events.put_events(
+            Entries=[
+                {
+                    "Source": "openwebui.metering",
+                    "DetailType": "usage",
+                    "EventBusName": BUS,
+                    "Detail": json.dumps(
+                        {
+                            "sub": sub,
+                            "groups": ["canary"],
+                            "model": model,
+                            "lane": lane,
+                            "response_id": (
+                                reply_id if isinstance(reply_id, str) and reply_id else f"canary-{uuid.uuid4().hex}"
+                            ),
+                            "input_tokens": _count(usage, tokens_in),
+                            "output_tokens": _count(usage, tokens_out),
+                            "source": "CANARY",
+                            "ts": int(time.time()),
+                        }
+                    ),
+                }
+            ]
+        )
+        # an entry the bus refused comes back counted, not raised
+        cause = "FailedEntry" if answer.get("FailedEntryCount") else ""
+    except Exception as e:  # noqa: BLE001 — the verdict stands without it
+        cause = type(e).__name__
+    if cause:
+        log.warning(f"served canary: usage event for lane={lane} not sent ({cause}); the sweeper refunds its estimate")
+
+
+def run_served(sub: str, token: str):
+    # The policy is set each run, as the other canaries set theirs; the
+    # counter is the pipeline's to write.
+    lanes = _served_lanes()
+    _set_policy(sub, SERVED_LIMIT_USD)
+    url = _gateway_url()
+    failed = []
+    # Every lane is called, also after one that failed: the run says which.
+    for lane, model in lanes.items():
+        payload, is_reply, _ = SERVED[lane]
+        try:
+            status, body = _post(token, f"{url}/v1/{lane}", payload(f"{TARGET_PREFIX}{model}"), SERVED_TIMEOUT_S)
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            # no answer: refused connection, time-out, an answer cut short, a
+            # URL that is not https
+            failed.append(lane)
+            log.error(f"SERVED CANARY FAILED: lane={lane} status=none code={type(e).__name__} body={{}}")
+            continue
+        if status == 200 and is_reply(body):
+            _settle_served(sub, lane, model, body)
+            continue
+        # Refused, or answered 200 with something that is not a model's reply
+        # (an estimate the admission wrote is then the sweeper's to refund).
+        failed.append(lane)
+        log.error(
+            f"SERVED CANARY FAILED: lane={lane} status={status} code={_error_code(body)} "
+            f"body={json.dumps(body).replace(token, '[token]')[:300]}"
+        )
+    if failed:
+        _metric("ServedCanaryFailure")
+    else:
+        _metric("ServedCanaryOK")
+        log.info(f"served canary OK (200 with a model's reply on {', '.join(lanes)})")
+
+
+RUNS = {"block": run_block, "capture": run_capture, "served": run_served}
+
+
 def handler(event, context):
     try:
+        run = RUNS[MODE]
         _ensure_user()
         _ensure_group()
         token = _token()
         sub = _sub(token)
-        if MODE == "block":
-            run_block(sub, token)
-        else:
-            run_capture(sub, token)
+        run(sub, token)
     except Exception:
         # A run that cannot reach its verdict is a failed run: report it, so
         # the failure alarm fires, and let the invocation fail as before. If
@@ -302,7 +503,7 @@ def handler(event, context):
         # stack sees a canary that reports neither OK nor Failure.
         log.exception("%s canary could not complete its run", MODE)
         try:
-            _metric("BlockCanaryFailure" if MODE == "block" else "CaptureCanaryFailure")
+            _metric(f"{MODE.capitalize()}CanaryFailure")
         except Exception:
             log.exception("%s canary could not report its failure", MODE)
         raise

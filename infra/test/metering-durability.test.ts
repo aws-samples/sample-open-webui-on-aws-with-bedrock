@@ -110,6 +110,7 @@ describe('what the metering stack must not lose', () => {
   test.each([
     ['block', 'BlockCanaryOK', 'BlockCanaryFailure'],
     ['capture', 'CaptureCanaryOK', 'CaptureCanaryFailure'],
+    ['served', 'ServedCanaryOK', 'ServedCanaryFailure'],
   ])('a %s canary that stops reporting raises an alarm', (mode, okMetric, failureMetric) => {
     const topics = ofType('AWS::SNS::Topic');
     expect(topics).toHaveLength(1);

@@ -393,7 +393,10 @@ two updates of a deploy that goes through; a refused run reports once and is
 not tried again. If the deploy stops between the two stacks, every hourly run fails
 until the Metering stack is updated. The capture canary does not call the
 gateway and is not affected. The first block-canary run after the Metering
-stack's update reports `BlockCanaryOK`.
+stack's update reports `BlockCanaryOK`. The served canary is made by the
+Metering stack's update, after the group exists, so its first run is not in
+this window; on a later deploy that turns the check on, the same holds for it
+as for the block canary (`ServedCanaryFailure`, `…-metering-served-canary`).
 
 The quiet way is two deploys: the first with the check off, which brings the
 group and the canary code and changes nothing on the gateway's authorizer;
@@ -405,10 +408,10 @@ Rolling back to a release without the setting takes the rule off the gateway
 again; the group `metering-canary` is deleted with it and the earlier canary
 code does not ask for it. The same order gives the rollback a window of its
 own: the Gateway stack deletes the group before the Metering stack brings the
-earlier code back, and a run of either canary between the two cannot join the
-group, fails before it signs in and reports `BlockCanaryFailure` or
-`CaptureCanaryFailure` (Lambda tries a failed run twice more, one and three
-minutes later). The next run after the Metering stack's update reports OK.
+earlier code back, and a run of a canary between the two cannot join the
+group, fails before it signs in and reports `BlockCanaryFailure`,
+`CaptureCanaryFailure` or `ServedCanaryFailure` (Lambda tries a failed run of
+the first two twice more, one and three minutes later). The next run after the Metering stack's update reports OK.
 
 ## Capability refresh is a separate change
 

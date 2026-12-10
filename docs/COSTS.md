@@ -82,7 +82,13 @@ capability matrix is a snapshot, not a current catalog promise.
 - a DynamoDB on-demand table with streams and global secondary indexes;
 - EventBridge, Lambda, SQS DLQ, Scheduler/Rules, SNS, and CloudWatch resources;
 - a separate private-S3/CloudFront console and an HTTP API;
-- hourly canaries, daily pricing refresh, and nightly reconciliation; and
+- hourly canaries, daily pricing refresh, and nightly reconciliation (the
+  served canary is the one that calls models: one request an hour on each of
+  its lanes with 1 to 16 output tokens, about $0.02 a month at `us-east-1`
+  list price in 2026-12 for all three lanes with `qwen.qwen3-32b`,
+  `openai.gpt-oss-20b` and `anthropic.claude-haiku-4-5`, under $0.01 for the
+  two default lanes; its two custom metrics and two alarms cost more than its
+  calls); and
 - a metering interceptor version/alias with a CodeDeploy canary deployment.
 
 Estimate those resources from expected model-call volume, ledger retention,

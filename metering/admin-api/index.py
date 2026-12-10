@@ -743,6 +743,7 @@ _SERIES = [
     ("swept_usd", "SweptEstimateUSD", "Sum", None),
     ("block_canary_failures", "BlockCanaryFailure", "Sum", None),
     ("capture_canary_failures", "CaptureCanaryFailure", "Sum", None),
+    ("served_canary_failures", "ServedCanaryFailure", "Sum", None),
     ("drift_pct", "ReconciliationDriftPct", "Maximum", {"Model": "ALL"}),
 ]
 

@@ -18,6 +18,7 @@ import { checkedTerminationProtection, protectStacks } from '../lib/stack-settin
 import { checkedAuthSettings } from '../lib/auth-settings';
 import { checkedAdminApiSettings } from '../lib/admin-api-settings';
 import { checkedAppClientIdentityProviders } from '../lib/app-client-settings';
+import { checkedServedCanaryLanes } from '../lib/served-canary-settings';
 import { NotifyAlarms, alarmTopicArn, checkedAlarmNotification } from '../lib/alarm-notification';
 import { EnvironmentConfig, getDevConfig, getProdConfig } from '../lib/environment-config';
 
@@ -259,6 +260,9 @@ if (!effectiveAppUrl) {
 // metering bus/table.
 let meteringStack: MeteringStack | undefined;
 if (meteringEnabled) {
+  // The served canary's lanes and models (lib/served-canary-settings.ts):
+  // this deployment's own, read like the data layer's settings.
+  const servedCanaryLanes = checkedServedCanaryLanes(getDataSetting('servedCanaryLanes'));
   // The admin API's request limits (lib/admin-api-settings.ts), this
   // deployment's own like the settings above.
   const adminApiSettings = checkedAdminApiSettings({
@@ -274,6 +278,7 @@ if (meteringEnabled) {
     gatewayInferenceUrl: gatewayStack.gatewayInferenceUrl,
     userPoolDomainName: `${cognitoDomainPrefix}.auth.${env.region}.amazoncognito.com`,
     environmentPrefix: envConfig?.environment,
+    servedCanaryLanes,
     adminApiRateLimit: adminApiSettings.adminApiRateLimit,
     adminApiBurstLimit: adminApiSettings.adminApiBurstLimit,
   });
