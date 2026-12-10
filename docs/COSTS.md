@@ -12,7 +12,10 @@ This sample has two cost shapes: a baseline AWS application platform and
 usage-variable model inference. The optional metering module adds a smaller
 control plane. This guide intentionally embeds **no current service prices,
 model token rates, monthly totals, or user-count forecasts**; those values vary
-by region, model, routing mode, workload, and date.
+by region, model, routing mode, workload, and date. The one exception is
+dated and names its Region: what a NAT gateway and an interface endpoint cost
+by the hour, beside the setting that changes their number
+([deployment guide](AWS_DEPLOYMENT_GUIDE.md#network-nat-gateways-and-vpc-endpoints)).
 
 Use the [AWS Pricing Calculator](https://calculator.aws/) and current official
 service pricing pages for a deployment estimate. After deployment, use billing
@@ -26,7 +29,7 @@ forecast as an invoice.
 | Container compute | ECS service on Fargate; one task by default, autoscaling up to ten outside the dev preset | Average task count, configured vCPU/memory, hours, architecture, data transfer |
 | Relational/vector data | Aurora PostgreSQL Serverless v2 writer and reader with pgvector | Minimum/average/peak ACUs, storage, I/O mode, backups, data transfer |
 | Shared application state | One ElastiCache Redis node (two with `redisFailover=on`); a daily snapshot only where `redisSnapshotRetentionDays` is set (none by default) | Node class, node count, hours, backup and transfer requirements |
-| Network | Two-AZ VPC, two NAT gateways by default, internal ALB, selected gateway/interface endpoints | NAT hours and processed GB, endpoint-hours per AZ, ALB hours/LCUs, internet and regional transfer |
+| Network | Two-AZ VPC; two NAT gateways, or one with `natGateways=1`; internal ALB; four interface endpoints in both zones (Amazon ECR API and registry, CloudWatch Logs, Secrets Manager) and the Amazon S3 gateway endpoint, which has no charge ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#network-nat-gateways-and-vpc-endpoints)) | NAT gateway hours for each gateway and processed GB, endpoint-hours for each endpoint and zone and processed GB, ALB hours/LCUs, internet and regional transfer |
 | Edge delivery | CloudFront distribution with caching disabled for the application behavior; its access log in S3, kept 90 days | Requests and data transfer; this sample does not claim static-cache savings. Log storage grows with requests |
 | Web ACL (optional, off by default) | With `--waf`: one AWS WAF web ACL with three rules on the application's distribution | A fixed monthly charge for the web ACL and each rule, plus a charge per million requests ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#web-acl-aws-waf)) |
 | Identity | Cognito user pool and Managed Login | Monthly active users and any federation/MFA features you add |
@@ -35,8 +38,11 @@ forecast as an invoice.
 | Model inference | Bedrock-compatible models reached through `bedrock-mantle` | Input, output, cache, tier, context, and routing dimensions for each selected model |
 
 The repository builds and stores no application image in ECR. Fargate pulls the
-selected official Open WebUI image from GHCR; NAT transfer and registry access
-still belong in the network estimate.
+selected official Open WebUI image from GHCR through a NAT gateway at each
+task start, so the image's size times the task starts belongs in the NAT
+gateway's processed GB. The two Amazon ECR endpoints are billed by the hour
+whether or not anything is pulled through them; their one user in the sample
+is the GuardDuty security agent's image.
 
 ## Variable model cost
 
@@ -117,8 +123,9 @@ adjustment.
 4. **Assign traffic by model and lane.** Use only models you have validated for
    the account/region. Run sensitivity for routing, tier, and model mix.
 5. **Price the AWS platform.** Enter the resource drivers from the first table
-   in the AWS Pricing Calculator. Include two NAT gateways and both Aurora
-   instances unless you intentionally change the architecture.
+   in the AWS Pricing Calculator. Include the NAT gateways the deployment has
+   (two unless `natGateways=1`), its four interface endpoints in two zones and
+   both Aurora instances unless you intentionally change the architecture.
 6. **Add operational headroom.** Include logs, backups, data transfer, retries,
    load tests, non-production environments, and incident/recovery activity.
 7. **Set monitoring thresholds.** Use AWS Budgets and billing alarms. If

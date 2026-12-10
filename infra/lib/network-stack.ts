@@ -3,9 +3,11 @@
 import * as cdk from 'aws-cdk-lib';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import { Construct } from 'constructs';
+import { NETWORK_AVAILABILITY_ZONES, NETWORK_SETTING_DEFAULTS } from './network-settings';
 
 export interface NetworkStackProps extends cdk.StackProps {
-  maxAzs?: number;
+  /** NAT gateways (lib/network-settings.ts). Not given: one for each Availability Zone. */
+  natGateways?: number;
 }
 
 export class NetworkStack extends cdk.Stack {
@@ -16,12 +18,14 @@ export class NetworkStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: NetworkStackProps) {
     super(scope, id, props);
 
-    const maxAzs = props?.maxAzs ?? 2;
+    const natGateways = props?.natGateways ?? NETWORK_SETTING_DEFAULTS.natGateways;
 
-    // VPC with public and private subnets
+    // VPC with public and private subnets. The NAT gateways are in the first
+    // public subnets; a private subnet whose zone has none routes to the
+    // first zone's.
     this.vpc = new ec2.Vpc(this, 'OpenWebUIVpc', {
-      maxAzs,
-      natGateways: maxAzs,
+      maxAzs: NETWORK_AVAILABILITY_ZONES,
+      natGateways,
       subnetConfiguration: [
         {
           cidrMask: 24,
@@ -36,11 +40,25 @@ export class NetworkStack extends cdk.Stack {
       ],
     });
 
-    // VPC Endpoints for AWS services
+    // VPC endpoints: each is here for a call something in this VPC makes.
+    // Only the Fargate tasks are in it (the functions of the other stacks are
+    // not), so the callers are the task and Fargate on the task's behalf.
+    // Everything else leaves through a NAT gateway.
+
+    // Amazon S3 (a gateway endpoint, no charge): the task's uploads
+    // (STORAGE_PROVIDER=s3), the pipe, the metering filter and their
+    // installers that the container downloads at start, and the layers of an
+    // image pulled from Amazon ECR.
     this.vpc.addGatewayEndpoint('S3Endpoint', {
       service: ec2.GatewayVpcEndpointAwsService.S3,
     });
 
+    // Amazon ECR, API and registry: the pull of the GuardDuty Runtime
+    // Monitoring agent, which GuardDuty adds to each task where the account
+    // has it on and which Fargate pulls from Amazon ECR as the task execution
+    // role (lib/guardduty-agent-pull.ts). The Open WebUI image is not pulled
+    // through them unless the operator's `openWebuiImage` names an Amazon ECR
+    // repository of this Region.
     this.vpc.addInterfaceEndpoint('EcrEndpoint', {
       service: ec2.InterfaceVpcEndpointAwsService.ECR,
     });
@@ -49,17 +67,24 @@ export class NetworkStack extends cdk.Stack {
       service: ec2.InterfaceVpcEndpointAwsService.ECR_DOCKER,
     });
 
+    // CloudWatch Logs: the container's log stream (the awslogs driver).
     this.vpc.addInterfaceEndpoint('CloudWatchLogsEndpoint', {
       service: ec2.InterfaceVpcEndpointAwsService.CLOUDWATCH_LOGS,
     });
 
+    // Secrets Manager: the secrets the task definition names, read at each
+    // task start as the task execution role.
     this.vpc.addInterfaceEndpoint('SecretsManagerEndpoint', {
       service: ec2.InterfaceVpcEndpointAwsService.SECRETS_MANAGER,
     });
 
-    this.vpc.addInterfaceEndpoint('BedrockEndpoint', {
-      service: ec2.InterfaceVpcEndpointAwsService.BEDROCK_RUNTIME,
-    });
+    // No Amazon Bedrock Runtime endpoint. Nothing here calls
+    // bedrock-runtime.<region>.amazonaws.com: inference goes to the AgentCore
+    // gateway, the pipe lists models (and, with its shared-role fallback on,
+    // sends inference) on bedrock-mantle.<region>.api.aws, and the task role
+    // allows no `bedrock:` action. Neither of those two hosts is served by a
+    // Bedrock Runtime endpoint. An operator who adds a
+    // connection to Bedrock Runtime reaches it through a NAT gateway.
 
     // Security group for ECS tasks (shared reference for other stacks)
     this.ecsSecurityGroup = new ec2.SecurityGroup(this, 'EcsTaskSG', {

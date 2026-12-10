@@ -12,6 +12,7 @@ import { GatewayStack } from '../lib/gateway-stack';
 import { ComputeStack } from '../lib/compute-stack';
 import { MeteringStack } from '../lib/metering-stack';
 import { absent, checkedDataSettings } from '../lib/data-settings';
+import { checkedNetworkSettings } from '../lib/network-settings';
 import { checkedAppClientIdentityProviders } from '../lib/app-client-settings';
 import { NotifyAlarms, alarmTopicArn, checkedAlarmNotification } from '../lib/alarm-notification';
 import { EnvironmentConfig, getDevConfig, getProdConfig } from '../lib/environment-config';
@@ -175,8 +176,13 @@ const appClientIdentityProviders = checkedAppClientIdentityProviders(
   getDataSetting('appClientIdentityProviders'),
 );
 
-// Network Stack
-const networkStack = new NetworkStack(app, `${prefix}Network`, { env });
+// Network Stack. `natGateways` (lib/network-settings.ts) is this deployment's
+// own, read like the data layer's settings.
+const networkSettings = checkedNetworkSettings({ natGateways: getDataSetting('natGateways') });
+const networkStack = new NetworkStack(app, `${prefix}Network`, {
+  env,
+  natGateways: networkSettings.natGateways,
+});
 
 // Data Stack
 const dataStack = new DataStack(app, `${prefix}Data`, {
