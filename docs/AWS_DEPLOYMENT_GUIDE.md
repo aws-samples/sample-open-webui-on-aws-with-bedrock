@@ -435,6 +435,41 @@ name already resolved to the endpoint's addresses fails until the resolver's
 answer expires. After that they go through a NAT gateway, at its rate for each
 GB instead of the endpoint's.
 
+### Stacks: termination protection
+
+One setting for all the stacks of a deployment, given like the data layer's:
+a key of `infra/deploy.config.json` (`devTerminationProtection`,
+`prodTerminationProtection` for a deployment made with `--environment`), or
+`-c terminationProtection=on` with bare CDK. There is no `deploy.sh` flag, and
+a value the setting does not take stops the synthesis.
+
+| Setting | Default | Values | What it does |
+|---|---|---|---|
+| `terminationProtection` | `off` | `on`, `off` | `on` turns on CloudFormation's termination protection for every stack of the deployment, the Metering stack included. CloudFormation then refuses to delete the stack until the protection is turned off. |
+
+- **What it covers.** The deletion of a stack: `cdk destroy`, `aws
+  cloudformation delete-stack`, the console. It does not stop an update, and
+  an update can still replace or remove a resource. The stores a deployment
+  cannot rebuild have protection of their own
+  ([Data protection and retention](#data-protection-and-retention)).
+- **It follows each deploy.** `cdk deploy` makes every stack it deploys match
+  the setting, also when nothing else of the stack changed: a deploy with
+  `on` protects the stacks of a deployment that exists, with no resource
+  touched, and a deploy without the setting takes the protection off again.
+  Keep it in `infra/deploy.config.json`, where every run reads it. The
+  role that deploys needs `cloudformation:UpdateTerminationProtection`; the
+  deploy role of the default CDK bootstrap has it, a customised one may not.
+- **Off by default**, so that a deployment made to try the sample out is
+  removed as [Cleanup](#cleanup) says. Before a protected deployment can be
+  removed, turn the protection off, as Cleanup shows.
+- **A first deploy that fails.** A stack whose creation fails stays in
+  `ROLLBACK_COMPLETE` or `ROLLBACK_FAILED` with the protection on, and has to
+  be deleted before the next attempt: turn the protection off for that stack
+  (`aws cloudformation update-termination-protection
+  --no-enable-termination-protection --stack-name <stack>`), then delete it.
+  To avoid that, add the key only after the first `./deploy.sh` run has
+  succeeded, and run it again.
+
 ### 4. Review registration and groups
 
 Self-registration is a deployment setting and is off by default: the Cognito
@@ -970,6 +1005,8 @@ Before any use outside a disposable evaluation environment:
 - keep self-registration off, or govern it;
 - narrow permissions where the current service authorization surface permits;
 - define backups, restore tests, retention, deletion, and privacy handling;
+- turn on [termination protection](#stacks-termination-protection) for the
+  stacks;
 - test Bedrock throttling, gateway/interceptor failure, database failover,
   Redis loss/eviction, task scale-out, WebSocket behavior, and metering gaps;
 - configure model safety controls appropriate to the use case;
@@ -1224,7 +1261,9 @@ deleted while it is still transitioning. When an unrelated resource fails the
 create, CloudFormation cancels the in-flight VPC origin, the distribution's
 create fails with "a crud operation is in progress or failed for the specified
 vpcorigin resource", and the rollback's delete of the origin is refused. The
-stack ends in `ROLLBACK_FAILED`.
+stack ends in `ROLLBACK_FAILED`. (With
+[`terminationProtection`](#stacks-termination-protection) on, turn the
+protection off for the stack before the `delete-stack` below.)
 
 A stack whose *initial* create rolled back cannot be updated or continued, and
 `./deploy.sh` has no recovery for this state — it will fail again. Confirm the
@@ -1389,6 +1428,20 @@ CDK_DEFAULT_ACCOUNT="$ACCOUNT" CDK_DEFAULT_REGION="$REGION" AWS_REGION="$REGION"
     --context metering=on \
     --profile "$PROFILE"
 ```
+
+A deployment with [`terminationProtection`](#stacks-termination-protection)
+on refuses the deletion. Turn the protection off first, for each stack, which
+changes nothing else:
+
+```bash
+aws cloudformation update-termination-protection \
+    --no-enable-termination-protection \
+    --stack-name OpenWebUI-Compute \
+    --profile "$PROFILE"
+```
+
+A deploy with the setting `off` does the same, and also rolls out whatever
+else differs between the checkout and the deployment.
 
 Read the region-bound change prompt and confirm every named stack; do not use
 forced/noninteractive deletion in an environment you have not independently

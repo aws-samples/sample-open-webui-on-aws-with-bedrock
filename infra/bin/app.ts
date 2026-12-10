@@ -14,6 +14,7 @@ import { MeteringStack } from '../lib/metering-stack';
 import { absent, checkedDataSettings } from '../lib/data-settings';
 import { checkedNetworkSettings } from '../lib/network-settings';
 import { checkDefaultUserRole, checkedGatewaySettings, permittedGroups } from '../lib/gateway-settings';
+import { checkedTerminationProtection, protectStacks } from '../lib/stack-settings';
 import { checkedAppClientIdentityProviders } from '../lib/app-client-settings';
 import { NotifyAlarms, alarmTopicArn, checkedAlarmNotification } from '../lib/alarm-notification';
 import { EnvironmentConfig, getDevConfig, getProdConfig } from '../lib/environment-config';
@@ -319,6 +320,13 @@ computeStack.addDependency(gatewayStack);
 if (meteringStack) {
   computeStack.addDependency(meteringStack);
 }
+
+// CloudFormation's termination protection, on every stack of this deployment
+// or on none (lib/stack-settings.ts): `-c terminationProtection=on`, or the
+// key in deploy.config.json, this deployment's own like the settings above.
+// Off unless asked for: a deployment made to try the sample out is deleted
+// with one command.
+protectStacks(app, checkedTerminationProtection(getDataSetting('terminationProtection')));
 
 // The notification target, on every alarm of every stack but the one that
 // gates ECS deployments, which stays as it was: no action.
