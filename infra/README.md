@@ -73,6 +73,7 @@ for another.
 | `meteringMode` | `enforce` | `observe` logs healthy deny decisions but still writes admission state. Consumer flag: `--metering-mode`. |
 | `meteringGsiPhase` | unset | One-time staged GSI rollout for older metering tables. Consumer flag: `--metering-gsi-phase 1`. |
 | `selfSignUp` | `off` | `on` lets people register their own Cognito account; otherwise an administrator creates each one. Consumer flag: `--self-signup`. |
+| `gatewayGroupCheck` | `on` | The gateway's authorizer carries one claim rule (`lib/gateway-settings.ts`): a token whose `cognito:groups` holds none of `OAUTH_ALLOWED_ROLES` ([`config/app-settings.json`](../config/app-settings.json)), or with metering the canaries' group `metering-canary`, is refused with 403 `insufficient_scope`. `off` leaves the authorizer with the issuer and the app clients alone, and the group line with the application. With `on`, a group name outside `^[A-Za-z0-9_.:/-]+$` or an `appEnv.DEFAULT_USER_ROLE` of `user` or `admin` stops synthesis. Any value but `on` or `off` is refused. Context or `deploy.config.json` (`devGatewayGroupCheck`/`prodGatewayGroupCheck` for a named environment). Consumer flag: `--no-gateway-group-check`, or `GATEWAY_GROUP_CHECK=off` in `.env`; a run that names neither leaves the config file's value. |
 | `appClientIdentityProviders` | unset | A JSON list of the identity providers of the application's app client (`lib/app-client-settings.ts`), such as `["COGNITO","MyProvider"]`: `COGNITO` is the pool's own directory, any other name a provider that already exists in the pool. The client names exactly the list. Unset, it names `COGNITO` alone. The sample creates no provider; one that is not in the pool fails the Auth stack's update, so on a new deployment the setting comes after the first deploy. Anything but a list of distinct names without white space is refused (an empty list too). Context or `deploy.config.json` (`devAppClientIdentityProviders`/`prodAppClientIdentityProviders` for a named environment); no shell flag. |
 | `enableModelRefresh` | `false` | Adds scheduled probe, collapse guard, target refresh, and SNS diff. Consumer `.env`: `ENABLE_MODEL_REFRESH=true`. |
 | `modelRefreshRateHours` | `24` | Refresher cadence when enabled. |
@@ -121,12 +122,19 @@ Provenance differs for a custom registry. See the
   task storage.
 - Redis TLS and the Redis WebSocket manager share Socket.IO state across tasks.
 - Cognito group claims drive Open WebUI role/group synchronization.
-- The gateway validates the user's JWT; its execution role invokes Mantle.
+- The gateway validates the user's JWT and, with `gatewayGroupCheck` on,
+  refuses a token whose `cognito:groups` holds none of `OAUTH_ALLOWED_ROLES`
+  (with metering, also the canaries' group `metering-canary`); its execution
+  role invokes Mantle.
 - Every app client the gateway trusts is one only the deployment can sign in
   through: the application client needs its secret, and the metering canary
   client offers only `ADMIN_USER_PASSWORD_AUTH` (an IAM-authorized call) with
   Managed Login off. `test/sign-in-surface.test.ts` holds this on the
   synthesized templates.
+- The two canary functions' roles hold `cognito-idp:AdminAddUserToGroup` on
+  the pool, to put their own user in `metering-canary` at each run. Cognito
+  has no narrower resource: the roles can put any user of the pool in any
+  group.
 - Metering wiring is conditional. With `metering=off`, no Metering stack or
   metering runtime assets/environment are synthesized.
 

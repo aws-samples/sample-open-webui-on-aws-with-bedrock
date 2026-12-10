@@ -46,7 +46,10 @@ system topology.
    database. The official Open WebUI startup script still runs unchanged.
 4. A native connection or the Claude pipe sends the user's access token to the
    AgentCore inference endpoint. The gateway's `CUSTOM_JWT` authorizer trusts
-   the deployment's Cognito discovery metadata and allowed app client.
+   the deployment's Cognito discovery metadata and allowed app client and,
+   with the group check on (the default, `gatewayGroupCheck`), accepts only a
+   token whose `cognito:groups` holds one of the application's role groups
+   (`OAUTH_ALLOWED_ROLES`); any other is answered 403 `insufficient_scope`.
 5. The gateway execution role signs the outbound Mantle request. This role—not
    a Cognito user IAM principal—is the AWS caller at that boundary.
 6. The Claude pipe performs one material exception: its model-discovery hook has
@@ -369,7 +372,12 @@ contract—including what ENFORCE refuses and what OBSERVE forwards—is owned b
   discovery-error pseudo-model if its catalog request fails.
 - The checked-in snapshot is region/account specific; GatewayStack does not
   reject a different deployment region automatically.
-- `SIGV4_FALLBACK` trades away per-user attribution and bypasses the gateway.
+- `SIGV4_FALLBACK` trades away per-user attribution and bypasses the gateway,
+  its group check included.
+- The gateway's group check reads the token, not the application's role: an
+  account with a role in the application and no permitted Cognito group gets
+  no model
+  ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#4-review-registration-and-groups)).
 - AgentCore Policy, Guardrails, and custom per-model authorization are not part
   of the deployed default.
 - `bedrock-mantle:*` remains broad on the gateway execution role because the

@@ -1040,6 +1040,20 @@ and the block canary sets `used_usd` back to its pinned value, so an edit to a
 canary user's policy or counter through the admin API lasts until that
 canary's next run (the capture canary's counter is not written by its canary).
 
+Each canary signs in as a user of the pool that it makes itself
+(`metering-block-canary@example.invalid`,
+`metering-capture-canary@example.invalid`). At every run it also puts that
+user in the Cognito group `metering-canary`, which the Gateway stack makes
+with the canary app client. The gateway's group check lets that group through
+([deployment guide](AWS_DEPLOYMENT_GUIDE.md#4-review-registration-and-groups));
+it is not one of the application's role groups and not a cost-center group of
+`config/metering-groups.json`, so the canary users have no role in the
+application and attribute to `unassigned`. Do not take the users out of the
+group or delete it: each canary's next run puts its user back, and
+without the group the run fails before it signs in. The canary functions'
+roles hold `cognito-idp:AdminAddUserToGroup` on the pool for this; Cognito has
+no narrower resource for it than the pool.
+
 Each canary has two alarms. `…-block-canary` and `…-capture-canary` fire on a
 reported failure, which includes a run that ended in an error before its
 verdict (Lambda retries such a run, and each failed attempt reports, so an

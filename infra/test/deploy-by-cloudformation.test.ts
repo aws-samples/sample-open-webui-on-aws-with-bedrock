@@ -226,6 +226,10 @@ describe('the config file: each deployment has its own image, address and settin
   const BOTH = {
     openWebuiImage: PLACEHOLDER_IMAGE, appHost: 'default.example.net', appEnv: { WEBUI_NAME: 'Default Chat' },
     devOpenWebuiImage: DEV_IMAGE, devAppHost: 'dev.example.net', devAppEnv: { WEBUI_NAME: 'Dev Chat', DEFAULT_USER_ROLE: 'user' },
+    // A deployment that gives new accounts the role `user` has the gateway's
+    // group check off: with it on that role stops the synthesis
+    // (lib/gateway-settings.ts, test/sign-in-surface.test.ts).
+    devGatewayGroupCheck: 'off',
   };
   const read = (s: Synthesis, prefix: string) => {
     expect(s.output).toContain('Successfully synthesized');

@@ -13,6 +13,7 @@ import { ComputeStack } from '../lib/compute-stack';
 import { MeteringStack } from '../lib/metering-stack';
 import { absent, checkedDataSettings } from '../lib/data-settings';
 import { checkedNetworkSettings } from '../lib/network-settings';
+import { checkDefaultUserRole, checkedGatewaySettings, permittedGroups } from '../lib/gateway-settings';
 import { checkedAppClientIdentityProviders } from '../lib/app-client-settings';
 import { NotifyAlarms, alarmTopicArn, checkedAlarmNotification } from '../lib/alarm-notification';
 import { EnvironmentConfig, getDevConfig, getProdConfig } from '../lib/environment-config';
@@ -218,12 +219,21 @@ const authStack = new AuthStack(app, `${prefix}Auth`, {
 
 // Gateway Stack — AgentCore inference gateway fronting bedrock-mantle, trusting
 // the Auth stack's Cognito pool for per-user (system_oauth) model access.
+//
+// `gatewayGroupCheck` (lib/gateway-settings.ts), this deployment's own and
+// read like the data layer's settings: on unless it says `off`. On, the
+// gateway refuses a token in none of the application's groups, and a
+// DEFAULT_USER_ROLE that would open the application to such an account is
+// refused here.
+const gatewaySettings = checkedGatewaySettings({ gatewayGroupCheck: getDataSetting('gatewayGroupCheck') });
+checkDefaultUserRole(getAppEnv(), gatewaySettings);
 const gatewayStack = new GatewayStack(app, `${prefix}Gateway`, {
   env,
   userPool: authStack.userPool,
   userPoolClient: authStack.userPoolClient,
   environmentPrefix: envConfig?.environment,
   metering: meteringEnabled,
+  permittedGroups: gatewaySettings.groupCheck ? permittedGroups(meteringEnabled) : undefined,
 });
 gatewayStack.addDependency(authStack);
 if (!effectiveAppUrl) {

@@ -321,6 +321,44 @@ describe('deploy.sh ends at cdk deploy', () => {
     expect(deploys(wrong)).toHaveLength(0);
   });
 
+  test('the gateway\'s group check is named only by a run that sets it: --no-gateway-group-check or GATEWAY_GROUP_CHECK', () => {
+    const base = { config: { appHost: HOST, openWebuiImage: DIGEST } };
+    // Not named: the stacks' default (on), or what infra/deploy.config.json says.
+    const unset = run(base);
+    expect(unset.status).toBe(0);
+    expect(deploys(unset)).toHaveLength(1);
+    expect(deploys(unset)[0]).not.toContain('gatewayGroupCheck');
+    expect(unset.out).not.toMatch(/Redeploy.*--no-gateway-group-check/);
+
+    const flag = run({ ...base, args: ['--no-gateway-group-check'] });
+    expect(flag.status).toBe(0);
+    expect(deploys(flag)[0]).toContain('-c gatewayGroupCheck=off');
+    // The redeploy command it prints keeps the check off.
+    expect(flag.out).toMatch(/Redeploy.*--no-gateway-group-check/);
+
+    const env = run({ ...base, env: 'GATEWAY_GROUP_CHECK=off\n' });
+    expect(env.status).toBe(0);
+    expect(deploys(env)[0]).toContain('-c gatewayGroupCheck=off');
+    // A deploy input: not an application setting, and not reported as one left out.
+    expect(env.config.appEnv ?? {}).not.toHaveProperty('GATEWAY_GROUP_CHECK');
+    expect(env.out).not.toMatch(/not passed to the application:.*GATEWAY_GROUP_CHECK/);
+
+    const on = run({ ...base, env: 'GATEWAY_GROUP_CHECK=on\n' });
+    expect(on.status).toBe(0);
+    expect(deploys(on)[0]).toContain('-c gatewayGroupCheck=on');
+
+    // The flag wins over the file.
+    const both = run({ ...base, args: ['--no-gateway-group-check'], env: 'GATEWAY_GROUP_CHECK=on\n' });
+    expect(both.status).toBe(0);
+    expect(deploys(both)[0]).toContain('-c gatewayGroupCheck=off');
+    expect(deploys(both)[0]).not.toContain('gatewayGroupCheck=on');
+
+    const wrong = run({ ...base, env: 'GATEWAY_GROUP_CHECK=no\n' });
+    expect(wrong.status).not.toBe(0);
+    expect(wrong.out).toContain("GATEWAY_GROUP_CHECK must be 'on' or 'off' (got 'no')");
+    expect(deploys(wrong)).toHaveLength(0);
+  });
+
   test('--environment dev deploys the Dev stacks and keeps their address apart', () => {
     const r = run({
       args: ['--environment', 'dev'],

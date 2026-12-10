@@ -53,6 +53,7 @@ METERING_MODE=enforce
 METERING_GSI_PHASE=""
 SELF_SIGNUP=off
 WAF=off
+GATEWAY_GROUP_CHECK=""
 SKIP_CDK_BOOTSTRAP=false
 FORCE_CDK_BOOTSTRAP=false
 ENVIRONMENT=""
@@ -106,6 +107,10 @@ Options:
                         an administrator creates each account)
   --waf                Put an AWS WAF web ACL on the application's distribution
                         (default: off; a monthly charge, see README.md)
+  --no-gateway-group-check
+                        Take the group check off the gateway (default: on, the
+                        gateway refuses a token in none of the application's
+                        groups; docs/AWS_DEPLOYMENT_GUIDE.md)
   --yes                Skip confirmation prompts
   --help               Show this help
 
@@ -154,6 +159,7 @@ while [[ $# -gt 0 ]]; do
     --metering-gsi-phase) METERING_GSI_PHASE="$2"; CLI_SET+=" METERING_GSI_PHASE"; shift 2;;
     --self-signup)   SELF_SIGNUP=on; CLI_SET+=" SELF_SIGNUP"; shift;;
     --waf)           WAF=on; CLI_SET+=" WAF"; shift;;
+    --no-gateway-group-check) GATEWAY_GROUP_CHECK=off; CLI_SET+=" GATEWAY_GROUP_CHECK"; shift;;
     --yes)           SKIP_CONFIRM=true; shift;;
     --help)          usage 0;;
     *) err "Unknown option: $1"; usage 1;;
@@ -206,6 +212,7 @@ METERING_MODE="${METERING_MODE:-enforce}"
 METERING_GSI_PHASE="${METERING_GSI_PHASE:-}"
 SELF_SIGNUP="${SELF_SIGNUP:-off}"
 WAF="${WAF:-off}"
+GATEWAY_GROUP_CHECK="${GATEWAY_GROUP_CHECK:-}"
 
 case "$ENVIRONMENT" in
   "")   STACK_PREFIX="OpenWebUI-";;
@@ -246,6 +253,10 @@ if [[ "$SELF_SIGNUP" != "on" && "$SELF_SIGNUP" != "off" ]]; then
 fi
 if [[ "$WAF" != "on" && "$WAF" != "off" ]]; then
   err "WAF must be 'on' or 'off' (got '$WAF')."
+  exit 1
+fi
+if [[ -n "$GATEWAY_GROUP_CHECK" && "$GATEWAY_GROUP_CHECK" != "on" && "$GATEWAY_GROUP_CHECK" != "off" ]]; then
+  err "GATEWAY_GROUP_CHECK must be 'on' or 'off' (got '$GATEWAY_GROUP_CHECK')."
   exit 1
 fi
 if [[ "$METERING" != "on" && "$METERING" != "off" ]]; then
@@ -562,6 +573,7 @@ echo -e "  Fargate CPU:    ${BOLD}$FARGATE_CPU${NC}"
 echo -e "  Fargate Memory: ${BOLD}${FARGATE_MEMORY} MiB${NC}"
 echo -e "  Self sign-up:   ${BOLD}$SELF_SIGNUP${NC}"
 echo -e "  Web ACL (WAF):  ${BOLD}$WAF${NC}"
+echo -e "  Group check:    ${BOLD}${GATEWAY_GROUP_CHECK:-on unless infra/deploy.config.json says off}${NC}"
 if [[ "$SKIP_CDK_BOOTSTRAP" == "true" ]]; then BOOTSTRAP_PLAN="never (--skip-bootstrap)"
 elif [[ "$FORCE_CDK_BOOTSTRAP" == "true" ]]; then BOOTSTRAP_PLAN="always (--bootstrap)"
 else BOOTSTRAP_PLAN="when the account needs it"; fi
@@ -840,6 +852,13 @@ SIGNUP_CTX=(-c "selfSignUp=${SELF_SIGNUP}")
 # The web ACL too: a deploy without --waf takes it off the distribution.
 WAF_CTX=(-c "waf=${WAF}")
 
+# The gateway's group check (infra/lib/gateway-settings.ts) is on unless a
+# deployment says off, so it is passed only when this run names it
+# (--no-gateway-group-check, or GATEWAY_GROUP_CHECK in .env): a run that does
+# not leaves the choice to infra/deploy.config.json, and to "on" without one.
+GROUP_CHECK_CTX=()
+[[ -n "$GATEWAY_GROUP_CHECK" ]] && GROUP_CHECK_CTX=(-c "gatewayGroupCheck=${GATEWAY_GROUP_CHECK}")
+
 # Everything below this line is `cdk deploy` and reading the file it writes.
 # The stacks' outputs come from --outputs-file: after a deploy this script
 # makes no call to AWS. (infra/test/deploy-script.test.ts holds it to that.)
@@ -853,6 +872,7 @@ APPROVAL="$([ "$SKIP_CONFIRM" = "true" ] && echo never || echo broadening)"
 run_cdk_deploy() {
   CDK_DEFAULT_ACCOUNT="$ACCOUNT_ID" CDK_DEFAULT_REGION="$AWS_REGION" \
     $CDK deploy --all ${ENVIRONMENT_CTX[@]+"${ENVIRONMENT_CTX[@]}"} "${METERING_CTX[@]}" "${SIGNUP_CTX[@]}" "${WAF_CTX[@]}" \
+    ${GROUP_CHECK_CTX[@]+"${GROUP_CHECK_CTX[@]}"} \
     ${REFRESH_CTX[@]+"${REFRESH_CTX[@]}"} "${IMAGE_CTX[@]}" "${SIZE_CTX[@]}" \
     ${ADDRESS_CTX[@]+"${ADDRESS_CTX[@]}"} ${CDK_PROFILE_ARGS[@]+"${CDK_PROFILE_ARGS[@]}"} \
     --outputs-file "$OUTPUTS_FILE" --require-approval "$APPROVAL"
@@ -918,6 +938,9 @@ if [[ "$SELF_SIGNUP" == "on" ]]; then
 fi
 if [[ "$WAF" == "on" ]]; then
   QUICK_TOPOLOGY+=(--waf)
+fi
+if [[ "$GATEWAY_GROUP_CHECK" == "off" ]]; then
+  QUICK_TOPOLOGY+=(--no-gateway-group-check)
 fi
 # A later run reads the account's bootstrap version by itself; only a run
 # that was told never to bootstrap says so again.

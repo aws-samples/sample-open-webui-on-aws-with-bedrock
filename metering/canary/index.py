@@ -16,7 +16,10 @@ Prior art shows metering and enforcement regress INDEPENDENTLY (LiteLLM
                 watched by the capture-liveness alarm.)
 
 The canary manages its own Cognito user at runtime (AdminGetUser →
-AdminCreateUser + AdminSetUserPassword from a Secrets Manager password) and
+AdminCreateUser + AdminSetUserPassword from a Secrets Manager password), puts
+it in the canaries' group at every run (AdminAddUserToGroup: the gateway's
+group check lets that group through, and it gives no role in the application
+and no cost-center group) and
 discovers the gateway URL from SSM — both written by the gateway stack —
 so no CloudFormation cycle exists between the metering and gateway stacks.
 Canary traffic is tagged source=CANARY and excluded from spend metrics.
@@ -52,6 +55,9 @@ CLIENT_ID = os.environ["CLIENT_ID"]
 PASSWORD_SECRET_ARN = os.environ["PASSWORD_SECRET_ARN"]
 GATEWAY_URL_PARAM = os.environ["GATEWAY_URL_PARAM"]
 USERNAME = os.environ.get("USERNAME", f"metering-{MODE}-canary@example.invalid")
+# The group the gateway's group check lets the canaries through by
+# (infra/lib/gateway-stack.ts makes it, with the canary app client).
+CANARY_GROUP = os.environ.get("CANARY_GROUP", "metering-canary")
 MODEL = os.environ.get("CANARY_MODEL", "qwen.qwen3-32b")
 TARGET_PREFIX = os.environ.get("TARGET_PREFIX", "bedrock/")
 
@@ -82,6 +88,18 @@ def _ensure_user() -> None:
         idp.admin_set_user_password(
             UserPoolId=USER_POOL_ID, Username=USERNAME, Password=_password(), Permanent=True
         )
+
+
+def _ensure_group() -> None:
+    """Put the canary user in the canaries' group, every run.
+
+    The gateway refuses a token that holds none of its permitted groups
+    (403 insufficient_scope), and the canaries' own group is in that list.
+    _ensure_user adds nothing to a user that exists, so this is a step of its
+    own, before the sign-in: the token carries the groups the user is in when
+    it is issued. Adding a user that is already a member changes nothing.
+    """
+    idp.admin_add_user_to_group(UserPoolId=USER_POOL_ID, Username=USERNAME, GroupName=CANARY_GROUP)
 
 
 def _token() -> str:
@@ -270,6 +288,7 @@ def run_capture(sub: str, token: str):
 def handler(event, context):
     try:
         _ensure_user()
+        _ensure_group()
         token = _token()
         sub = _sub(token)
         if MODE == "block":

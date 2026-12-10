@@ -442,6 +442,21 @@ pool accepts only accounts an administrator creates, and Managed Login shows no
 sign-up link. The pool creates `admin`, `user`, `power-users`, and
 `basic-users` groups, and the application permits the configured role groups.
 
+The gateway checks the groups too. Its authorizer refuses a token whose
+`cognito:groups` claim holds none of the application's role groups
+(`OAUTH_ALLOWED_ROLES` in
+[`config/app-settings.json`](../config/app-settings.json): the list the
+application takes a role from), with HTTP 403 and `insufficient_scope`. The
+application's role and the gateway's check are two things. The role is what
+the application keeps in its database; the check reads the groups in the
+token of each model request. So an account that has a role in the application
+and is in no permitted group opens the application, with its chats, files and
+knowledge, and gets no model. The first account of a new deployment is that
+case: the application makes it an administrator whatever its groups, and the
+gateway gives it no model until it is in `admin`. So is an account an
+administrator gives a role inside the application without putting it in a
+group.
+
 To let people register their own account, add `--self-signup` to every full
 deploy (or set `SELF_SIGNUP=on` in `.env`; bare CDK: `-c selfSignUp=on`). A
 deploy without it closes registration again.
@@ -476,7 +491,8 @@ these settings, read in its source at v0.11.3 and v0.13.5 (`config.py`,
   `<user pool ID>_<provider name>`, so outside the permitted groups the
   account is refused at sign-in, not given the default role.
 - **Taken out of every group:** an account that already exists keeps the role
-  it has at its next sign-in.
+  it has at its next sign-in. It keeps the application, not the models: the
+  gateway refuses its token (above).
 
 **Taking access away needs two steps**, because the application checks each
 request against its own session token and the role in its database, and does
@@ -485,16 +501,42 @@ default in Open WebUI (a stored setting like the default role); the sample
 does not set it.
 
 1. In Cognito, disable the user or remove it from the permitted groups. This
-   stops a later sign-in from giving the role back. It does not end a session
-   that is open: that one goes on with the role the account has until its
-   token expires.
+   stops a later sign-in from giving the role back, and by itself it ends the
+   account's model access within 60 minutes: the life of the app client's
+   access token, which is Cognito's default (the sample sets none). A token
+   the session already holds passes the gateway until it expires. After a
+   removal the refreshed token carries no permitted group and the gateway
+   refuses it; a disabled user's refresh is refused by Cognito. Put back in a
+   permitted group, the account gets its models back at the next refresh,
+   with no new sign-in. Step 1 does not end the application session that is open:
+   chats, files and knowledge stay reachable, with the role the account has,
+   until the session's token expires.
 2. In the application, set the account's role to `pending` or delete the
    account. This ends its access at once, open sessions included. Alone it
    does not last: while the account is in a permitted group, its next sign-in
    sets the role from the groups again.
 
-Verify that behaviour on the Open WebUI version you run, and decide whether
-open registration is acceptable before exposing the URL.
+Verify that behaviour on the Open WebUI version you run, the refresh of step
+1 included (it was measured at Cognito's API, not where Open WebUI
+refreshes), and decide whether open registration is acceptable before
+exposing the URL.
+
+The gateway's check is the deployment setting `gatewayGroupCheck`, on by
+default. `./deploy.sh --no-gateway-group-check` (or `GATEWAY_GROUP_CHECK=off`
+in `.env`; bare CDK: `-c gatewayGroupCheck=off`; in
+`infra/deploy.config.json` the key `gatewayGroupCheck`, or
+`devGatewayGroupCheck`/`prodGatewayGroupCheck` for a deployment made with
+`--environment`) turns it off. Off gives up what this section says of the
+gateway: every token of the application's app client then gets models
+whatever its groups, step 1 ends no model access before step 2, and the
+group line is held by the application's role alone. With the check on, a
+`DEFAULT_USER_ROLE` of `user` or `admin` stops the deploy: new accounts would
+open the application in no group and get no model. Drop the value, or turn
+the check off. A group name the gateway cannot match (anything outside
+letters, digits and `_ . : / -`) stops it too. The Claude pipe's
+`SIGV4_FALLBACK` valve (off by default) calls Bedrock with the task's role
+and not through the gateway, so it goes round this check as it goes round
+the gateway's other controls.
 
 The first administrator is made by the operator, not by registering first:
 create the operator's account and add it to `admin` before its first
@@ -741,7 +783,10 @@ aws cognito-idp admin-add-user-to-group \
 ```
 
 Sign out and back in after changing groups so the new access token carries the
-claim.
+claim. Until the operator is in `admin`, the account can be an administrator
+in the application (the first account is) and still get no model: the gateway
+answers a token in no permitted group with 403 `insufficient_scope`
+([Review registration and groups](#4-review-registration-and-groups)).
 
 ### 3. Confirm runtime seeding
 
@@ -843,7 +888,12 @@ architecture rather than describing the default as compliant.
 
 - Cognito Managed Login and authorization code flow provide user sessions.
 - AgentCore validates the user's access token; the gateway IAM role invokes
-  Mantle.
+  Mantle. The token must come from this deployment's pool through one of the
+  gateway's app clients and, with the group check on (the default), hold one
+  of the application's role groups in `cognito:groups`: an account in no
+  permitted group is answered 403 `insufficient_scope`
+  ([Review registration and groups](#4-review-registration-and-groups)). With
+  `gatewayGroupCheck=off` the app client alone decides.
 - The gateway and project-provisioning roles currently require broad
   `bedrock-mantle:*` permissions on `*` in this implementation.
 - The Fargate task role has scoped bucket/secret access plus Mantle discovery
@@ -859,6 +909,13 @@ architecture rather than describing the default as compliant.
 - With metering, the canary app client that the gateway also trusts offers only
   the administrative password flow: signing in through it takes
   `cognito-idp:AdminInitiateAuth` on the pool, which the canary functions hold.
+  The canaries' users pass the group check through a group of their own,
+  `metering-canary`, which is no role in the application and no cost-center
+  group. Each canary puts its own user in it, so the canary functions also
+  hold `cognito-idp:AdminAddUserToGroup` on the pool. Cognito authorizes that
+  action on the pool and not on a group: those two roles could put any user
+  of the pool in any of its groups, `admin` included, as they can already set
+  any user's password.
 
 ### Data protection and retention
 
@@ -1063,7 +1120,7 @@ the same way:
 
 ```bash
 ./deploy.sh --profile YOUR_PROFILE --region us-east-1
-# retain --metering, --self-signup, --waf and --environment when the deployment uses them
+# retain --metering, --self-signup, --waf, --no-gateway-group-check and --environment when the deployment uses them
 ```
 
 `cdk deploy` registers the new task definition and rolls the service. There is
@@ -1209,11 +1266,23 @@ refreshed. Do not depend on account creation order.
 
 ### No models appear
 
-1. Check the seeder output in `/ecs/open-webui` logs.
-2. Confirm `gw`, `gwr`, and the global Claude pipe are present.
-3. Confirm the capability snapshot matches the target region/account.
-4. Check gateway interceptor logs for model-list flavor/path handling.
-5. For Claude, check direct catalog discovery, task-role permissions, and
+1. For one account and not the others: check its Cognito groups. The gateway
+   answers a token in no permitted group with HTTP 403, `insufficient_scope`
+   in the body and in `WWW-Authenticate`
+   (`Bearer error="insufficient_scope", error_description="Authorization denied"`),
+   so the two gateway connections list nothing. The Claude models can still
+   be listed, because the pipe reads the catalog with the task role, and each
+   request to one fails with the same 403. The account can be an
+   administrator in the application and still be that case
+   ([Review registration and groups](#4-review-registration-and-groups)). Add
+   it to a permitted group; its models come back when its access token is
+   refreshed, 60 minutes at most, or at a new sign-in (verify the refresh on
+   the Open WebUI version you run, as that section says).
+2. Check the seeder output in `/ecs/open-webui` logs.
+3. Confirm `gw`, `gwr`, and the global Claude pipe are present.
+4. Confirm the capability snapshot matches the target region/account.
+5. Check gateway interceptor logs for model-list flavor/path handling.
+6. For Claude, check direct catalog discovery, task-role permissions, and
    regional `anthropic.*` availability.
 
 ### A listed model fails
@@ -1222,6 +1291,11 @@ A snapshot can be stale or a model can be unavailable/account-gated despite
 listing. Run the probe with deployment credentials, capture the exact service
 response, and update/redeploy the snapshot or refresh the target. Do not solve
 it by advertising every catalog model in every lane.
+
+A 403 with `insufficient_scope` is not the model: the gateway refused the
+caller, whose token holds none of the permitted groups. An account taken out
+of its groups while a session is open is that case from its next token
+refresh on (see "No models appear", point 1).
 
 ### Claude asks for SSO
 

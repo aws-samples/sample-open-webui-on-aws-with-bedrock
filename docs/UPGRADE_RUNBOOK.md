@@ -189,6 +189,11 @@ it the deploy closes registration
 The same holds for `--waf` (`WAF=on`): a deploy without it takes the web
 ACL off the distribution and deletes it
 ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#web-acl-aws-waf)).
+The gateway's group check goes the other way: it is on unless a deploy says
+off, so the first deploy of a release that has it puts it on a deployment
+that never had it. Read
+[The gateway's group check reaches an existing deployment](#the-gateways-group-check-reaches-an-existing-deployment)
+before that deploy.
 
 If scheduled capability refresh is enabled, retain
 `ENABLE_MODEL_REFRESH=true` in `.env`. Omitting `--metering` de-wires capture
@@ -229,7 +234,7 @@ command/feature flags.
 ```bash
 OPEN_WEBUI_IMAGE=ghcr.io/open-webui/open-webui@sha256:PREVIOUS_DIGEST
 ./deploy.sh --profile YOUR_PROFILE --region us-east-1
-# include --metering, --self-signup and --waf when applicable
+# include --metering, --self-signup, --waf and --no-gateway-group-check when applicable
 ```
 
 Then repeat the validation checklist. If the prior application cannot use the
@@ -289,6 +294,95 @@ the stack's name.
   point makes no target. The
   [gateway guide](GATEWAY_INTEGRATION_GUIDE.md#when-the-hand-over-update-fails)
   has both reason texts.
+
+## The gateway's group check reaches an existing deployment
+
+From the release that has the setting `gatewayGroupCheck`, the gateway
+refuses a token whose `cognito:groups` holds none of the application's role
+groups (`admin`, `webui-admins`, `admins`, `user`, `power-users`,
+`basic-users`), with 403 `insufficient_scope`
+([deployment guide](AWS_DEPLOYMENT_GUIDE.md#4-review-registration-and-groups)).
+The setting is on by default, so an existing deployment gets the rule at its
+next deploy: the Gateway stack's update changes the gateway's authorizer in
+place, and from then on an account that has a role in the application and is
+in no permitted group opens the application and gets no model. The first
+account of the deployment is such an account if nobody put it in `admin`.
+
+**Before that deploy, find the accounts that use models and are in no
+permitted group.**
+
+- With metering on, the interceptor's log has each caller's groups: every
+  inference request it lets through or holds to its budget writes one line
+  with `sub` and `groups` (a model listing writes none, and the line of a
+  request refused before the budget has no `groups`). In CloudWatch
+  Logs Insights, on the log group
+  `/aws/lambda/open-webui-gw-metering-interceptor`
+  (`/aws/lambda/dev-open-webui-gw-metering-interceptor`, `…/prod-…` for a
+  deployment made with `--environment`), over as long as the group keeps
+  (30 days):
+
+  ```
+  fields @timestamp, @message
+  | filter @message like /"decision"/ and @message like /"groups"/
+  | parse @message /"sub": "(?<caller>[^"]+)"/
+  | parse @message /"groups": \[(?<groups>[^\]]*)\]/
+  | stats count(*) as requests, max(@timestamp) as last_request, latest(groups) as latest_groups by caller
+  | filter latest_groups not like /"(admin|webui-admins|admins|user|power-users|basic-users)"/
+  | sort last_request desc
+  ```
+
+  Each row is a caller whose latest request carried none of the six groups;
+  `caller` is the account's `sub` in the pool
+  (`aws cognito-idp list-users --user-pool-id … --filter 'sub = "…"'` gives
+  the account). The line holds a caller's first five groups, so a row with
+  five groups can be an account whose permitted group is a sixth: check that
+  one in Cognito. A row with an empty `latest_groups` whose requests come
+  once an hour is the block canary; the deploy puts its user in a group of
+  its own (below). The log shows who called while it was kept, not who is
+  allowed to: an account that has not asked for a model in that time is not
+  in it.
+- Without metering nothing logs a caller's groups. Compare the application's
+  user list (Admin Panel → Users: every account whose role is `user` or
+  `admin`) with the members of the permitted groups
+  (`aws cognito-idp list-users-in-group --user-pool-id … --group-name …` for
+  each).
+
+Put each account that should keep its models in a permitted group
+(`aws cognito-idp admin-add-user-to-group`), or deploy with the check off
+(`./deploy.sh --no-gateway-group-check`, `GATEWAY_GROUP_CHECK=off` in `.env`,
+or the key in `infra/deploy.config.json`) and keep it off on every later
+deploy until they are. A `DEFAULT_USER_ROLE` of `user` or `admin` in `.env`
+or `appEnv` stops a deploy that has the check on: drop the value or turn the
+check off.
+
+**With metering, expect the block canary to fail once.** The canaries' users
+pass the check through the group `metering-canary`. The Gateway stack makes
+the group and puts the rule on the gateway; the Metering stack, which
+CloudFormation updates after it, brings the canary code that puts each
+canary's user in the group. A block-canary run that starts between the two
+updates is refused by the gateway (403), reports `BlockCanaryFailure`, and
+the alarm `…-metering-block-canary` goes to `ALARM` for that hour's period.
+The canary runs once an hour, so at most one scheduled run falls between the
+two updates of a deploy that goes through; a refused run reports once and is
+not tried again. If the deploy stops between the two stacks, every hourly run fails
+until the Metering stack is updated. The capture canary does not call the
+gateway and is not affected. The first block-canary run after the Metering
+stack's update reports `BlockCanaryOK`.
+
+The quiet way is two deploys: the first with the check off, which brings the
+group and the canary code and changes nothing on the gateway's authorizer;
+then, after the block canary has run once more (a `BlockCanaryOK` datapoint
+later than that deploy: its user is now in the group), the second with the
+check on.
+
+Rolling back to a release without the setting takes the rule off the gateway
+again; the group `metering-canary` is deleted with it and the earlier canary
+code does not ask for it. The same order gives the rollback a window of its
+own: the Gateway stack deletes the group before the Metering stack brings the
+earlier code back, and a run of either canary between the two cannot join the
+group, fails before it signs in and reports `BlockCanaryFailure` or
+`CaptureCanaryFailure` (Lambda tries a failed run twice more, one and three
+minutes later). The next run after the Metering stack's update reports OK.
 
 ## Capability refresh is a separate change
 

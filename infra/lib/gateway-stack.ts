@@ -15,6 +15,7 @@ import * as path from 'path';
 import { Construct } from 'constructs';
 import { TemporaryDirectoryCode } from './temporary-asset';
 import { vendoredPackagesDir } from './vendored-packages';
+import { METERING_CANARY_GROUP } from './gateway-settings';
 
 export interface GatewayStackProps extends cdk.StackProps {
   userPool: cognito.UserPool;
@@ -30,6 +31,12 @@ export interface GatewayStackProps extends cdk.StackProps {
    * (the default) ⇒ the base capability-filter interceptor, untouched.
    */
   metering?: boolean;
+  /**
+   * The gateway's group check (lib/gateway-settings.ts): the groups of which a
+   * token's `cognito:groups` must hold one. Absent ⇒ no claim rule: the
+   * authorizer checks the issuer and the app client alone.
+   */
+  permittedGroups?: string[];
 }
 
 /** The inference target's name: the prefix of the model ids the gateway lists. */
@@ -44,7 +51,10 @@ const HANDED_OVER = 'handed-over';
  *  - Inbound auth: CUSTOM_JWT trusting this deployment's Cognito user pool, so
  *    every model call carries the *logged-in user's own* OAuth token (Open WebUI
  *    connections use auth_type "system_oauth"). Per-user identity, ready for
- *    Cedar policies and per-user throttling on model traffic.
+ *    Cedar policies and per-user throttling on model traffic. With the group
+ *    check (`permittedGroups`) the authorizer also refuses a token whose
+ *    `cognito:groups` holds none of the application's groups (403
+ *    `insufficient_scope`).
  *  - Outbound auth: the gateway's execution role (GATEWAY_IAM_ROLE) signs
  *    requests to bedrock-mantle. No API keys.
  *  - A REQUEST interceptor Lambda narrows each native /v1/models listing to
@@ -123,6 +133,19 @@ export class GatewayStack extends cdk.Stack {
         authFlows: { adminUserPassword: true },
         disableOAuth: true,
         accessTokenValidity: cdk.Duration.minutes(60),
+      });
+
+      // The canaries' group: what their users pass the gateway's group check
+      // through. A group of its own, in the check's list only: not a role of
+      // the application (OAUTH_ALLOWED_ROLES) and not a cost-center group
+      // (config/metering-groups.json), so it gives no access to the
+      // application and no quota. Made with the canary client whether the
+      // check is on or not: the canaries put their users in it at every run
+      // (metering/canary/index.py), so turning the check on finds them there.
+      new cognito.CfnUserPoolGroup(this, 'MeteringCanaryGroup', {
+        userPoolId: props.userPool.userPoolId,
+        groupName: METERING_CANARY_GROUP,
+        description: 'Metering canary users: passes the gateway\'s group check, gives no role in the application.',
       });
 
       // Bedrock (mantle) Projects per cost-center group — the attribution
@@ -308,6 +331,19 @@ export class GatewayStack extends cdk.Stack {
             AllowedClients: this.canaryClient
               ? [props.userPoolClient.userPoolClientId, this.canaryClient.userPoolClientId]
               : [props.userPoolClient.userPoolClientId],
+            // The group check: one claim rule, in the shape the service was
+            // measured to take and to enforce. A token whose cognito:groups
+            // holds none of the list is refused with 403 insufficient_scope.
+            ...(props.permittedGroups ? {
+              CustomClaims: [{
+                InboundTokenClaimName: 'cognito:groups',
+                InboundTokenClaimValueType: 'STRING_ARRAY',
+                AuthorizingClaimMatchValue: {
+                  ClaimMatchOperator: 'CONTAINS_ANY',
+                  ClaimMatchValue: { MatchValueStringList: props.permittedGroups },
+                },
+              }],
+            } : {}),
           },
         },
         InterceptorConfigurations: [
