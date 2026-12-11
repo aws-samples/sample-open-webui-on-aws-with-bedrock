@@ -186,6 +186,64 @@ administrator can add; and `langsmith` before 0.16.11, when LangSmith tracing
 is switched on, which no setting of this sample does. Until a fixed release is
 in the image, add no Milvus or Qdrant knowledge connection.
 
+Whichever release you name, a PDF that a person uploads is read inside the
+application task, by the `pypdf` library, as long as no content extraction
+engine is set. None is set when the sample deploys. This was read in Open
+WebUI's source at v0.11.3 and v0.14.0 (`routers/files.py`,
+`retrieval/loaders/main.py`), for the standard image, and nothing here was
+run. (At v0.14.0 a `-slim` image with no engine set does not parse a PDF:
+the upload is accepted, and the file is stored as failed, with a message
+that the file type needs an external document extractor. v0.11.3 has no such
+branch in `retrieval/loaders/main.py`.) The release of the library is the
+one the image pins in `backend/requirements.txt`:
+
+| Open WebUI | `pypdf` | Advisories api.osv.dev lists for that release on 2026-12-11 |
+|---|---|---|
+| v0.11.3 | 6.7.5 | 87. None of them was read against Open WebUI's code. |
+| v0.14.0 | 6.21.2 | 7. An uploaded file reaches five: GHSA-42gh-23hr-vphw, GHSA-62m5-6wh8-28x7, GHSA-x3rh-gjgm-fmqc, GHSA-5849-834g-hvw5 and GHSA-cggf-277g-3q54. The other two need what Open WebUI's loader does not do: GHSA-4vqv-7265-gm2w the reader's strict mode, GHSA-mfr5-77xh-9j7h a copy of the file's objects. |
+
+- **What one file costs.** By the text of those five advisories, a crafted
+  PDF keeps the task's CPU busy or fills its memory. A task that runs out of
+  memory is stopped and replaced, and every request it was serving ends with
+  it, whoever sent it. None of the five claims a read or a write of data.
+- **Who can upload.** An account whose role in the application is `user` or
+  `admin`; a `pending` account is refused. As the sample deploys
+  (self-registration off, `DEFAULT_USER_ROLE=pending`), those are the
+  accounts an operator put in a permitted group or gave a role by hand, and
+  the first account of a new deployment
+  ([Review registration and groups](#4-review-registration-and-groups)). With
+  registration open and a default role of `user`, anyone who can register can
+  upload.
+- **The version to look for.** The seven advisories are fixed in `pypdf`
+  6.21.3 (four) and 6.21.4 (three), so look for 6.21.4 or later: the first
+  release that none of them lists. v0.14.0, the newest Open WebUI release on
+  2026-12-11, pins 6.21.2: before you name a later release, read the line in
+  its `backend/requirements.txt`.
+- **Closing it before that.** In Admin Panel → Settings → Documents, an
+  administrator sets Content Extraction Engine and fills in every field that
+  engine needs to reach its service. PDFs then go to that service and not to
+  `pypdf`. Two things to know of the engines, read in
+  `retrieval/loaders/main.py` and `config.py` at both tags:
+  - **Four come with an address already set**, so they take PDFs as soon as
+    they are chosen, and send them to that address until you replace it:
+    Tika (`http://tika:9998`), Docling (`http://docling:5001`), MinerU
+    (`http://localhost:8000`, while `pdf` is in its list of file extensions)
+    and PaddleOCR-vl (`http://localhost:8080`, once its token is set). The
+    sample deploys nothing under the first two names or on port 8000 of the
+    task, and port 8080 there is Open WebUI itself. Nothing falls back to
+    `pypdf`: while the service does not answer as the engine expects, each
+    uploaded PDF is stored as failed.
+  - **The others take a PDF only when their fields are filled in:** External
+    its URL and its API key, Datalab Marker and Mistral OCR the API key,
+    Document Intelligence the endpoint. With one of these missing, a PDF
+    goes to `pypdf` as before and nothing says so.
+
+  The sample deploys no such service: it is one you run or trust, it
+  receives the content of the files, and the task needs a network path to
+  it. The choice is stored in the application's database; the task's
+  environment cannot make it (`CONTENT_EXTRACTION_ENGINE` is not a name
+  `appEnv` takes).
+
 ### 3. Decide optional features
 
 - **Consumption governance:** add `--metering` to every deploy that should
@@ -536,7 +594,11 @@ group.
 
 To let people register their own account, add `--self-signup` to every full
 deploy (or set `SELF_SIGNUP=on` in `.env`; bare CDK: `-c selfSignUp=on`). A
-deploy without it closes registration again.
+deploy without it closes registration again. An account with the role `user`
+or `admin` can upload a PDF, which the task parses itself
+([Select the upstream image behavior](#2-select-the-upstream-image-behavior)).
+With the default role `pending` a registered account cannot; with a default
+role of `user`, everyone who registers can.
 
 The Compute stack sets `DEFAULT_USER_ROLE=pending` in the task definition
 (`operatorDefaults` in [`config/app-settings.json`](../config/app-settings.json))
