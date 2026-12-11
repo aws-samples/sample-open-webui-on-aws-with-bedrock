@@ -605,12 +605,13 @@ export class MeteringStack extends cdk.Stack {
       resources: ['*'],
     }));
     // Coverage join (D1/D2): read the gateway's live bedrock-mantle catalog
-    // (SigV4 GET). bedrock-mantle is its own IAM service prefix — reuse the
-    // exact action the gateway refresher/execution role uses (bedrock-mantle:*;
-    // no read-only/resource-scoped action exists for the mantle HTTP API).
+    // (SigV4 GET). bedrock-mantle is its own IAM service prefix; the model
+    // list is its ListModels action, authorized on the project the request
+    // runs in (Service Authorization Reference, read 2026-12-11). The role
+    // lists and does nothing else there: no inference, no project call.
     pricingRefresherFn.addToRolePolicy(new iam.PolicyStatement({
-      actions: ['bedrock-mantle:*'],
-      resources: ['*'],
+      actions: ['bedrock-mantle:ListModels'],
+      resources: [`arn:${cdk.Aws.PARTITION}:bedrock-mantle:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:project/*`],
     }));
     // The admin API starts a refresh asynchronously (POST /pricing/refresh
     // answers 202), and the schedule below invokes the same way. Lambda would

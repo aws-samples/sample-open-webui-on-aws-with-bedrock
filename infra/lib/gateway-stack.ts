@@ -79,6 +79,16 @@ export class GatewayStack extends cdk.Stack {
 
     const envPrefix = props.environmentPrefix ? `${props.environmentPrefix}-` : '';
     const mantleRegion = props.mantleRegion ?? cdk.Aws.REGION;
+    // bedrock-mantle is its own IAM service prefix. The Service Authorization
+    // Reference lists its actions ("Actions, resources, and condition keys
+    // for Amazon Bedrock Powered by AWS Mantle", read 2026-12-11), and every
+    // one a role of this stack calls takes the `project` resource type: the
+    // model list and inference are authorized on the project a request runs
+    // in (`project/default` when it names none), a listing of projects on
+    // `project/*`. So each role below is allowed the actions it calls, on
+    // the account's projects in the Region it calls, and no more.
+    const mantleProjects = (region: string) =>
+      `arn:${cdk.Aws.PARTITION}:bedrock-mantle:${region}:${cdk.Aws.ACCOUNT_ID}:project/*`;
     const discoveryUrl =
       `https://cognito-idp.${cdk.Aws.REGION}.amazonaws.com/${props.userPool.userPoolId}/.well-known/openid-configuration`;
 
@@ -163,13 +173,21 @@ export class GatewayStack extends cdk.Stack {
         memorySize: 256,
         logRetention: logs.RetentionDays.ONE_MONTH,
       });
-      // bedrock-mantle is its own IAM service prefix and the projects API's
-      // action vocabulary is not yet documented — scoped Project* names were
-      // rejected (401 access_denied) in deploy-verify, so match the gateway
-      // execution role's precedent (bedrock-mantle:*).
+      // What the provisioner calls: it lists the projects (the listing
+      // returns each project's tags, so ListTagsForResource is evaluated
+      // with ListProjects), creates one with tags (TagResource is evaluated
+      // with CreateProject; the API has no tagging endpoint of its own) and
+      // archives it when the resource is deleted. Leaving out either tag
+      // action refuses the call it goes with (403 access_denied).
       projectsFn.addToRolePolicy(new iam.PolicyStatement({
-        actions: ['bedrock-mantle:*'],
-        resources: ['*'],
+        actions: [
+          'bedrock-mantle:ListProjects',
+          'bedrock-mantle:ListTagsForResource',
+          'bedrock-mantle:CreateProject',
+          'bedrock-mantle:TagResource',
+          'bedrock-mantle:ArchiveProject',
+        ],
+        resources: [mantleProjects(mantleRegion)],
       }));
       const projectsProvider = new cr.Provider(this, 'ProjectsProvider', {
         onEventHandler: projectsFn,
@@ -309,11 +327,16 @@ export class GatewayStack extends cdk.Stack {
         conditions: { StringEquals: { 'aws:SourceAccount': cdk.Aws.ACCOUNT_ID } },
       }),
     });
-    // bedrock-mantle is its own IAM service prefix (CallWithBearerToken etc.);
-    // plain bedrock:* is NOT sufficient for the OpenAI-compatible endpoint.
+    // The target's connector calls bedrock-mantle as this role, in the
+    // gateway's own Region; plain bedrock:* actions do not authorize those
+    // calls. It makes two: the model list (ListModels: when the target takes
+    // its list of models, and for a GET of /models the interceptor passes on)
+    // and inference on every lane (CreateInference). With the metering module
+    // on a request runs in its group's project, so the grant is on the
+    // account's projects and not on `project/default` alone.
     gatewayRole.addToPolicy(new iam.PolicyStatement({
-      actions: ['bedrock-mantle:*'],
-      resources: ['*'],
+      actions: ['bedrock-mantle:ListModels', 'bedrock-mantle:CreateInference'],
+      resources: [mantleProjects(cdk.Aws.REGION)],
     }));
     if (props.metering) {
       // Metering counts a call at the model's standard rate, so with the
@@ -469,10 +492,11 @@ export class GatewayStack extends cdk.Stack {
         logRetention: logs.RetentionDays.ONE_MONTH,
       });
 
-      // Probe bedrock-mantle (its own IAM service prefix).
+      // What the refresher calls: the model list (ListModels) and one small
+      // inference on each lane it probes (CreateInference).
       refresher.addToRolePolicy(new iam.PolicyStatement({
-        actions: ['bedrock-mantle:*'],
-        resources: ['*'],
+        actions: ['bedrock-mantle:ListModels', 'bedrock-mantle:CreateInference'],
+        resources: [mantleProjects(mantleRegion)],
       }));
       if (props.metering) {
         // The row, and only the row: read it (to diff) and write it (to

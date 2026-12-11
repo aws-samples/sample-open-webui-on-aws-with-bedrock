@@ -20,6 +20,10 @@
 //
 //  - The upload bucket refuses every request that is not made over TLS.
 //
+//  - Each role that calls bedrock-mantle is allowed the actions it calls, on
+//    the account's projects, and no statement of any stack allows
+//    `bedrock-mantle:*`.
+//
 // Credential-free, the same way as `npm run synth:offline`.
 
 import { useConsolePlaceholder } from './console-placeholder';
@@ -193,6 +197,91 @@ describe('the task role and the service\'s log group', () => {
         Resource: groupArn,
       }]);
     });
+  });
+});
+
+describe('what each role may do in bedrock-mantle', () => {
+  useConsolePlaceholder();
+
+  const PROJECTS = {
+    'Fn::Join': ['', [
+      'arn:', { Ref: 'AWS::Partition' }, ':bedrock-mantle:', { Ref: 'AWS::Region' }, ':',
+      { Ref: 'AWS::AccountId' }, ':project/*',
+    ]],
+  };
+  const LIST_AND_INFER = ['bedrock-mantle:ListModels', 'bedrock-mantle:CreateInference'];
+  const mantle = (statements: Statement[]) =>
+    statements.filter((s) => s.Effect === 'Allow' && list(s.Action).some((a) => /^bedrock-mantle:/i.test(a)));
+  /** The bedrock-mantle allows of the role of the one function or gateway whose logical id starts with `prefix`. */
+  const allowsOf = (template: Template, type: string, prefix: string): Statement[] => {
+    const found = resourcesOfType(template, type).filter(({ id }) => id.startsWith(prefix));
+    if (found.length !== 1) throw new Error(`expected one ${type} ${prefix}*, found ${found.length}`);
+    const properties = found[0].resource.Properties;
+    return mantle(statementsOf(template, roleIdOf(properties.Role ?? properties.RoleArn)));
+  };
+
+  describe.each(CONFIGURATIONS)('%s', (name, configuration) => {
+    let templates: Record<string, Template>;
+    beforeAll(() => {
+      templates = templatesOf([...OFFLINE_ARGS, ...configuration]);
+    }, TIMEOUT);
+
+    test('the gateway role: the model list and inference', () => {
+      expect(allowsOf(templates['OpenWebUI-Gateway'], 'AWS::BedrockAgentCore::Gateway', '')).toEqual([
+        { Effect: 'Allow', Action: LIST_AND_INFER, Resource: PROJECTS },
+      ]);
+    });
+
+    test('outside the task role, no allow reaches bedrock-mantle through a wildcard, and each is on the projects', () => {
+      const compute = templates['OpenWebUI-Compute'];
+      const taskRole = statementsOf(compute, roleIdOf(taskDefinition(compute).TaskRoleArn));
+      const seen: Statement[] = [];
+      for (const template of Object.values(templates)) {
+        for (const type of ['AWS::IAM::Policy', 'AWS::IAM::ManagedPolicy']) {
+          for (const { resource } of resourcesOfType(template, type)) seen.push(...resource.Properties.PolicyDocument.Statement);
+        }
+        for (const { resource } of resourcesOfType(template, 'AWS::IAM::Role')) {
+          for (const inline of resource.Properties.Policies ?? []) seen.push(...inline.PolicyDocument.Statement);
+        }
+      }
+      // A pattern with a wildcard that covers an action of the service: `bedrock-mantle:*`, `*`, `bedrock-mantle:Create*`.
+      const reached = ['ListModels', 'CreateInference', 'CreateProject', 'ArchiveProject', 'TagResource', 'GetProject']
+        .map((a) => `bedrock-mantle:${a}`);
+      const byWildcard = (statements: Statement[]) => statements.filter((s) => s.Effect === 'Allow' && (
+        s.NotAction !== undefined
+        || list(s.Action).some((pattern) => /[*?]/.test(pattern) && reached.some((a) => covers(pattern, a)))
+      ));
+      expect(byWildcard(taskRole)).toHaveLength(1);
+      expect(byWildcard(seen)).toEqual(byWildcard(taskRole));
+      expect(mantle(seen).length).toBeGreaterThan(1);
+      const notOnProjects = mantle(seen).filter((s) => JSON.stringify(s.Resource) !== JSON.stringify(PROJECTS));
+      expect(notOnProjects).toEqual(mantle(taskRole));
+    });
+
+    if (name !== 'metering off') {
+      test('the projects provisioner: list, create with tags, archive', () => {
+        expect(allowsOf(templates['OpenWebUI-Gateway'], 'AWS::Lambda::Function', 'ProjectsProvisioner')).toEqual([{
+          Effect: 'Allow',
+          Action: [
+            'bedrock-mantle:ListProjects', 'bedrock-mantle:ListTagsForResource', 'bedrock-mantle:CreateProject',
+            'bedrock-mantle:TagResource', 'bedrock-mantle:ArchiveProject',
+          ],
+          Resource: PROJECTS,
+        }]);
+      });
+
+      test('the model refresher: the model list and inference', () => {
+        expect(allowsOf(templates['OpenWebUI-Gateway'], 'AWS::Lambda::Function', 'ModelRefresher')).toEqual([
+          { Effect: 'Allow', Action: LIST_AND_INFER, Resource: PROJECTS },
+        ]);
+      });
+
+      test('the pricing refresher: the model list alone', () => {
+        expect(allowsOf(templates['OpenWebUI-Metering'], 'AWS::Lambda::Function', 'PricingRefresherFn')).toEqual([
+          { Effect: 'Allow', Action: 'bedrock-mantle:ListModels', Resource: PROJECTS },
+        ]);
+      });
+    }
   });
 });
 

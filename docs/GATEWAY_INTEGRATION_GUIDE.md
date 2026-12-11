@@ -316,9 +316,17 @@ contract—including what ENFORCE refuses and what OBSERVE forwards—is owned b
   ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#4-review-registration-and-groups)).
 - AgentCore Policy, Guardrails, and custom per-model authorization are not part
   of the deployed default.
-- `bedrock-mantle:*` remains broad on the gateway execution role because the
-  connector's service authorization surface does not offer narrower resources
-  in this implementation. With the metering module on, the role also denies
+- The gateway execution role is allowed two `bedrock-mantle` actions, the
+  model list (`ListModels`) and inference (`CreateInference`), on the
+  account's Mantle projects in the gateway's Region
+  (`arn:<partition>:bedrock-mantle:<region>:<account>:project/*`), and no
+  other. A request runs in the project it names, or in `default`. The
+  resource of both actions is the project; holding the role to named models
+  would be a condition on `bedrock-mantle:Model`, which this sample does not
+  set and has not tested. A request the
+  connector would send on as any other Mantle action is refused with 403
+  `access_denied`. With the metering
+  module on, the role also denies
   inference that names a service tier other than standard
   ([METERING.md](METERING.md#the-service-tier-a-request-is-forwarded-at)).
 - Availability of AgentCore, Mantle APIs, and individual models changes. Verify

@@ -983,10 +983,30 @@ architecture rather than describing the default as compliant.
   permitted group is answered 403 `insufficient_scope`
   ([Review registration and groups](#4-review-registration-and-groups)). With
   `gatewayGroupCheck=off` the app client alone decides.
-- The gateway and project-provisioning roles currently require broad
-  `bedrock-mantle:*` permissions on `*` in this implementation. With the
-  metering module on, the gateway role also denies inference that names a
-  service tier other than standard ([METERING.md](METERING.md#the-service-tier-a-request-is-forwarded-at)).
+- These four roles are each allowed the `bedrock-mantle` actions they
+  call, on the account's Mantle projects in the Region they call
+  (`arn:<partition>:bedrock-mantle:<region>:<account>:project/*`), and none
+  holds `bedrock-mantle:*` (the Fargate task role's Mantle permissions are
+  the next item but one):
+
+  | Role | Actions |
+  |---|---|
+  | Gateway execution role | `ListModels`, `CreateInference` |
+  | Model refresher (`enableModelRefresh=true`) | `ListModels`, `CreateInference` |
+  | Pricing refresher (metering module) | `ListModels` |
+  | Projects provisioner (metering module) | `ListProjects`, `ListTagsForResource`, `CreateProject`, `TagResource`, `ArchiveProject` |
+
+  The two tag actions belong to the provisioner's own calls: Mantle evaluates
+  `ListTagsForResource` when projects are listed and `TagResource` when one
+  is created with tags. A deployment made before this change held
+  `bedrock-mantle:*` on `*` in these four roles; an update narrows them in
+  place. If you have added a Mantle call to one of these functions, add its
+  action to the role's statement in `infra/lib/gateway-stack.ts` or
+  `infra/lib/metering-stack.ts`: a call the role is not allowed is refused
+  at run time (403 `access_denied`, naming the action), not at deployment.
+- With the metering module on, the gateway role also denies inference that
+  names a service tier other than standard
+  ([METERING.md](METERING.md#the-service-tier-a-request-is-forwarded-at)).
 - The Fargate task role has scoped bucket/secret access plus Mantle discovery
   permissions. It holds no CloudWatch Logs action: the container's output is
   written to the application's log group by the execution role (next item),

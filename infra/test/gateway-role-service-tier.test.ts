@@ -77,7 +77,16 @@ describe('the service tier the gateway role may ask for', () => {
     const allows = (t: Template) => gatewayRoleStatements(t).filter((s) => s.Effect === 'Allow');
     const model = (t: Template) => allows(t).filter((s) => ![s.Action].flat().some((a) => a.startsWith('lambda:')));
     expect(model(on)).toEqual(model(off));
-    expect(model(off)).toEqual([{ Action: 'bedrock-mantle:*', Effect: 'Allow', Resource: '*' }]);
+    expect(model(off)).toEqual([{
+      Action: ['bedrock-mantle:ListModels', 'bedrock-mantle:CreateInference'],
+      Effect: 'Allow',
+      Resource: {
+        'Fn::Join': ['', [
+          'arn:', { Ref: 'AWS::Partition' }, ':bedrock-mantle:', { Ref: 'AWS::Region' }, ':',
+          { Ref: 'AWS::AccountId' }, ':project/*',
+        ]],
+      },
+    }]);
     for (const t of [on, off]) {
       const invoke = allows(t).filter((s) => [s.Action].flat().some((a) => a.startsWith('lambda:')));
       expect(invoke.flatMap((s) => [s.Action].flat())).toEqual(['lambda:InvokeFunction']);
