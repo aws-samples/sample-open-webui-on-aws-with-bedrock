@@ -216,10 +216,9 @@ export class ComputeStack extends cdk.Stack {
     webuiSecret.grantRead(taskRole);
     // The task role reads no client secret: ECS injects OAUTH_CLIENT_SECRET
     // with the execution role, and nothing in the container fetches it.
-    taskRole.addToPolicy(new iam.PolicyStatement({
-      actions: ['logs:CreateLogGroup', 'logs:CreateLogStream', 'logs:PutLogEvents'],
-      resources: ['*'],
-    }));
+    // It holds no CloudWatch Logs action either: the container's output
+    // reaches the log group through the awslogs driver, which writes with the
+    // execution role, and nothing in the container calls CloudWatch Logs.
 
     // =====================
     // Task Definition
@@ -290,11 +289,11 @@ export class ComputeStack extends cdk.Stack {
       // The filter publishes usage events and reads its own soft-warn snapshot.
       taskRole.addToPolicy(new iam.PolicyStatement({
         actions: ['events:PutEvents'],
-        resources: [`arn:aws:events:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:event-bus/${props.metering.busName}`],
+        resources: [`arn:${cdk.Aws.PARTITION}:events:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:event-bus/${props.metering.busName}`],
       }));
       taskRole.addToPolicy(new iam.PolicyStatement({
         actions: ['dynamodb:GetItem'],
-        resources: [`arn:aws:dynamodb:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:table/${props.metering.tableName}`],
+        resources: [`arn:${cdk.Aws.PARTITION}:dynamodb:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:table/${props.metering.tableName}`],
       }));
     }
 

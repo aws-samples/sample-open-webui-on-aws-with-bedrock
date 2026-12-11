@@ -320,6 +320,13 @@ export class DataStack extends cdk.Stack {
     this.uploadBucket = new s3.Bucket(this, 'UploadBucket', {
       encryption: s3.BucketEncryption.S3_MANAGED,
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      // A bucket policy that refuses every request not made over TLS. A
+      // bucket has one policy and this stack creates it: CloudFormation
+      // refuses to create it on a bucket that already has one, the update
+      // rolls back and that policy stays. The policy is not retained as the
+      // bucket is: one left on the bucket by an update that rolled back would
+      // refuse every later deploy the same way.
+      enforceSSL: true,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
       versioned: true,
       lifecycleRules: [

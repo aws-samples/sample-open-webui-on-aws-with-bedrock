@@ -988,7 +988,13 @@ architecture rather than describing the default as compliant.
   metering module on, the gateway role also denies inference that names a
   service tier other than standard ([METERING.md](METERING.md#the-service-tier-a-request-is-forwarded-at)).
 - The Fargate task role has scoped bucket/secret access plus Mantle discovery
-  permissions and log permissions.
+  permissions. It holds no CloudWatch Logs action: the container's output is
+  written to the application's log group by the execution role (next item),
+  and nothing in the container calls CloudWatch Logs. A deployment made
+  before this gets the smaller policy on its next deploy. If you have added
+  something to the container that writes to CloudWatch Logs with the task
+  role, grant that role the actions it needs, on its log group, before you
+  deploy.
 - The Fargate task execution role reads the three secrets the task
   definition names (the app client's, the signing key and the database's)
   and no other, writes the container's log stream, and can pull the GuardDuty security agent from
@@ -1017,6 +1023,18 @@ Aurora, Redis, and S3 use encryption-at-rest settings in the stacks; Redis uses
 TLS. Do not claim all connections are TLS: the documented CloudFront/ALB/task
 hops are HTTP, and this stack does not explicitly add an Aurora SSL mode to the
 application database URL.
+
+The upload bucket has one bucket policy, which the Data stack owns: it
+refuses every request that is not made over TLS and allows nothing. A
+deployment made before this gets the policy on its next deploy, as a new
+resource on the same bucket; the bucket and its objects are untouched. If
+you have put a bucket policy on that bucket yourself, CloudFormation refuses
+to create the stack's (`The bucket policy already exists on bucket ...`), the
+Data stack's update rolls back and your policy stays: before you deploy, move
+its statements into `infra/lib/data-stack.ts`
+(`uploadBucket.addToResourcePolicy`) and delete the policy from the bucket.
+The bucket stays when the Data stack is deleted; its policy does not, so the
+bucket you keep then has none.
 
 The application's distribution writes a CloudFront standard access log to a
 private S3 bucket in the Compute stack (output `EdgeAccessLogBucket`, prefix

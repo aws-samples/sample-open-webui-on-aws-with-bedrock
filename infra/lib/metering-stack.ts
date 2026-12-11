@@ -748,7 +748,7 @@ export class MeteringStack extends cdk.Stack {
     }));
     adminFn.addToRolePolicy(new iam.PolicyStatement({
       actions: ['cloudwatch:DescribeAlarms'],
-      resources: [`arn:aws:cloudwatch:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:alarm:*`],
+      resources: [`arn:${cdk.Aws.PARTITION}:cloudwatch:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:alarm:*`],
     }));
     adminFn.addToRolePolicy(new iam.PolicyStatement({
       actions: ['sns:ListSubscriptionsByTopic', 'sns:Subscribe', 'sns:Unsubscribe'],

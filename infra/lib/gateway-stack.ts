@@ -248,7 +248,7 @@ export class GatewayStack extends cdk.Stack {
       interceptor.addToRolePolicy(new iam.PolicyStatement({
         actions: ['dynamodb:GetItem', 'dynamodb:BatchGetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem'],
         resources: [
-          `arn:aws:dynamodb:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:table/${envPrefix}open-webui-metering`,
+          `arn:${cdk.Aws.PARTITION}:dynamodb:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:table/${envPrefix}open-webui-metering`,
         ],
       }));
       interceptor.addToRolePolicy(new iam.PolicyStatement({
