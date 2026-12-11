@@ -319,6 +319,64 @@ describe('deploy.sh ends at cdk deploy', () => {
     expect(deploys(wrong)).toHaveLength(0);
   });
 
+  test('the service runs unless --stopped or SERVICE_STOPPED=on stops it for that run, and every deploy says which', () => {
+    const base = { config: { appHost: HOST, openWebuiImage: DIGEST } };
+    const off = run(base);
+    expect(off.status).toBe(0);
+    expect(deploys(off)).toHaveLength(1);
+    expect(deploys(off)[0]).toContain('-c serviceStopped=off');
+    expect(off.out).not.toMatch(/stopped/i);
+
+    const flag = run({ ...base, args: ['--stopped'] });
+    expect(flag.status).toBe(0);
+    expect(deploys(flag)[0]).toContain('-c serviceStopped=on');
+    expect(deploys(flag)[0]).not.toContain('serviceStopped=off');
+    // The stop keeps the pinned image.
+    expect(deploys(flag)[0]).toContain(`-c openWebuiImage=${DIGEST}`);
+    expect(flag.config.openWebuiImage).toBe(DIGEST);
+    expect(flag.out).toContain('stopped: deployed with no task (desired count 0)');
+    expect(flag.out).toContain('The service is deployed stopped (desired count 0)');
+    // It is for one run: not kept in the config file, and in no command the script prints.
+    expect(JSON.stringify(flag.config)).not.toMatch(/stopped/i);
+    expect(flag.out).not.toMatch(/Redeploy.*--stopped/);
+    // The next plain deploy in the same directory starts the service again.
+    const next = run({ dir: flag.dir });
+    expect(next.status).toBe(0);
+    expect(deploys(next).at(-1)).toContain('-c serviceStopped=off');
+
+    const env = run({ ...base, env: 'SERVICE_STOPPED=on\n' });
+    expect(env.status).toBe(0);
+    expect(deploys(env)[0]).toContain('-c serviceStopped=on');
+    // A deploy input: not an application setting, and not reported as one left out.
+    expect(env.config.appEnv ?? {}).not.toHaveProperty('SERVICE_STOPPED');
+    expect(env.out).not.toMatch(/not passed to the application:.*SERVICE_STOPPED/);
+
+    const wrong = run({ ...base, env: 'SERVICE_STOPPED=yes\n' });
+    expect(wrong.status).not.toBe(0);
+    expect(wrong.out).toContain("SERVICE_STOPPED must be 'on' or 'off' (got 'yes')");
+    expect(deploys(wrong)).toHaveLength(0);
+  });
+
+  // The stop is the step before the new image: a failed upgrade rolls back to it.
+  test.each([
+    ['--image', { args: ['--stopped', '--image', OTHER_DIGEST] }],
+    ['--image-latest', { args: ['--stopped', '--image-latest'], resolver: RESOLVER_STUB }],
+    ['OPEN_WEBUI_IMAGE in .env', { args: ['--stopped'], env: `OPEN_WEBUI_IMAGE=${OTHER_DIGEST}\n` }],
+  ])('--stopped beside another image (%s) is refused, and the pin stays', (_what, opts) => {
+    const r = run({ ...opts, config: { appHost: HOST, openWebuiImage: DIGEST } });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('keeps the pinned image, and this run names another');
+    expect(deploys(r)).toEqual([]);
+    expect(r.config.openWebuiImage).toBe(DIGEST);
+  });
+
+  test('--stopped with the pinned image named again is the stop', () => {
+    const r = run({ args: ['--stopped', '--image', DIGEST], config: { appHost: HOST, openWebuiImage: DIGEST } });
+    expect(r.status).toBe(0);
+    expect(deploys(r)[0]).toContain('-c serviceStopped=on');
+    expect(deploys(r)[0]).toContain(`-c openWebuiImage=${DIGEST}`);
+  });
+
   test('the gateway\'s group check is named only by a run that sets it: --no-gateway-group-check or GATEWAY_GROUP_CHECK', () => {
     const base = { config: { appHost: HOST, openWebuiImage: DIGEST } };
     // Not named: the stacks' default (on), or what infra/deploy.config.json says.

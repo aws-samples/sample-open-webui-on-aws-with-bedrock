@@ -53,6 +53,7 @@ METERING_MODE=enforce
 METERING_GSI_PHASE=""
 SELF_SIGNUP=off
 WAF=off
+SERVICE_STOPPED=off
 GATEWAY_GROUP_CHECK=""
 SKIP_CDK_BOOTSTRAP=false
 FORCE_CDK_BOOTSTRAP=false
@@ -107,6 +108,11 @@ Options:
                         an administrator creates each account)
   --waf                Put an AWS WAF web ACL on the application's distribution
                         (default: off; a monthly charge, see README.md)
+  --stopped            Deploy the service with no task running (this run only;
+                        the next deploy without it starts the service again).
+                        The first step of a release that forbids mixed
+                        versions: docs/UPGRADE_RUNBOOK.md. It keeps the pinned
+                        image: a run that names another one is refused.
   --no-gateway-group-check
                         Take the group check off the gateway (default: on, the
                         gateway refuses a token in none of the application's
@@ -159,6 +165,7 @@ while [[ $# -gt 0 ]]; do
     --metering-gsi-phase) METERING_GSI_PHASE="$2"; CLI_SET+=" METERING_GSI_PHASE"; shift 2;;
     --self-signup)   SELF_SIGNUP=on; CLI_SET+=" SELF_SIGNUP"; shift;;
     --waf)           WAF=on; CLI_SET+=" WAF"; shift;;
+    --stopped)       SERVICE_STOPPED=on; CLI_SET+=" SERVICE_STOPPED"; shift;;
     --no-gateway-group-check) GATEWAY_GROUP_CHECK=off; CLI_SET+=" GATEWAY_GROUP_CHECK"; shift;;
     --yes)           SKIP_CONFIRM=true; shift;;
     --help)          usage 0;;
@@ -212,6 +219,7 @@ METERING_MODE="${METERING_MODE:-enforce}"
 METERING_GSI_PHASE="${METERING_GSI_PHASE:-}"
 SELF_SIGNUP="${SELF_SIGNUP:-off}"
 WAF="${WAF:-off}"
+SERVICE_STOPPED="${SERVICE_STOPPED:-off}"
 GATEWAY_GROUP_CHECK="${GATEWAY_GROUP_CHECK:-}"
 
 case "$ENVIRONMENT" in
@@ -253,6 +261,10 @@ if [[ "$SELF_SIGNUP" != "on" && "$SELF_SIGNUP" != "off" ]]; then
 fi
 if [[ "$WAF" != "on" && "$WAF" != "off" ]]; then
   err "WAF must be 'on' or 'off' (got '$WAF')."
+  exit 1
+fi
+if [[ "$SERVICE_STOPPED" != "on" && "$SERVICE_STOPPED" != "off" ]]; then
+  err "SERVICE_STOPPED must be 'on' or 'off' (got '$SERVICE_STOPPED')."
   exit 1
 fi
 if [[ -n "$GATEWAY_GROUP_CHECK" && "$GATEWAY_GROUP_CHECK" != "on" && "$GATEWAY_GROUP_CHECK" != "off" ]]; then
@@ -573,6 +585,9 @@ echo -e "  Fargate CPU:    ${BOLD}$FARGATE_CPU${NC}"
 echo -e "  Fargate Memory: ${BOLD}${FARGATE_MEMORY} MiB${NC}"
 echo -e "  Self sign-up:   ${BOLD}$SELF_SIGNUP${NC}"
 echo -e "  Web ACL (WAF):  ${BOLD}$WAF${NC}"
+if [[ "$SERVICE_STOPPED" == "on" ]]; then
+  echo -e "  Service:        ${BOLD}${RED}stopped: deployed with no task (desired count 0)${NC}"
+fi
 echo -e "  Group check:    ${BOLD}${GATEWAY_GROUP_CHECK:-on unless infra/deploy.config.json says off}${NC}"
 if [[ "$SKIP_CDK_BOOTSTRAP" == "true" ]]; then BOOTSTRAP_PLAN="never (--skip-bootstrap)"
 elif [[ "$FORCE_CDK_BOOTSTRAP" == "true" ]]; then BOOTSTRAP_PLAN="always (--bootstrap)"
@@ -773,6 +788,17 @@ if [[ ! "$OWUI_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]]; then
   err "A tag could not be resolved from this machine, or the registry is not ghcr.io: give the digest itself."
   exit 1
 fi
+if [[ "$SERVICE_STOPPED" == "on" && -n "$PINNED_IMAGE" && "$PINNED_IMAGE" != "$OWUI_IMAGE" ]]; then
+  # The stop is the step before the new image, and changes nothing else: an
+  # image that changed with it would be in the template a failed upgrade
+  # rolls back to, and the pin would move before the old tasks have ended.
+  err "--stopped (SERVICE_STOPPED=on) keeps the pinned image, and this run names another:"
+  err "  pinned: $PINNED_IMAGE"
+  err "  named:  $OWUI_IMAGE"
+  err "Run the stop without --image, --image-latest and the OPEN_WEBUI_IMAGE line in $ENV_FILE;"
+  err "then run the upgrade with the image and without --stopped (docs/UPGRADE_RUNBOOK.md)."
+  exit 1
+fi
 if [[ -n "$PINNED_IMAGE" && "$PINNED_IMAGE" != "$OWUI_IMAGE" ]]; then
   warn "Image changes: $PINNED_IMAGE → $OWUI_IMAGE (read docs/UPGRADE_RUNBOOK.md before an upgrade)"
 fi
@@ -852,6 +878,10 @@ SIGNUP_CTX=(-c "selfSignUp=${SELF_SIGNUP}")
 # The web ACL too: a deploy without --waf takes it off the distribution.
 WAF_CTX=(-c "waf=${WAF}")
 
+# Whether the service runs is said by every deploy as well: a deploy without
+# --stopped starts a stopped service again (infra/lib/service-settings.ts).
+STOPPED_CTX=(-c "serviceStopped=${SERVICE_STOPPED}")
+
 # The gateway's group check (infra/lib/gateway-settings.ts) is on unless a
 # deployment says off, so it is passed only when this run names it
 # (--no-gateway-group-check, or GATEWAY_GROUP_CHECK in .env): a run that does
@@ -871,7 +901,7 @@ APPROVAL="$([ "$SKIP_CONFIRM" = "true" ] && echo never || echo broadening)"
 # set -u, so a bare "${REFRESH_CTX[@]}" would abort default deploys on macOS.
 run_cdk_deploy() {
   CDK_DEFAULT_ACCOUNT="$ACCOUNT_ID" CDK_DEFAULT_REGION="$AWS_REGION" \
-    $CDK deploy --all ${ENVIRONMENT_CTX[@]+"${ENVIRONMENT_CTX[@]}"} "${METERING_CTX[@]}" "${SIGNUP_CTX[@]}" "${WAF_CTX[@]}" \
+    $CDK deploy --all ${ENVIRONMENT_CTX[@]+"${ENVIRONMENT_CTX[@]}"} "${METERING_CTX[@]}" "${SIGNUP_CTX[@]}" "${WAF_CTX[@]}" "${STOPPED_CTX[@]}" \
     ${GROUP_CHECK_CTX[@]+"${GROUP_CHECK_CTX[@]}"} \
     ${REFRESH_CTX[@]+"${REFRESH_CTX[@]}"} "${IMAGE_CTX[@]}" "${SIZE_CTX[@]}" \
     ${ADDRESS_CTX[@]+"${ADDRESS_CTX[@]}"} ${CDK_PROFILE_ARGS[@]+"${CDK_PROFILE_ARGS[@]}"} \
@@ -913,6 +943,12 @@ CALLBACK_URL=$(deployed_output "$OUTPUTS_FILE" "${STACK_PREFIX}Auth" "AppCallbac
 if [[ -z "$EFFECTIVE_DOMAIN" && -n "$CF_DOMAIN" && "$APP_HOST" != "$CF_DOMAIN" ]]; then
   warn "The address given to the app client ($APP_HOST) is not this deployment's distribution ($CF_DOMAIN)."
   warn "Sign-in returns to the wrong host. Correct it: ./deploy.sh --app-host $CF_DOMAIN"
+fi
+
+if [[ "$SERVICE_STOPPED" == "on" ]]; then
+  warn "The service is deployed stopped (desired count 0): the address below answers with an error."
+  warn "Read its count and wait for its tasks to end before going on: docs/UPGRADE_RUNBOOK.md,"
+  warn "'A release that forbids mixed versions', step 3. The next deploy without --stopped starts it again."
 fi
 
 echo -e "  ${GREEN}Application URL:${NC}    ${BOLD}$APP_URL${NC}"

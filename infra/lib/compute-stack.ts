@@ -21,6 +21,7 @@ import { IMAGE_BY_DIGEST, checkedAppEnv, operatorDefaultsFor } from './app-setti
 import { appEdge } from './app-edge';
 import { alarmNamePrefix } from './alarm-notification';
 import { guardDutyAgentPullStatements } from './guardduty-agent-pull';
+import { DEFAULT_HEALTH_CHECK_GRACE_SECONDS, deploymentGateMinutes } from './service-settings';
 
 /** The logical id of the Compute stack's AWS::ECS::TaskDefinition (see where it is set). */
 export const TASK_DEFINITION_LOGICAL_ID = 'TaskDefB';
@@ -102,6 +103,18 @@ export interface ComputeStackProps extends cdk.StackProps {
   ecsMinCapacity?: number;
   ecsMaxCapacity?: number;
   enableAutoScaling?: boolean;
+  /**
+   * The service runs no task: desired count 0 and, where it scales, a minimum
+   * of 0 (context `serviceStopped`, one run only; lib/service-settings.ts).
+   * Not given: the counts above.
+   */
+  serviceStopped?: boolean;
+  /**
+   * Seconds after a task starts in which the service ignores the load
+   * balancer's health checks (context or config `healthCheckGraceSeconds`).
+   * The deployment gate's window follows it. Not given: 180.
+   */
+  healthCheckGraceSeconds?: number;
   /** Environment name for resource name prefixing (e.g., "dev", "prod"). Undefined for backward compat. */
   environmentPrefix?: string;
   /** AgentCore inference gateway base URL (…/inference), from the GatewayStack output. */
@@ -141,8 +154,14 @@ export class ComputeStack extends cdk.Stack {
     const cpu = props.cpu ?? 1024;
     const memoryLimitMiB = props.memoryLimitMiB ?? 2048;
     const envPrefix = props.environmentPrefix ? `${props.environmentPrefix}-` : '';
-    const desiredCount = props.ecsDesiredCount ?? 1;
-    const minCapacity = props.ecsMinCapacity ?? 1;
+    // Stopped: no task, and no minimum that Service Auto Scaling could raise
+    // the count back to. The maximum stays: the next deploy without the
+    // switch changes the count and the minimum and nothing else.
+    const serviceStopped = props.serviceStopped ?? false;
+    const desiredCount = serviceStopped ? 0 : (props.ecsDesiredCount ?? 1);
+    const minCapacity = serviceStopped ? 0 : (props.ecsMinCapacity ?? 1);
+    const healthCheckGraceSeconds = props.healthCheckGraceSeconds ?? DEFAULT_HEALTH_CHECK_GRACE_SECONDS;
+    const gateMinutes = deploymentGateMinutes(healthCheckGraceSeconds);
     const maxCapacity = props.ecsMaxCapacity ?? 10;
     const enableAutoScaling = props.enableAutoScaling ?? true;
 
@@ -480,8 +499,12 @@ export class ComputeStack extends cdk.Stack {
       assignPublicIp: false,
       // 180s grace: first task on a new image digest needs time to pull the
       // ~2-3 GB container (cold ECR cache) and warm up the ML models loaded
-      // during container startup before /health can respond reliably.
-      healthCheckGracePeriod: cdk.Duration.seconds(180),
+      // during container startup before /health can respond reliably. A
+      // release whose database migration takes longer sets
+      // `healthCheckGraceSeconds` (docs/UPGRADE_RUNBOOK.md): past the grace
+      // the service stops a task whose target is not healthy yet, in the
+      // middle of the migration.
+      healthCheckGracePeriod: cdk.Duration.seconds(healthCheckGraceSeconds),
       // Automatic rollback to the previous task definition if the new
       // deployment fails to stabilize. Prevents the service from getting
       // stuck after a bad image or bad task definition revision.
@@ -551,6 +574,12 @@ export class ComputeStack extends cdk.Stack {
     // it from period x evaluationPeriods), which is the intended trade: a
     // spurious rollback here is far more expensive than a slow one.
     //
+    // The 15 minutes are for the default grace. A longer grace is asked for
+    // because a migration is expected to take that long, and the registered
+    // target publishes 0 for every minute of it: the window is the larger of
+    // 15 and the grace in minutes plus 5 (lib/service-settings.ts), so the
+    // gate never rolls back a migration the grace allows.
+    //
     // That trade also means this is a deployment gate, not a fast outage page —
     // it has no alarm action. A page wants a short window on a metric that a
     // starting task cannot breach, so give it its own alarm rather than
@@ -563,13 +592,13 @@ export class ComputeStack extends cdk.Stack {
       .createAlarm(this, 'HealthyHostAlarm', {
         alarmName: `${props.environmentPrefix ?? 'owui'}-open-webui-no-healthy-hosts`,
         alarmDescription:
-          'No healthy Open WebUI targets behind the internal ALB for 15 consecutive minutes. '
+          `No healthy Open WebUI targets behind the internal ALB for ${gateMinutes} consecutive minutes. `
           + 'Gates ECS deployments (rollback on alarm). Sized to tolerate a cold start: '
           + 'image pull + first boot + the ELB healthy-threshold ramp.',
         threshold: 1,
         comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
-        evaluationPeriods: 15,
-        datapointsToAlarm: 15,
+        evaluationPeriods: gateMinutes,
+        datapointsToAlarm: gateMinutes,
         // An empty target group publishes no datapoints at all. That is a
         // not-yet-started service, not an outage — treating it as breaching is
         // what broke create.

@@ -1393,7 +1393,7 @@ quiet.
 | `owui-open-webui-database-connections` | The Aurora writer held 80 % or more of an estimate of its connection limit for 15 minutes: 200 connections for each ACU of the maximum capacity (1,280 at 8 ACU, 640 at 4). | Look for tasks that hold connections. A higher maximum capacity raises the limit once the writer has restarted. |
 | `owui-open-webui-cache-memory` | The Redis node used 80 % or more of its memory for 15 minutes. | Move to a larger node type. |
 | `owui-open-webui-cache-cpu` | The Redis node used 45 % or more of its CPU for 15 minutes: 90 % of the one core Redis runs commands on, of the two a `cache.t3.micro` has. | Move to a larger node type. |
-| `owui-open-webui-no-healthy-hosts` | No healthy task behind the load balancer for 15 minutes. | It rolls an ECS deployment back and never notifies ([below](#compute-stack-fails-with-ecs-deployment-alarm-detected)). |
+| `owui-open-webui-no-healthy-hosts` | No healthy task behind the load balancer for 15 minutes (longer where `healthCheckGraceSeconds` is over 600: the grace in minutes plus 5). | It rolls an ECS deployment back and never notifies ([below](#compute-stack-fails-with-ecs-deployment-alarm-detected)). |
 
 With `redisFailover=on` each Redis node has its own pair, named
 `…-cache-memory-node-1`, `…-cache-cpu-node-2` and so on. The thresholds are
