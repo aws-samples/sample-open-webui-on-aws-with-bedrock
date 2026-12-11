@@ -162,6 +162,30 @@ access fails, or the reference is in another registry): give the digest
 itself. A custom registry has different provenance. Read the
 [upgrade runbook](UPGRADE_RUNBOOK.md) before pinning or changing a version.
 
+Whichever release you name, the Compute stack sets `ENABLE_ORJSON=false` in
+the task definition (`setByStack` in
+[`config/app-settings.json`](../config/app-settings.json)): `appEnv` cannot
+change it, and a `.env` line that gives it any value but `false` stops the
+deploy. With that setting on, the `orjson` library parses every request body
+and renders every JSON response. It is off by default at v0.11.3 and on by
+default from v0.12.0, and the release of the library that Open WebUI pins
+(3.11.9, read at v0.11.3, v0.12.0, v0.13.5 and v0.14.0) is in the range of
+four advisories that had no fixed release on 2026-12-11: PYSEC-2026-4403,
+PYSEC-2026-4404, PYSEC-2026-4405 and PYSEC-2026-4406. A deployment made from
+an earlier commit of this sample with an image of v0.12.0 or later runs with
+the setting on: deploy it again from this commit or a later one, with the same
+image.
+
+The setting covers Open WebUI's own JSON code and nothing else. The library is
+still in the image, and other packages there call it by themselves (read in
+the packages that `backend/requirements.txt` brings in at v0.11.3 and v0.14.0,
+not run): `chromadb` and `pymilvus` as the vector store, which the stack fixes
+to pgvector; `pymilvus` and, from 1.20.0 (at v0.14.0), `qdrant-client` behind
+an external knowledge connection to Milvus or Qdrant, which only an
+administrator can add; and `langsmith` before 0.16.11, when LangSmith tracing
+is switched on, which no setting of this sample does. Until a fixed release is
+in the image, add no Milvus or Qdrant knowledge connection.
+
 ### 3. Decide optional features
 
 - **Consumption governance:** add `--metering` to every deploy that should

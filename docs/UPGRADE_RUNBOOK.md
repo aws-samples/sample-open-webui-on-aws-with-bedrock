@@ -77,6 +77,13 @@ Release notes are published at
 <https://github.com/open-webui/open-webui/releases>. Choose an official release
 that you have reviewed rather than asserting that the newest release is safe.
 
+The stack sets `ENABLE_ORJSON=false` for every release, because the `orjson`
+release Open WebUI pins is under four advisories with no fixed release
+([deployment guide](AWS_DEPLOYMENT_GUIDE.md#2-select-the-upstream-image-behavior)).
+In the target's `backend/requirements.txt`, read which `orjson` it pins, and
+whether the release notes name a package the image now uses in its place. The
+setting stays until the pinned release is outside all four ranges.
+
 Preview resolution without changing AWS resources:
 
 ```bash

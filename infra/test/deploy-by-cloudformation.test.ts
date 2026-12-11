@@ -121,6 +121,14 @@ describe('the default deployment, its address given with appHost', () => {
     expect(SETTINGS.operatorSettings).not.toContain('WEBUI_AUTH');
   });
 
+  // On, the orjson library parses each request body and renders each JSON
+  // response; the image's default is on from v0.12.0 (PYSEC-2026-4403 to 4406).
+  test('orjson is off in the task definition, and is no operator setting', () => {
+    expect(appEnvironment(s.templates['OpenWebUI-Compute']).ENABLE_ORJSON).toBe('false');
+    expect(SETTINGS.setByStack.ENABLE_ORJSON).toBe('false');
+    expect(SETTINGS.operatorSettings).not.toContain('ENABLE_ORJSON');
+  });
+
   // deploy.sh reads config/app-settings.json to tell a setting it may pass
   // from one the stack owns. The file is held to the template here, so the
   // script and the stack cannot drift apart.
@@ -306,6 +314,8 @@ describe('appEnv is held to the list of operator settings', () => {
     ['a URL with a key in its query', '{"OPENAI_API_BASE_URLS":"https://proxy.example.com/v1?api_key=example-value"}', 'OPENAI_API_BASE_URLS'],
     // Off, the application signs every visitor in as an administrator.
     ['sign-in switched off', '{"WEBUI_AUTH":"False"}', 'WEBUI_AUTH'],
+    // On, orjson parses every request body (PYSEC-2026-4403 to 4406).
+    ['orjson switched on', '{"ENABLE_ORJSON":"true"}', 'ENABLE_ORJSON'],
     ['something that is not an object', '["WEBUI_NAME"]', 'appEnv'],
   ])('%s: synth refuses, names it and does not print the value', (_what, appEnv, name) => {
     const s = synthesize([...OFFLINE_ARGS, '-c', 'metering=off', '-c', `appEnv=${appEnv}`]);

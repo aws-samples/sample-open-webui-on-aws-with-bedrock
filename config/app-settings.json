@@ -42,6 +42,7 @@
     "OAUTH_AUTO_REDIRECT": "true",
     "ENABLE_LOGIN_FORM": "false",
     "WEBUI_AUTH": "true",
+    "ENABLE_ORJSON": "false",
     "ENABLE_VALVE_ENCRYPTION": "true",
     "VECTOR_DB": "pgvector"
   },

@@ -1170,6 +1170,17 @@ describe('scripts/deploy-settings.py: which .env lines the task carries', () => 
     expect(settings('WEBUI_NAME=A\nWEBUI_AUTH=true\n')).toMatchObject({ status: 0, stdout: '{"WEBUI_NAME": "A"}' });
   });
 
+  test('orjson cannot be switched on: ENABLE_ORJSON is the stack\'s, and another value stops', () => {
+    // On, the orjson library parses every request body (PYSEC-2026-4403 to 4406).
+    for (const value of ['True', 'true', '1']) {
+      const r = settings(`WEBUI_NAME=A\nENABLE_ORJSON=${value}\n`);
+      expect(r.status).toBe(2);
+      expect(r.stdout).toBe('');
+      expect(r.stderr).toContain('STOP ENABLE_ORJSON');
+    }
+    expect(settings('WEBUI_NAME=A\nENABLE_ORJSON=false\n')).toMatchObject({ status: 0, stdout: '{"WEBUI_NAME": "A"}' });
+  });
+
   test.each([
     ['a credential by its name', 'SOME_SERVICE_TOKEN=example-value'],
     ['a task secret', 'WEBUI_SECRET_KEY=example-value'],
