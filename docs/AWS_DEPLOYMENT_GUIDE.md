@@ -417,6 +417,93 @@ Know these before you change the settings:
   tasks share (WebSocket sessions among it), not chats or files. A snapshot is restored
   into a new cache, never into the running one; the stack does not do that
   for you.
+- **Redis also holds the sign-outs.** Two things in it are not rebuilt when
+  it is lost (read in Open WebUI's source at v0.11.3, v0.12.0 and v0.14.0:
+  `utils/auth.py`, `routers/auths.py`, `routers/users.py`, `socket/main.py`;
+  and `utils/auth.py` at every release between them):
+  - *Sign-out markers.* When a person signs out in the browser, the
+    application deletes the cookie and writes a marker for that token in
+    Redis, which expires when the token does (a token with no expiry, "JWT
+    Expiration" set to `-1`, gets no marker: its sign-out ends nothing). A
+    token is refused while its marker is there, and the marker is nowhere
+    else. At v0.11.3 and v0.11.4 a password change and an OIDC back-channel
+    logout are kept the same way, as one marker for the account. From
+    v0.12.0 those two are written to the database (the account's session
+    stamp) and do not depend on what Redis holds; the browser's single
+    sign-out still does, at v0.14.0 too. (From v0.13.1 a native client's
+    session is a row in the database, and its sign-out is recorded there
+    as well.)
+  - *A shared note's edits while it is open.* They are kept in Redis for
+    the people editing it, and the note is saved to the database half a
+    second after an edit, from the editor's own copy. What an open note
+    loses with the node has not been tried.
+
+  So when Redis loses a marker, a token that was signed out is accepted
+  again until it expires, for whoever still holds a copy of it. A token
+  lasts `JWT_EXPIRES_IN`, four weeks by default
+  ([Review registration and groups](#4-review-registration-and-groups)).
+  What loses a marker, and what each setting does about it:
+  - *One node, the default.* When the node fails, ElastiCache replaces it,
+    and "if no replicas exist, the new primary starts empty"
+    ([Resilience in Amazon ElastiCache](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/disaster-recovery-resiliency.html)).
+    For a replacement it plans, ElastiCache says it makes "a best effort to
+    retain your existing data"
+    ([Managed maintenance](https://aws.amazon.com/elasticache/elasticache-maintenance/)).
+  - *`redisFailover=on`.* The second node has the markers, but not surely
+    the newest: what is written to the primary "is also asynchronously
+    updated" on the replica (Resilience in Amazon ElastiCache, above), so a
+    sign-out made just before the primary failed can be missing on the node
+    that takes over. How many
+    are missing has not been measured on this sample.
+  - *`redisSnapshotRetentionDays`.* It gives nothing back to a running
+    deployment: a snapshot is restored into a new cache only (above).
+  - *A full or unreachable node.* The sample names no parameter group, so
+    the group has the default one, whose `maxmemory-policy` is
+    `volatile-lru` (read from `default.redis7`, 2026-12-11): when memory is
+    full, Redis removes keys that have an expiry
+    ([Key eviction](https://redis.io/docs/latest/develop/reference/eviction/)),
+    and a marker has one. The alarm `owui-open-webui-cache-memory`, or each
+    node's own with `redisFailover=on`
+    ([Alarms and notification](#alarms-and-notification)), watches memory.
+    From v0.11.4, when Redis does not answer the check, the application
+    accepts the token and logs "Revocation check failed; accepting token",
+    at most once a minute in each process.
+
+  What to do when a sign-out has to hold:
+  - From v0.12.0, an administrator ends all of a person's tokens in the
+    application (Admin Panel → Users → the account → "Sign out all
+    devices"). It replaces the account's session stamp in the database, so
+    no state of Redis undoes it. It is refused to another administrator
+    for the application's first account.
+  - At v0.11.3 and v0.11.4 nothing short of deleting the account ends such
+    a token for good. Step 2 of "Taking access away"
+    ([Review registration and groups](#4-review-registration-and-groups))
+    refuses it only while the role stays `pending`: a request is checked
+    against the marker and then against the role the account has now, so
+    once the role is back (the next sign-in in a permitted group, or an
+    administrator setting it) the token is accepted again until it
+    expires. Deleting the account holds, because a later sign-in makes an
+    account with a new id and the token names the old one; the account's
+    chats are deleted with it. Otherwise, move to v0.12.0 or later.
+  - A shorter token lifetime shortens the time a lost marker matters. It is
+    a stored setting (the application's admin settings, "JWT
+    Expiration"; `JWT_EXPIRES_IN` is not an operator setting of this sample,
+    so `.env` does not pass it). It applies to tokens issued after the
+    change: a token carries the expiry it was issued with.
+  - Do not replace `WEBUI_SECRET_KEY` to end every token at once. It does
+    end them, but the same key encrypts what the application stores, and
+    what was stored under the old key no longer decrypts. At every release
+    read: the values of tool and function valves (the Compute stack sets
+    `ENABLE_VALVE_ENCRYPTION=true`), which then read as empty
+    (`utils/valves.py`), and the OAuth tokens and client registrations it
+    keeps (`OAUTH_SESSION_TOKEN_ENCRYPTION_KEY` and
+    `OAUTH_CLIENT_INFO_ENCRYPTION_KEY` default to it, `env.py`). From
+    v0.12.0 also each account's MFA secret, unless `MFA_ENCRYPTION_KEY` is
+    set (`utils/mfa.py`): with the application's MFA on and a secret
+    stored, it then refuses to start. Later releases key more with it:
+    app keys from v0.12.1 (`utils/apps.py`), SSH machine secrets from
+    v0.13.5 (`utils/machines/ssh.py`), calendar secrets from v0.14.0
+    (`utils/calendar.py`). This list is what was read, not all there is.
 - **In place.** None of the four replaces the cluster or the replication
   group. For the cluster's retention period CloudFormation's reference says
   "some interruptions" and the Aurora guide says an outage doesn't occur
