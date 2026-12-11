@@ -155,7 +155,7 @@ describe('what the metering stack shows and tells its operator', () => {
     }
     expect(reasons.sort()).toEqual(own);
     // the caller's own refusals are not in it (lead's ruling on the item)
-    for (const callers of ['quota', 'rate', 'contention', 'no_token', 'token_unverified', 'no_subject', 'body', 'output_tokens']) {
+    for (const callers of ['quota', 'rate', 'contention', 'no_token', 'token_unverified', 'no_subject', 'path', 'body', 'output_tokens']) {
       expect(reasons).not.toContain(callers);
     }
   });
