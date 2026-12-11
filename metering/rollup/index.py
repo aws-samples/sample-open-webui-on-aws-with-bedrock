@@ -9,7 +9,9 @@ large team onto one partition key at peak. Ceiling checks tolerate seconds of
 lag, so rollups build asynchronously here instead.
 
 Input: INSERT events for LEDGER# rows (stream filtered by the CDK event source).
-Effect: ADD usd/tokens to GROUP#<billing_group>#<window> counters.
+Effect: ADD usd/tokens to GROUP#<billing_group>#<window> counters. A row
+marked `synthetic` (the capture canary's event, which no model call stands
+behind) is left out: its tokens and its request are no group's usage.
 Idempotency: stream delivery is at-least-once. Records are applied in stream
 order, one write per run of consecutive records of the same group and month,
 so what has been applied is always a prefix of the batch. When a write fails,
@@ -76,7 +78,9 @@ def handler(event, context):
             if idem in seen:
                 continue
             state = img.get("state", {}).get("S", "")
-            if state not in ("SETTLED", "SETTLED_AT_ESTIMATE"):
+            if state not in ("SETTLED", "SETTLED_AT_ESTIMATE") or img.get("synthetic", {}).get("BOOL"):
+                # not settled, or settled with no model call behind it (the
+                # capture canary's event): no group's usage
                 seen.add(idem)
                 continue
             key = (img.get("billing_group", {}).get("S", "unassigned"), pk.removeprefix("LEDGER#")[:7])

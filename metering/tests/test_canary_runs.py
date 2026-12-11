@@ -349,6 +349,57 @@ def test_capture_canary_reports_ok_on_its_second_run(monkeypatch):
     assert table.updated_keys == [POLICY_KEY, POLICY_KEY]
     assert set(table.items[counter_key]) == {"pk", "sk", "req_count"}
     assert [e["EventBusName"] for e in bus.entries] == ["b", "b"]
+    # The policy row says that this user's usage is made up; the debit
+    # function reads it there (test_capture_canary_not_spend.py).
+    assert table.items[POLICY_KEY]["synthetic"] == {"BOOL": True}
+
+
+def test_capture_canary_marks_its_policy_row_before_it_sends_its_event(monkeypatch):
+    canary, table, metrics = _load(monkeypatch, "capture")
+    marked_at_send = []
+
+    class Bus(_Bus):
+        def put_events(self, Entries):
+            marked_at_send.append(table.items.get(POLICY_KEY, {}).get("synthetic"))
+            return super().put_events(Entries)
+
+    monkeypatch.setattr(canary, "events", Bus(table))
+    canary.handler({}, None)
+    # an edit through the admin API replaces the row, and the mark with it
+    _operator_edits_policy(table, 0.5)
+    assert "synthetic" not in table.items[POLICY_KEY]
+    canary.handler({}, None)
+
+    assert metrics == ["CaptureCanaryOK", "CaptureCanaryOK"]
+    assert marked_at_send == [{"BOOL": True}, {"BOOL": True}]
+
+
+def test_only_the_capture_canary_marks_its_user(monkeypatch):
+    """The block canary's call is refused and the served canary's calls are
+    real: neither user's usage is marked as made up."""
+    canary, table, metrics = _load(monkeypatch, "block")
+    monkeypatch.setattr(canary, "_chat", _denied)
+    canary.handler({}, None)
+    assert metrics == ["BlockCanaryOK"] and "synthetic" not in table.items[POLICY_KEY]
+
+    canary, table, metrics = _load(monkeypatch, "served")
+    monkeypatch.setattr(canary, "events", _Bus(table))
+    monkeypatch.setattr(canary, "_post", lambda token, url, payload, timeout: (
+        200, {"choices": [{}], "object": "response", "status": "completed", "usage": {}}))
+    canary.handler({}, None)
+    assert metrics == ["ServedCanaryOK"] and "synthetic" not in table.items[POLICY_KEY]
+
+
+@pytest.mark.parametrize("mode", ["block", "served"])
+def test_a_canary_whose_requests_are_real_takes_the_mark_off_the_row_it_is_given(monkeypatch, mode):
+    """A user that was the capture canary's (a function given another mode,
+    or another function given that user) holds the mark; real calls must not
+    be settled as made up."""
+    canary, table, metrics = _load(monkeypatch, mode)
+    table.items[POLICY_KEY] = {"pk": {"S": POLICY_KEY[0]}, "sk": {"S": "POLICY"}, "synthetic": {"BOOL": True}}
+    canary._set_policy(SUB, "100")
+    assert "synthetic" not in table.items[POLICY_KEY]
+    assert table.items[POLICY_KEY]["hard_limit_usd"] == {"N": "100"}
 
 
 def test_capture_canary_sets_its_policy_again_and_leaves_its_counter(monkeypatch):

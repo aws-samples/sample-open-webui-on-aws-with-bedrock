@@ -49,8 +49,16 @@ export function LedgerTable(props: {
     {
       id: 'usd',
       header: 'Cost',
+      // a synthetic row is the capture canary's event: settled, no model
+      // call behind it, so it is shown apart and is no spend
       cell: (c: LedgerCall) =>
-        c.unpriced ? (
+        c.synthetic ? (
+          <Box textAlign="right" color="text-status-inactive">
+            <StatusIndicator type="info" colorOverride="grey">
+              canary, not spend
+            </StatusIndicator>
+          </Box>
+        ) : c.unpriced ? (
           <Box textAlign="right" color="text-status-inactive">
             <StatusIndicator type="info" colorOverride="grey">
               {c.usd_estimate ? `~${usd(c.usd_estimate, 4)} est.` : 'unpriced'}

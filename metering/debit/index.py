@@ -68,7 +68,6 @@ log.setLevel(logging.INFO)
 
 TABLE = os.environ["TABLE"]
 SNS_TOPIC = os.environ.get("SNS_TOPIC", "")
-CANARY_SUBS = set(filter(None, os.environ.get("CANARY_SUBS", "").split(",")))
 # Same precedence list the interceptor uses (config/metering-groups.json order)
 # so estimate rows and settled ledger rows agree on billing_group.
 GROUP_ORDER = json.loads(os.environ.get("GROUP_ORDER", "[]"))
@@ -205,6 +204,36 @@ def _metric(name: str, value: float = 1, unit: str = "Count", dims: dict | None 
         )
     except Exception as e:  # noqa: BLE001
         log.warning(f"metric {name} failed: {e}")
+
+
+CANARY_SOURCE = "CANARY"
+
+
+def _is_synthetic(detail: dict) -> bool:
+    """True for a usage event that no model call stands behind: the capture
+    canary's, which proves that an event on the bus is settled and is not
+    spend.
+
+    The mark is not a field of the event. Whoever may put events on the bus
+    writes every field of one, and the application's role is among them. It is
+    a row of this table, which that role cannot write: the policy row of the
+    event's subject, where the capture canary sets `synthetic` at each run
+    before it sends its event (metering/canary/index.py, _set_policy). The
+    event's `source` only says when to look, so an event of the application's
+    filter costs no read.
+
+    The read is a consistent one of the row the canary has just written. One
+    that fails raises: the invocation fails before anything is written and the
+    retry settles the event whole, as for a failed catalog read.
+    """
+    if detail.get("source") != CANARY_SOURCE:
+        return False
+    policy = ddb.get_item(
+        TableName=TABLE,
+        Key={"pk": {"S": f"POLICY#USER#{detail.get('sub', 'unknown')}"}, "sk": {"S": "POLICY"}},
+        ConsistentRead=True,
+    ).get("Item") or {}
+    return policy.get("synthetic", {}).get("BOOL") is True
 
 
 SCOPE_MESSAGE = "message"
@@ -442,6 +471,17 @@ def _charge(
     except ClientError as e:
         log.warning(f"estimate lookup failed for {key}: {e}")
 
+    # An event of the capture canary settles like any other (the idempotency
+    # row, the ledger row, the counter's requests and tokens) and is not
+    # spend: no dollars on the counter or as the row's `usd`, which every sum
+    # of dollars reads; the row is marked `synthetic` and keeps what the
+    # tokens would cost as `usd_list`. An event that closes an admission's
+    # estimate is never one: a request the gateway admitted stands behind it.
+    synthetic = not est_used and _is_synthetic(detail)
+    usd_list = usd
+    if synthetic:
+        usd = 0.0
+
     # Lane precedence: authoritative gateway estimate → filter-emitted → unknown.
     lane = est_lane or detail.get("lane") or "unknown"
     # billing_group: prefer the estimate's (interceptor resolved it from the JWT
@@ -495,6 +535,11 @@ def _charge(
         ledger_item["usage_scope"] = {"S": SCOPE_MESSAGE}
         ledger_item["sum_in"] = {"N": str(record["now"]["tokens_in"])}
         ledger_item["sum_out"] = {"N": str(record["now"]["tokens_out"])}
+    if synthetic:
+        # for the reconciler, the rollup and the console: not spend, and not
+        # on the bill (never summed; `usd` above is 0)
+        ledger_item["synthetic"] = {"BOOL": True}
+        ledger_item["usd_list"] = {"N": str(usd_list)}
     if unpriced and est_used and est_usd > 0:
         # non-authoritative gateway estimate, for display only (never summed into used_usd)
         ledger_item["usd_estimate"] = {"N": str(round(est_usd, 8))}
@@ -691,7 +736,12 @@ def _charge(
             log.info(f"estimate raced for {key}; settling without estimate consumption")
             ddb.transact_write_items(TransactItems=[idem_put, ledger_put, _counter_update(False)])
 
-    if sub not in CANARY_SUBS:
+    if synthetic:
+        log.info(
+            f"synthetic usage settled for {key}: {tin} in, {tout} out of {model[:128]}, "
+            f"not counted as spend (list price {usd_list} USD)"
+        )
+    else:
         _metric("SettledUSD", usd, "None")
         _metric("SettledCalls")
     _threshold_check(sub, window)
