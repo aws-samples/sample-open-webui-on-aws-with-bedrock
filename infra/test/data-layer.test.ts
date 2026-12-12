@@ -230,10 +230,10 @@ describe('the data layer\'s settings', () => {
 });
 
 describe('what each setting takes (lib/data-settings.ts)', () => {
-  test('nothing given is the defaults: 7 days, no Redis snapshot and no node named, no failover', () => {
+  test('nothing given is the defaults: 7 days, no Redis snapshot and no node named, no failover, no access control', () => {
     expect(DATA_SETTING_DEFAULTS).toEqual({
       auroraBackupRetentionDays: 7, redisSnapshotRetentionDays: 0, redisSnapshotNode: undefined,
-      redisFailover: false,
+      redisFailover: false, redisAccessControl: 'off', redisPasswordSerial: 1,
     });
     expect(checkedDataSettings({})).toEqual(DATA_SETTING_DEFAULTS);
     // toEqual takes a missing key for an undefined one: the node is held by itself.

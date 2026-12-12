@@ -167,6 +167,8 @@ const dataSettings = checkedDataSettings({
   redisSnapshotRetentionDays: getDataSetting('redisSnapshotRetentionDays'),
   redisSnapshotNode: getDataSetting('redisSnapshotNode'),
   redisFailover: getDataSetting('redisFailover'),
+  redisAccessControl: getDataSetting('redisAccessControl'),
+  redisPasswordSerial: getDataSetting('redisPasswordSerial'),
 });
 
 // Where every alarm of this deployment notifies (lib/alarm-notification.ts):
@@ -202,6 +204,8 @@ const dataStack = new DataStack(app, `${prefix}Data`, {
   redisSnapshotRetentionDays: dataSettings.redisSnapshotRetentionDays,
   redisSnapshotNode: dataSettings.redisSnapshotNode,
   redisFailover: dataSettings.redisFailover,
+  redisAccessControl: dataSettings.redisAccessControl,
+  redisPasswordSerial: dataSettings.redisPasswordSerial,
   environmentPrefix: envConfig?.environment,
   alarmEmail: alarmNotification.kind === 'email' ? alarmNotification.address : undefined,
 });
@@ -343,6 +347,11 @@ const computeStack = new ComputeStack(app, `${prefix}Compute`, {
   auroraCluster: dataStack.auroraCluster,
   uploadBucket: dataStack.uploadBucket,
   redisEndpoint: dataStack.redisEndpoint,
+  // The tasks sign in to Redis from `optional` on (lib/data-settings.ts).
+  // Before that the Compute stack is given no password and is what it was.
+  redisPassword: dataSettings.redisAccessControl === 'optional' || dataSettings.redisAccessControl === 'required'
+    ? dataStack.redisPassword
+    : undefined,
   userPool: authStack.userPool,
   userPoolClient: authStack.userPoolClient,
   userPoolDomainName: `${cognitoDomainPrefix}.auth.${env.region}.amazoncognito.com`,

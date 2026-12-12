@@ -19,6 +19,7 @@ import { Construct } from 'constructs';
 import { Asset } from 'aws-cdk-lib/aws-s3-assets';
 import { IMAGE_BY_DIGEST, checkedAppEnv, operatorDefaultsFor } from './app-settings';
 import { appEdge } from './app-edge';
+import { REDIS_APPLICATION_USER } from './data-settings';
 import { alarmNamePrefix } from './alarm-notification';
 import { guardDutyAgentPullStatements } from './guardduty-agent-pull';
 import { DEFAULT_HEALTH_CHECK_GRACE_SECONDS, deploymentGateMinutes } from './service-settings';
@@ -58,6 +59,13 @@ export interface ComputeStackProps extends cdk.StackProps {
   auroraCluster: rds.DatabaseCluster;
   uploadBucket: s3.Bucket;
   redisEndpoint: string;
+  /**
+   * The password of the application's Redis user (the Data stack's, context
+   * `redisAccessControl` at `optional` or `required`). Given, the task
+   * signs in to Redis: REDIS_PASSWORD is a task secret and the command
+   * composes both Redis URLs. Not given, the URLs are plain environment.
+   */
+  redisPassword?: secretsmanager.ISecret;
   userPool: cognito.UserPool;
   userPoolClient: cognito.UserPoolClient;
   userPoolDomainName: string;
@@ -316,6 +324,16 @@ export class ComputeStack extends cdk.Stack {
       }));
     }
 
+    // With a Redis password (props.redisPassword) the two Redis URLs are
+    // composed here, as DATABASE_URL is: the password is the task secret
+    // REDIS_PASSWORD and no URL that holds it is in the task definition.
+    // The password is letters and digits (data-stack.ts), so it needs no
+    // URL-encoding. Without one this is empty and the command is unchanged.
+    const redisUrlsFromPassword = props.redisPassword
+      ? `export REDIS_URL="rediss://${REDIS_APPLICATION_USER}:\${REDIS_PASSWORD}@${redisEndpoint}:6379" && `
+        + 'export WEBSOCKET_REDIS_URL="${REDIS_URL}/0" && '
+      : '';
+
     taskDefinition.addContainer('OpenWebUI', {
       image: containerImage,
       logging: ecs.LogDrivers.awsLogs({ streamPrefix: 'open-webui', logGroup }),
@@ -326,6 +344,7 @@ export class ComputeStack extends cdk.Stack {
       // URL-safe (see data-stack.ts excludeCharacters).
       command: ['/bin/sh', '-lc',
         'export DATABASE_URL="postgresql://${DATABASE_USER}:${DATABASE_PASSWORD}@${DATABASE_HOST}:${DATABASE_PORT}/${DATABASE_NAME}" && ' +
+        redisUrlsFromPassword +
         pipeBootstrap +
         'exec bash start.sh'],
       environment: this.withAppEnv(props.appEnv, {
@@ -342,7 +361,7 @@ export class ComputeStack extends cdk.Stack {
         DATABASE_PORT: '5432',
         DATABASE_NAME: 'openwebui',
         DATABASE_USER: 'postgres',
-        REDIS_URL: `rediss://${redisEndpoint}:6379`,
+        ...(props.redisPassword ? {} : { REDIS_URL: `rediss://${redisEndpoint}:6379` }),
         // WebSocket / Socket.IO. CloudFront supports WebSocket over VPC origins
         // (GA 2026-05-01), and Open WebUI defaults ENABLE_WEBSOCKET_SUPPORT to
         // 'True' when unset — so the live tasks have ALREADY been serving
@@ -358,7 +377,7 @@ export class ComputeStack extends cdk.Stack {
         // also enabled. Prod runs autoscaling up to 10 tasks, so the manager is
         // required, not optional. Redis (ElastiCache) is already provisioned.
         WEBSOCKET_MANAGER: 'redis',
-        WEBSOCKET_REDIS_URL: `rediss://${redisEndpoint}:6379/0`,
+        ...(props.redisPassword ? {} : { WEBSOCKET_REDIS_URL: `rediss://${redisEndpoint}:6379/0` }),
         // OIDC/OAuth — Cognito as standard OIDC provider
         ENABLE_OAUTH_SIGNUP: 'true',
         OAUTH_CLIENT_ID: userPoolClient.userPoolClientId,
@@ -449,6 +468,9 @@ export class ComputeStack extends cdk.Stack {
         WEBUI_SECRET_KEY: ecs.Secret.fromSecretsManager(webuiSecret, 'WEBUI_SECRET_KEY'),
         OAUTH_CLIENT_SECRET: ecs.Secret.fromSecretsManager(props.appClientSecret),
         DATABASE_PASSWORD: ecs.Secret.fromSecretsManager(auroraCluster.secret!, 'password'),
+        ...(props.redisPassword
+          ? { REDIS_PASSWORD: ecs.Secret.fromSecretsManager(props.redisPassword) }
+          : {}),
       },
       healthCheck: {
         command: ['CMD-SHELL', 'curl -f http://localhost:8080/health || exit 1'],

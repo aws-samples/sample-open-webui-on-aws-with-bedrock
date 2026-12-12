@@ -336,7 +336,7 @@ from the distribution.
 
 ### Data layer: backups and failover
 
-Four settings of the Data stack. None has a `deploy.sh` flag: give each as
+Six settings of the data layer. None has a `deploy.sh` flag: give each as
 a key of `infra/deploy.config.json`, which `deploy.sh` and a bare
 `cdk deploy` both read, or, with bare CDK, as context
 (`-c auroraBackupRetentionDays=14`). In the file, a deployment made with `--environment` reads its own key
@@ -349,6 +349,8 @@ A value a setting does not take stops the synthesis.
 | `redisSnapshotRetentionDays` | `0` | `0` to `35` | Days ElastiCache keeps each daily snapshot of the Redis node. `0`, the default, takes no snapshot. |
 | `redisSnapshotNode` | unset | a node id | The Redis node the snapshot is taken from. Only for turning snapshots on in a deployment that exists (below); refused while `redisSnapshotRetentionDays` is `0`. |
 | `redisFailover` | `off` | `on`, `off` | `on` adds a second Redis node in another Availability Zone and lets ElastiCache promote it when the first fails. |
+| `redisAccessControl` | `off` | `off`, `attached`, `optional`, `required` | Whether Redis asks its clients for a user name and a password. Four values, taken one at a time: [Redis access control](#redis-access-control). |
+| `redisPasswordSerial` | `1` | `1` to `9999` | Which generated password the application's Redis user has; raising it by one makes a new one ([Redis access control](#redis-access-control)). Refused while `redisAccessControl` is `off`. |
 
 What keeps the data needs no setting. The stores a deployment cannot
 rebuild stay in the account when their stack is deleted or an update would
@@ -504,7 +506,7 @@ Know these before you change the settings:
     app keys from v0.12.1 (`utils/apps.py`), SSH machine secrets from
     v0.13.5 (`utils/machines/ssh.py`), calendar secrets from v0.14.0
     (`utils/calendar.py`). This list is what was read, not all there is.
-- **In place.** None of the four replaces the cluster or the replication
+- **In place.** None of the first four replaces the cluster or the replication
   group. For the cluster's retention period CloudFormation's reference says
   "some interruptions" and the Aurora guide says an outage doesn't occur
   during this change
@@ -531,6 +533,200 @@ Know these before you change the settings:
   and a node, set `redisSnapshotRetentionDays` to that number of days to keep
   the snapshot. That deployment needs no `redisSnapshotNode`: its group has
   named its node since it was made.
+
+### Redis access control
+
+By default Redis does not authenticate its clients: its security group
+admits only the application's tasks, and whatever runs in a task can read
+and write every key. `redisAccessControl` gives the replication group a
+user group (ElastiCache role-based access control), so that Redis asks for
+a user name and a password, and the task gets the password as a secret.
+The setting has four values, because the tasks and Redis cannot change in
+the same moment: each value differs from its neighbour in one stack, and
+on the way no task holds a password Redis does not take or lacks one it
+asks for.
+
+| Value | Data stack | Compute stack | Who Redis lets in |
+|---|---|---|---|
+| `off` | No user group. | The tasks send no password. | Any client the security group admits. |
+| `attached` | A user group of two users: ElastiCache's own `default` (no password, every command) and the application's, `openwebui`, with a generated password. | As at `off`. | As at `off`: a client that sends no password is `default`. |
+| `optional` | As at `attached`. | The tasks sign in as `openwebui`. | As at `off`. |
+| `required` | A user named `default` that is switched off takes the place of ElastiCache's own. | As at `optional`. | Only a client that signs in as `openwebui`. |
+
+`attached` and `optional` protect nothing. They are the steps on the way,
+not places to stay.
+
+Give the setting like the ones above: a key of `infra/deploy.config.json`
+(`devRedisAccessControl`, `prodRedisAccessControl` for a named environment)
+or, with bare CDK, context. Any other value stops the synthesis.
+
+**The order, in a deployment that serves.** One value at a time, one deploy
+for each, and let each deploy finish:
+
+- Up: `off` → `attached` → `optional` → `required`.
+- Down: `required` → `optional` → `attached` → `off`.
+
+A deployment that does not exist yet can start at any value: the Data
+stack is created before the Compute stack, so the first task starts with
+the password. Do not skip a value in a deployment that serves. The Data
+stack is deployed before the Compute stack, so from `off` or `attached`
+straight to `required` Redis refuses the running tasks before the new ones
+exist; and
+from `optional` or `required` straight to `off` the Data stack would
+delete the secret the running tasks' definition still names, which
+CloudFormation refuses (the export is in use), and the deploy stops.
+
+**Before `required`: the tasks that run are the ones that sign in.** At
+`required` a task without the password is refused. The service must have
+finished moving to the task definition that names the secret: one
+deployment, as many tasks running as desired, and `REDIS_PASSWORD` in that
+definition.
+
+```bash
+CLUSTER=open-webui-cluster   # dev-open-webui-cluster, prod-open-webui-cluster
+SERVICE=$(aws ecs list-services --cluster "$CLUSTER" \
+  --query 'serviceArns[0]' --output text)
+aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" \
+  --query 'services[0].deployments[].[status,rolloutState,runningCount,desiredCount,taskDefinition]' \
+  --output text
+TASK_DEFINITION=$(aws ecs describe-services --cluster "$CLUSTER" \
+  --services "$SERVICE" --query 'services[0].taskDefinition' --output text)
+aws ecs describe-task-definition --task-definition "$TASK_DEFINITION" \
+  --query "taskDefinition.containerDefinitions[].secrets[?name=='REDIS_PASSWORD'].name" \
+  --output text
+```
+
+Go on to `required` when the first command prints one line, `PRIMARY` and
+`COMPLETED` with the two counts equal, and the last prints `REDIS_PASSWORD`.
+Going down, go on from `attached` to `off` when the first command prints
+that one line and the last prints nothing: no task signs in any more.
+
+**Before you turn it on: the engine.** A user group for Redis OSS needs
+engine version 6.0 or later and encryption in transit, and the
+application's user is given every Pub/Sub channel (`&*`, for Socket.IO),
+which ElastiCache takes from version 6.2
+([Role-based access control](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Clusters.RBAC.html)).
+The sample has always turned encryption in transit on and has never named
+an engine version, so a group it made has the version that was
+ElastiCache's default on the day it was made (a scratch group made as the
+sample makes it on 2026-12-10 got Redis 7.1.0). Read yours:
+
+```bash
+STACK=OpenWebUI-Data   # OpenWebUI-Dev-Data, OpenWebUI-Prod-Data
+GROUP=$(aws cloudformation describe-stack-resources --stack-name "$STACK" \
+  --query "StackResources[?ResourceType=='AWS::ElastiCache::ReplicationGroup'].PhysicalResourceId" \
+  --output text)
+NODE=$(aws elasticache describe-replication-groups --replication-group-id "$GROUP" \
+  --query 'ReplicationGroups[0].MemberClusters[0]' --output text)
+aws elasticache describe-cache-clusters --cache-cluster-id "$NODE" \
+  --query 'CacheClusters[0].[Engine,EngineVersion,TransitEncryptionEnabled]' --output text
+```
+
+It must print `redis`, a version from `6.2` on, and `True`.
+
+**Where the password is.**
+
+- It is generated by Secrets Manager, 32 letters and digits, in the secret
+  `open-webui/redis-password-1` (`open-webui/dev-redis-password-1`,
+  `open-webui/prod-redis-password-1` for a named environment). No template,
+  parameter or file of the sample holds its value.
+- The Redis user gets it as a dynamic reference to that secret, which
+  CloudFormation resolves when it creates or updates the user. **The role
+  CloudFormation deploys the Data stack with must be allowed
+  `secretsmanager:GetSecretValue` on that secret.** The execution role of
+  the default CDK bootstrap is; a narrowed one needs the grant, on
+  `arn:aws:secretsmanager:<region>:<account>:secret:open-webui/*redis-password-*`,
+  or the Data stack's update fails at the user. It reads the secret
+  whenever it creates, changes or deletes the user.
+- The task gets it as the secret `REDIS_PASSWORD`, which the task execution
+  role may read. The task definition holds neither Redis URL from
+  `optional` on: the container's command composes `REDIS_URL` and
+  `WEBSOCKET_REDIS_URL` from the password when it starts, as it does
+  `DATABASE_URL`. Inside the container the URLs are environment of the
+  application's process, as the database's is.
+- Open WebUI does not write either URL to its log. Read at v0.14.0, in
+  `env.py`, `utils/redis.py`, `socket/main.py` and `main.py`: the URLs are
+  read and handed to the Redis client and to Socket.IO's Redis manager, and
+  the log lines about Redis there name no URL. What the libraries under
+  them log has not been read; the sample's log group holds the container's
+  output and is yours to search.
+
+**A new password: `redisPasswordSerial`.** `1` by default, a whole number;
+refused while `redisAccessControl` is `off`. Raise it by one and deploy:
+the Data stack makes a new secret (`…redis-password-2`) and gives the user
+both passwords, the one before and the new one, which is as many as
+ElastiCache keeps on a user; then the Compute stack moves the tasks to the
+new one. The tasks that still run sign in with the earlier password until
+they are replaced. The earlier password stays valid until you raise the
+number again: raising it twice ends it for a new sign-in and deletes its
+secret. So a password that may have leaked takes two raises, and two
+deploys, to end; a connection already signed in with it stays open until
+its task stops (below).
+Raise by one only, and do not lower it: either way the Data stack would
+delete a secret the running tasks' definition names, which CloudFormation
+refuses. Nothing raises the number for you: the password is not rotated on
+a schedule.
+
+**What it costs and what it leaves.** A secret is billed per month
+([Secrets Manager pricing](https://aws.amazon.com/secrets-manager/pricing/)):
+one, and two from serial `2` on. Users and user groups are not billed. The
+user and group ids start with the environment (`open-webui-app`,
+`open-webui-default`, `open-webui-redis`; `dev-…`, `prod-…`): they are
+names of the account and Region, so two deployments of the same
+environment name in one account and Region cannot both turn this on.
+
+**What was measured, and what was not.** The sample's tests hold the
+templates: which stack each step changes, that the replication group keeps
+its id and changes in one property, and that no template holds a password.
+What ElastiCache and CloudFormation then do was run on a scratch
+replication group made as this sample makes it (one node, Redis 7.1.0,
+2026-12-11 and 12), by stack updates, with a client that held one
+connection open that never signed in, one signed in as `openwebui`, and
+opened new ones of both kinds every 10 seconds:
+
+| Step | The update took | Connections that never signed in | Connections signed in as `openwebui` |
+|---|---|---|---|
+| `off` → `attached` | 3 min 20 s; the group was `modifying` for 1 min 36 s | Open ones stayed, new ones worked. | Signing in worked from the moment the group was `available` again, 23 s before the update ended. |
+| `optional` → `required` | 2 min 17 s | The open one was closed by Redis 22 s before the update ended; new ones were refused (`NOAUTH`) from then. | Stayed open. |
+| A new password (serial `1` → `2`) | 4 min 2 s | (closed) | Stayed open. Both passwords were taken from 1 min 36 s before the update ended. |
+| The password before dropped (serial `2` → `3`) | 3 min 59 s | (closed) | The earlier password was refused for a new sign-in. **A connection that had signed in with it stayed open.** |
+| `required` → `optional` | 3 min 41 s | New ones worked again. | Stayed open. |
+| `attached` → `off` | 3 min 23 s | Open ones stayed, new ones worked. | **Closed by Redis** when the group was detached; a sign-in as `openwebui` was refused from then (`WRONGPASS`). |
+| `off` → `attached` again, the same names | 4 min 55 s | Stayed. | Signing in worked again. |
+
+In every step the replication group was changed in place and kept its
+id. A new replication group created at `required` also passed, and took
+the password from the start. What follows from the table:
+
+- `attached` can be deployed at any time: it changed nothing for a client
+  that sends no password.
+- Before `required`, every task must sign in (the check above): a
+  connection that had not was closed at once.
+- A raised serial does not end the connections that signed in with the
+  password it drops: they last until the task that holds them stops. To
+  end a password for good, raise the serial twice and then replace the
+  tasks (`aws ecs update-service --force-new-deployment`).
+- Going down, `attached` → `off` closes connections signed in as
+  `openwebui`. After the deploy to `attached` has finished no task signs in,
+  so none of the application's are; do not skip `attached`.
+- CloudFormation detached the user group itself at `off`: no CLI call was
+  needed. The secret, the user and the group were made again under the same
+  names in a later update (tried 8 minutes after the user and the group
+  were deleted and 22 minutes after the secret was; not sooner).
+- CloudFormation read the secret when it created, changed and deleted the
+  user, and about every 5 seconds while a change of passwords was under
+  way: the role it deploys with needs the read each time, not only at the
+  first deploy. An update that changed nothing of the user read no secret.
+- No password was found in the stack's events or in the template
+  CloudFormation stores; both hold the reference as the text
+  `{{resolve:secretsmanager:…}}`. The events written after a password's
+  secret was deleted were not compared with it.
+
+Not measured: Open WebUI itself on any of these steps, among it whether
+its Redis client connects again after Redis closes a connection; a
+two-node group (`redisFailover=on`); a Redis version other than 7.1.0;
+load during a step. The steps were run on the group alone, with the
+client above in the place of the tasks.
 
 ### Network: NAT gateways and VPC endpoints
 
@@ -1189,8 +1385,9 @@ architecture rather than describing the default as compliant.
   role, grant that role the actions it needs, on its log group, before you
   deploy.
 - The Fargate task execution role reads the three secrets the task
-  definition names (the app client's, the signing key and the database's)
-  and no other, writes the container's log stream, and can pull the GuardDuty security agent from
+  definition names (the app client's, the signing key and the database's;
+  with `redisAccessControl` at `optional` or `required` also the Redis
+  password) and no other, writes the container's log stream, and can pull the GuardDuty security agent from
   Amazon ECR
   ([Amazon GuardDuty Runtime Monitoring](#amazon-guardduty-runtime-monitoring)).
   It can pull from no repository of another name.
@@ -1249,12 +1446,17 @@ What the sample does not do in the data layer, and you decide:
   right in the database; there is no separate role with only the rights the
   application needs.
 - **No secret is rotated.** The database password and the other generated
-  secrets keep the value they were created with until you change them.
+  secrets keep the value they were created with until you change them. The
+  Redis password, where there is one, changes when you raise
+  `redisPasswordSerial`.
 - **No customer managed key.** Aurora, Redis, the upload bucket and the
   secrets are encrypted with keys AWS manages for the service: you do not
   control their key policy and cannot disable them.
-- **No Redis AUTH token.** Redis does not authenticate its clients; its
-  security group admits only the application's tasks.
+- **Redis asks for a password only when you set it to.** By default it
+  does not authenticate its clients; its security group admits only the
+  application's tasks. `redisAccessControl=required` makes it ask
+  ([Redis access control](#redis-access-control)); the values before
+  `required` protect nothing.
 - **No access log on the upload bucket.** There is no record of who read or
   wrote which uploaded object, unless you turn on S3 server access logging or
   CloudTrail data events.
