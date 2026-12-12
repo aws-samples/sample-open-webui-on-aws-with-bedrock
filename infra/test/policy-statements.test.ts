@@ -21,8 +21,8 @@
 //  - The upload bucket refuses every request that is not made over TLS.
 //
 //  - Each role that calls bedrock-mantle is allowed the actions it calls, on
-//    the account's projects, and no statement of any stack allows
-//    `bedrock-mantle:*`.
+//    the account's projects, the task role included, and no statement of
+//    any stack allows a bedrock-mantle action through a wildcard.
 //
 //  - The function that copies the console's files may create and read
 //    invalidations of the console's distribution, and no policy of any
@@ -32,7 +32,7 @@
 
 import { useConsolePlaceholder } from './console-placeholder';
 import {
-  ADDRESS_ARGS, IMAGE_ARGS, NO_CONFIG_ARGS, OFFLINE_ARGS, Template, resourcesOfType, synthesize,
+  ADDRESS_ARGS, IMAGE_ARGS, NO_CONFIG_ARGS, OFFLINE_ARGS, Template, appEnvironment, resourcesOfType, synthesize,
 } from './offline';
 
 const TIMEOUT = 240_000;
@@ -236,9 +236,18 @@ describe('what each role may do in bedrock-mantle', () => {
       ]);
     });
 
-    test('outside the task role, no allow reaches bedrock-mantle through a wildcard, and each is on the projects', () => {
+    test('the task role: the model list alone', () => {
       const compute = templates['OpenWebUI-Compute'];
-      const taskRole = statementsOf(compute, roleIdOf(taskDefinition(compute).TaskRoleArn));
+      expect(mantle(statementsOf(compute, roleIdOf(taskDefinition(compute).TaskRoleArn)))).toEqual([
+        { Effect: 'Allow', Action: 'bedrock-mantle:ListModels', Resource: PROJECTS },
+      ]);
+      // The Region of that allow is the one the pipe lists in: its
+      // MANTLE_REGION valve defaults to this variable.
+      expect(appEnvironment(compute).MANTLE_REGION).toEqual(PROJECTS['Fn::Join'][1][3]);
+      expect(PROJECTS['Fn::Join'][1][3]).toEqual({ Ref: 'AWS::Region' });
+    });
+
+    test('no allow reaches bedrock-mantle through a wildcard, and each is on the projects', () => {
       const seen: Statement[] = [];
       for (const template of Object.values(templates)) {
         for (const type of ['AWS::IAM::Policy', 'AWS::IAM::ManagedPolicy']) {
@@ -248,18 +257,21 @@ describe('what each role may do in bedrock-mantle', () => {
           for (const inline of resource.Properties.Policies ?? []) seen.push(...inline.PolicyDocument.Statement);
         }
       }
-      // A pattern with a wildcard that covers an action of the service: `bedrock-mantle:*`, `*`, `bedrock-mantle:Create*`.
-      const reached = ['ListModels', 'CreateInference', 'CreateProject', 'ArchiveProject', 'TagResource', 'GetProject']
-        .map((a) => `bedrock-mantle:${a}`);
-      const byWildcard = (statements: Statement[]) => statements.filter((s) => s.Effect === 'Allow' && (
+      // A pattern with a wildcard that names the service (`bedrock-mantle:*`, `bedrock-mantle:List*`,
+      // `bedrock-mantle:Delete*`) or that covers one of its actions from outside (`*`, `bedrock-*:Create*`).
+      const reached = [
+        'ListModels', 'CreateInference', 'CreateProject', 'ArchiveProject', 'TagResource', 'GetProject',
+        'CallWithBearerToken',
+      ].map((a) => `bedrock-mantle:${a}`);
+      const byWildcard = seen.filter((s) => s.Effect === 'Allow' && (
         s.NotAction !== undefined
-        || list(s.Action).some((pattern) => /[*?]/.test(pattern) && reached.some((a) => covers(pattern, a)))
+        || list(s.Action).some((pattern) => /[*?]/.test(pattern)
+          && (/^bedrock-mantle:/i.test(pattern) || reached.some((a) => covers(pattern, a))))
       ));
-      expect(byWildcard(taskRole)).toHaveLength(1);
-      expect(byWildcard(seen)).toEqual(byWildcard(taskRole));
+      expect(byWildcard).toEqual([]);
+      // The task role's and the gateway role's, whatever the configuration.
       expect(mantle(seen).length).toBeGreaterThan(1);
-      const notOnProjects = mantle(seen).filter((s) => JSON.stringify(s.Resource) !== JSON.stringify(PROJECTS));
-      expect(notOnProjects).toEqual(mantle(taskRole));
+      expect(mantle(seen).filter((s) => JSON.stringify(s.Resource) !== JSON.stringify(PROJECTS))).toEqual([]);
     });
 
     if (name !== 'metering off') {

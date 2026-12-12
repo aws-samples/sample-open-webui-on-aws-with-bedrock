@@ -67,8 +67,8 @@ system topology.
 | Browser sign-in | Cognito authorization-code session | Open WebUI application client | Cognito groups map to Open WebUI roles/groups. |
 | Native model inference | User's Cognito access token at AgentCore | Gateway execution role to Mantle | `system_oauth`; no static provider key. |
 | Claude inference | User's Cognito access token at AgentCore | Gateway execution role to Mantle | Pipe translates OpenAI-shaped input/output to Anthropic Messages. |
-| Claude model discovery | No user context | Fargate task role, signed directly to Mantle | Read/list only; bypasses the gateway interceptor. |
-| Claude `SIGV4_FALLBACK=true` | No user token required | Fargate task role, direct to Mantle | Off by default; loses per-user gateway attribution. |
+| Claude model discovery | No user context | Fargate task role, signed directly to Mantle | `bedrock-mantle:ListModels` only; bypasses the gateway interceptor. |
+| Claude `SIGV4_FALLBACK=true` | No user token required | Fargate task role, direct to Mantle | Off by default; loses per-user gateway attribution. Refused (403) until you add `bedrock-mantle:CreateInference` to the task role, which the stack does not grant. |
 
 AgentCore Policy and Bedrock Guardrails are **not configured by this
 repository**. The JWT boundary is a place where an operator can design

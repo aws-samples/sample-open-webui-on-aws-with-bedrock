@@ -50,7 +50,10 @@ Claude discovery is different because the pipe-discovery hook has no user
 context: it signs a read-only direct Mantle catalog request with the Fargate
 task role. `SIGV4_FALLBACK` is off by default. Enabling it also uses the task
 role for inference when no user token exists, bypassing per-user gateway
-attribution.
+attribution. The task role the stack deploys holds `bedrock-mantle:ListModels`
+on the account's projects in the deployment's Region and nothing else of
+Mantle: the fallback is refused (403) until `bedrock-mantle:CreateInference`
+is added to it, and discovery in another Region is refused too.
 
 ## Claude pipe valves
 
@@ -58,10 +61,10 @@ attribution.
 |---|---|---|
 | `GATEWAY_INFERENCE_URL` | task environment | AgentCore `/inference` base URL. |
 | `TARGET_PREFIX` | `bedrock/` | Gateway target qualifier. |
-| `MANTLE_REGION` | task/AWS region | Direct discovery region. |
+| `MANTLE_REGION` | task/AWS region | Direct discovery region. The task role may list models in the deployment's Region only. |
 | `MODEL_FILTER` | empty | Exact-ID allowlist for discovered available `anthropic.*` models. |
 | `MAX_TOKENS_DEFAULT` | `4096` | Messages default when the request omits `max_tokens`. |
-| `SIGV4_FALLBACK` | `false` | Opt-in shared task-role inference when no user OAuth token exists. |
+| `SIGV4_FALLBACK` | `false` | Opt-in shared task-role inference when no user OAuth token exists. Needs `bedrock-mantle:CreateInference` added to the task role. |
 | `EMIT_USAGE` | `true` | Emit final OpenAI-shaped usage data when provider usage is available. |
 
 ## Metering capture boundary

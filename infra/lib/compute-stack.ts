@@ -230,14 +230,23 @@ export class ComputeStack extends cdk.Stack {
       assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
     });
 
-    // The Claude pipe discovers models by listing bedrock-mantle (SigV4, task
-    // role) since Open WebUI's pipe discovery hook runs with no user context.
-    // Actual inference goes through the gateway with the USER's OAuth token, so
-    // the task role needs only the read/list surface here — not broad invoke.
-    // bedrock-mantle is its own IAM service prefix (not plain bedrock:*).
+    // The Claude pipe lists the models of bedrock-mantle with this role
+    // (`GET /v1/models`, SigV4: Open WebUI asks a pipe for its models with no
+    // user in the request), and that is the one bedrock-mantle call the
+    // container makes with it. Inference goes through the gateway with the
+    // user's own token. `bedrock-mantle` is an IAM service prefix of its own
+    // (not `bedrock:`), and the Service Authorization Reference gives
+    // `ListModels` the resource type `project`: the request is authorized on
+    // the project it runs in, so the allow is on the account's projects in
+    // the Region the pipe lists (MANTLE_REGION below).
+    // The pipe's `SIGV4_FALLBACK` valve (off by default) would send inference
+    // with this role; that is `bedrock-mantle:CreateInference`, which this
+    // role is not given (docs/AWS_DEPLOYMENT_GUIDE.md, "Identity and permissions").
     taskRole.addToPolicy(new iam.PolicyStatement({
-      actions: ['bedrock-mantle:Get*', 'bedrock-mantle:List*', 'bedrock-mantle:CallWithBearerToken'],
-      resources: ['*'],
+      actions: ['bedrock-mantle:ListModels'],
+      resources: [
+        `arn:${cdk.Aws.PARTITION}:bedrock-mantle:${props.mantleRegion ?? cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:project/*`,
+      ],
     }));
     uploadBucket.grantReadWrite(taskRole);
     webuiSecret.grantRead(taskRole);
