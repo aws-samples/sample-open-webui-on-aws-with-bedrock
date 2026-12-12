@@ -5,6 +5,7 @@ import * as apigwv2 from 'aws-cdk-lib/aws-apigatewayv2';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
+import * as iam from 'aws-cdk-lib/aws-iam';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
@@ -238,7 +239,7 @@ function handler(event) {
 
     // Ship the built SPA + a deploy-time config the app fetches at boot —
     // pool/client ids never get baked into the bundle (hygiene: no ids in git).
-    new s3deploy.BucketDeployment(this, 'Deploy', {
+    const deployment = new s3deploy.BucketDeployment(this, 'Deploy', {
       destinationBucket: siteBucket,
       // The function that copies the files logs each deployment.
       logRetention: logs.RetentionDays.ONE_MONTH,
@@ -255,6 +256,29 @@ function handler(event) {
         }),
       ],
     });
+
+    // Given a distribution, the construct library allows the function that
+    // copies the files to create and read invalidations on `*`, and has no
+    // setting for it (aws-cdk-lib 2.278.0 and 2.279.0). The function
+    // invalidates this one distribution, so the statement names it. A
+    // statement of only those actions on `*` is rewritten and no other;
+    // test/policy-statements holds the result, and says so if a later
+    // library writes the statement differently. The function and its role
+    // are one for every BucketDeployment of the stack: a second deployment
+    // with a distribution of its own needs that ARN here as well.
+    const invalidation = ['cloudfront:CreateInvalidation', 'cloudfront:GetInvalidation'];
+    const handlerPolicy = deployment.handlerRole.node.tryFindChild('DefaultPolicy')?.node.defaultChild;
+    if (!(handlerPolicy instanceof iam.CfnPolicy)) {
+      throw new Error('The role of the function that copies the console\'s files has no policy of the stack to narrow.');
+    }
+    handlerPolicy.addPropertyOverride('PolicyDocument.Statement', cdk.Lazy.any({
+      produce: () => (stack.resolve(handlerPolicy.policyDocument).Statement as any[]).map((statement) => {
+        const actions = ([] as string[]).concat(statement.Action ?? []);
+        const isInvalidation = statement.Effect === 'Allow' && statement.Resource === '*'
+          && actions.length > 0 && actions.every((action) => invalidation.includes(action));
+        return isInvalidation ? { ...statement, Resource: this.distribution.distributionArn } : statement;
+      }),
+    }));
 
     new cdk.CfnOutput(stack, 'ConsoleUrl', {
       value: this.consoleUrl,

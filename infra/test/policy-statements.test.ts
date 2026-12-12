@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: MIT-0
 //
-// Three things about the policies of a deployment, read from the templates
+// Five things about the policies of a deployment, read from the templates
 // the REAL composition root (bin/app.ts) synthesizes, with metering off and
 // with metering and the model refresher on.
 //
@@ -23,6 +23,10 @@
 //  - Each role that calls bedrock-mantle is allowed the actions it calls, on
 //    the account's projects, and no statement of any stack allows
 //    `bedrock-mantle:*`.
+//
+//  - The function that copies the console's files may create and read
+//    invalidations of the console's distribution, and no policy of any
+//    stack allows a role a CloudFront action on a resource with a wildcard.
 //
 // Credential-free, the same way as `npm run synth:offline`.
 
@@ -280,6 +284,66 @@ describe('what each role may do in bedrock-mantle', () => {
         expect(allowsOf(templates['OpenWebUI-Metering'], 'AWS::Lambda::Function', 'PricingRefresherFn')).toEqual([
           { Effect: 'Allow', Action: 'bedrock-mantle:ListModels', Resource: PROJECTS },
         ]);
+      });
+    }
+  });
+});
+
+describe('what may invalidate a distribution', () => {
+  useConsolePlaceholder();
+
+  const INVALIDATION = ['cloudfront:CreateInvalidation', 'cloudfront:GetInvalidation'];
+  /** The allows that reach a CloudFront action, by name or through a wildcard. */
+  const cloudfront = (statements: Statement[]) => statements.filter((s) => s.Effect === 'Allow' && (
+    s.NotAction !== undefined
+    || list(s.Action).some((pattern) => /^cloudfront:/i.test(pattern) || INVALIDATION.some((a) => covers(pattern, a)))
+  ));
+  /** Every identity policy statement of the stack: inline in a role, or in a policy of its own. */
+  const everyStatement = (template: Template): Statement[] => [
+    ...resourcesOfType(template, 'AWS::IAM::Role')
+      .flatMap(({ resource }) => (resource.Properties.Policies ?? []) as any[])
+      .flatMap((inline) => inline.PolicyDocument.Statement as Statement[]),
+    ...['AWS::IAM::Policy', 'AWS::IAM::ManagedPolicy', 'AWS::IAM::RolePolicy']
+      .flatMap((type) => resourcesOfType(template, type))
+      .flatMap(({ resource }) => resource.Properties.PolicyDocument.Statement as Statement[]),
+  ];
+  /** The managed policies the stack attaches by ARN, which this file cannot read. */
+  const attached = (template: Template): string[] => resourcesOfType(template, 'AWS::IAM::Role')
+    .flatMap(({ resource }) => (resource.Properties.ManagedPolicyArns ?? []) as unknown[])
+    .map((arn) => JSON.stringify(arn));
+
+  describe.each(CONFIGURATIONS)('%s', (name, configuration) => {
+    let templates: Record<string, Template>;
+    beforeAll(() => {
+      templates = templatesOf([...OFFLINE_ARGS, ...configuration]);
+    }, TIMEOUT);
+
+    test('no policy of any stack allows a role a CloudFront action on a resource with a wildcard', () => {
+      const wide = Object.entries(templates).flatMap(([stack, template]) => cloudfront(everyStatement(template))
+        .filter((s) => s.Resource === undefined || /[*?]/.test(JSON.stringify(s.Resource)))
+        .map((s) => ({ stack, ...s })));
+      expect(wide).toEqual([]);
+      // Nor does a managed policy attached by ARN, which would not be read above.
+      const named = Object.entries(templates).flatMap(([stack, template]) => attached(template)
+        .filter((arn) => /cloudfront|AdministratorAccess|PowerUserAccess/i.test(arn))
+        .map((arn) => `${stack}: ${arn}`));
+      expect(named).toEqual([]);
+    });
+
+    if (name !== 'metering off') {
+      test('the function that copies the console\'s files: invalidations of the console\'s distribution alone', () => {
+        const metering = templates['OpenWebUI-Metering'];
+        const deployments = resourcesOfType(metering, 'Custom::CDKBucketDeployment');
+        expect(deployments).toHaveLength(1);
+        const { DistributionId, ServiceToken } = deployments[0].resource.Properties;
+        // The distribution the function is told to invalidate is one of the stack.
+        expect(metering.Resources[DistributionId?.Ref]?.Type).toBe('AWS::CloudFront::Distribution');
+        const roleId = roleIdOf(metering.Resources[roleIdOf(ServiceToken)].Properties.Role);
+        expect(cloudfront(statementsOf(metering, roleId))).toEqual([{
+          Effect: 'Allow',
+          Action: ['cloudfront:GetInvalidation', 'cloudfront:CreateInvalidation'],
+          Resource: { 'Fn::Join': ['', ['arn:aws:cloudfront::111111111111:distribution/', DistributionId]] },
+        }]);
       });
     }
   });
