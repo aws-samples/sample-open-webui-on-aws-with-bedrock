@@ -5,13 +5,17 @@ administrator set, and what each writes the first time.
 
 The seeders write Open WebUI's `function` and `config` tables through
 psycopg2. The double below is that database: it answers exactly the
-statements the two files send and refuses any other, so a statement changed
-in a seeder fails here until the double is taught what it does."""
+statements the seeders send and refuses any other, so a statement changed
+in a seeder fails here until the double is taught what it does. It knows a
+transaction, the advisory lock the seeders take for the connection lists,
+and refuses a write to `config` by a connection that does not hold it."""
 
 import importlib.util
 import json
 import pathlib
+import random
 import sys
+import threading
 import types
 
 import pytest
@@ -31,8 +35,19 @@ def _load(name, monkeypatch, **env):
     return module
 
 
+class UniqueViolation(Exception):
+    """psycopg2.errors.UniqueViolation: a second row with a primary key."""
+
+
 class Database:
-    """Open WebUI's tables as the seeders see them."""
+    """Open WebUI's tables as the seeders see them.
+
+    `config` and `functions` hold what is committed. A connection inside a
+    transaction keeps its writes to `config` to itself until COMMIT, and
+    reads them back before what is committed (READ COMMITTED). An advisory
+    lock is held by one connection at a time for each key, to the end of
+    its transaction.
+    """
 
     def __init__(self, tables=("function", "config", "user")):
         self.tables = set(tables)
@@ -41,6 +56,11 @@ class Database:
         self.admins = []  # ids, oldest first
         self.connections = 0
         self.fail_connects = 0
+        self.locks = {}  # an advisory lock's key -> the connection that holds it
+        self.lock_keys = set()  # every key a lock was asked for with
+        self.config_writes = []  # (thread name, key) of each write to the config table
+        self.refused = []  # what the double refused: a seeder's main() catches every exception
+        self.schedule = None  # a Schedule, where seeders run as threads
 
     def connect(self):
         if self.fail_connects:
@@ -55,18 +75,106 @@ class Connection:
         self.db = db
         self.autocommit = False
         self.closed = False
+        self.pending = None  # inside a transaction: the config rows it wrote, not yet committed
+        self.lock_timeout = False  # SET LOCAL: for the transaction it is set in
 
     def cursor(self):
         assert self.autocommit, "the seeders rely on autocommit: nothing commits"
-        return Cursor(self.db)
+        return Cursor(self)
+
+    def end(self, commit):
+        """The end of a transaction, if one is open: its rows are kept or dropped, its lock is given up."""
+        if commit and self.pending:
+            self.db.config.update(self.pending)
+        self.pending = None
+        self.lock_timeout = False
+        for key in [key for key, holder in self.db.locks.items() if holder is self]:
+            del self.db.locks[key]
+
+    def lost(self):
+        """The server's side of a connection that went away: an open transaction is rolled back."""
+        self.end(commit=False)
+        self.closed = True
 
     def close(self):
-        self.closed = True
+        self.lost()
+
+
+class Schedule:
+    """Seeders as threads that take turns: one statement, then the next
+    thread named in `order` (one letter for each turn; once it is used up,
+    whoever has had the fewest turns). A thread whose turn it is not waits
+    at its next statement, so a run is the same every time. A thread that
+    asks for a lock while another connection holds it gets no turn until
+    that lock is free."""
+
+    def __init__(self, db, order):
+        self.db = db
+        self.order = list(order)
+        self.changed = threading.Condition()
+        self.waiting = {}  # thread name -> "turn", or the key of the lock it waits for
+        self.live = set()
+        self.current = None
+        self.turns = {}
+        self.errors = []
+        self.stuck = False
+        self.waited_for_the_lock = 0  # times a thread asked for the lock while another connection held it
+        db.schedule = self
+
+    def run(self, seeders):
+        """`seeders`: thread name -> the function it runs. Returns once all have ended."""
+        self.live = set(seeders)
+        self.turns = dict.fromkeys(seeders, 0)
+        threads = [threading.Thread(target=self._thread, args=(name, run), name=name, daemon=True) for name, run in seeders.items()]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        assert not any(thread.is_alive() for thread in threads), "a seeder did not end"
+        assert not self.stuck, "every seeder waited for a lock"
+
+    def _thread(self, name, run):
+        try:
+            run()
+        except BaseException as error:  # noqa: BLE001
+            self.errors.append((name, error))
+        finally:
+            with self.changed:
+                self.live.discard(name)
+                if self.current == name:
+                    self.current = None
+                self._pick()
+
+    def _pick(self):
+        if self.current is not None or not self.live or not self.live <= set(self.waiting):
+            return
+        able = sorted(n for n in self.live if self.waiting[n] == "turn" or self.waiting[n] not in self.db.locks)
+        if not able:
+            self.stuck = True
+        else:
+            while self.order and self.order[0] not in able:
+                self.order.pop(0)
+            self.current = self.order.pop(0) if self.order else min(able, key=lambda n: self.turns[n])
+            self.turns[self.current] += 1
+        self.changed.notify_all()
+
+    def turn(self, state="turn"):
+        """Called by a seeder's thread before each statement: the turn it had is over, wait for the next."""
+        name = threading.current_thread().name
+        with self.changed:
+            if self.current == name:
+                self.current = None
+            self.waiting[name] = state
+            self._pick()
+            if not self.changed.wait_for(lambda: self.current == name or self.stuck, timeout=30) or self.stuck:
+                raise RuntimeError("the schedule stopped")
+            del self.waiting[name]
 
 
 class Cursor:
-    def __init__(self, db):
-        self.db = db
+    def __init__(self, conn):
+        self.conn = conn
+        self.db = conn.db
         self.rows = []
 
     def __enter__(self):
@@ -79,8 +187,18 @@ class Cursor:
         return self.rows.pop(0) if self.rows else None
 
     def execute(self, sql, params=()):
-        db = self.db
-        text = " ".join(sql.split())
+        if self.db.schedule and threading.current_thread().name in self.db.schedule.live:
+            self.db.schedule.turn()
+        if self.conn.closed:
+            raise ConnectionError("the connection is closed")
+        try:
+            self._execute(" ".join(sql.split()), params)
+        except AssertionError as refused:
+            self.db.refused.append(str(refused))
+            raise
+
+    def _execute(self, text, params):
+        db, conn = self.db, self.conn
         if text == "SELECT to_regclass(%s)":
             name = params[0].removeprefix("public.")
             self.rows = [(name if name in db.tables else None,)]
@@ -97,18 +215,45 @@ class Cursor:
             kind = text.split("VALUES (%s, %s, %s, '", 1)[1].split("'", 1)[0]
             assert text.endswith(", %s, %s, %s, %s, %s, true, true)")
             function_id, owner, name, content, meta, created, updated, valves = params
-            assert function_id not in db.functions, "primary key"
+            if function_id in db.functions:
+                raise UniqueViolation("function_pkey")
             db.functions[function_id] = dict(
                 user_id=owner, name=name, type=kind, content=content, meta=json.loads(meta),
                 created_at=created, updated_at=updated, valves=json.loads(valves), is_active=True, is_global=True,
             )  # fmt: skip
+        elif text == "BEGIN ISOLATION LEVEL READ COMMITTED":
+            assert conn.pending is None, "a transaction inside a transaction"
+            conn.pending = {}
+        elif text == "SET LOCAL lock_timeout = '30s'":
+            assert conn.pending is not None, "SET LOCAL outside a transaction sets nothing"
+            conn.lock_timeout = True
+        elif text == "SELECT pg_advisory_xact_lock(%s)":
+            assert conn.pending is not None, "outside a transaction the lock ends with its own statement"
+            assert conn.lock_timeout, "a wait for the lock with no end"
+            db.lock_keys.add(params[0])
+            key = params[0]
+            if db.locks.get(key, conn) is not conn:
+                assert db.schedule, "another connection holds the lock and nothing here would end its transaction"
+                db.schedule.waited_for_the_lock += 1
+                while key in db.locks:
+                    db.schedule.turn(key)
+            db.locks[key] = conn
+        elif text == "COMMIT":
+            assert conn.pending is not None, "nothing to commit"
+            conn.end(commit=True)
+        elif text == "ROLLBACK":
+            conn.end(commit=False)
         elif text == "SELECT value FROM config WHERE key = %s":
-            self.rows = [(json.loads(json.dumps(db.config[params[0]])),)] if params[0] in db.config else []
+            assert conn in db.locks.values(), f"{params[0]} read by a connection that holds no lock"
+            rows = {**db.config, **(conn.pending or {})}
+            self.rows = [(json.loads(json.dumps(rows[params[0]])),)] if params[0] in rows else []
         elif text == (
             "INSERT INTO config (key, value, updated_at) VALUES (%s, %s, %s) "
             "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at"
         ):
-            db.config[params[0]] = json.loads(params[1])
+            assert conn in db.locks.values(), f"{params[0]} written by a connection that holds no lock"
+            db.config_writes.append((threading.current_thread().name, params[0]))
+            conn.pending[params[0]] = json.loads(params[1])
         else:
             raise AssertionError(f"a statement the double does not know: {text}")
 
@@ -378,6 +523,152 @@ def test_each_seeder_connects_with_what_the_database_url_says(name, url, expecte
     assert asked == [expected]
 
 
+# ── seeders of tasks that start together ────────────────────────────────────
+
+
+def _orders(names, count=120):
+    """Orders of turns, the same at every run: a seeder gets one to six
+    statements, then another does."""
+    rng = random.Random(239)
+    for _ in range(count):
+        order = []
+        while len(order) < 150:
+            order += [rng.choice(names)] * rng.randint(1, 6)
+        yield order
+
+
+def _run_together(monkeypatch, tmp_path, count, order):
+    db = Database()
+    names = "ABCD"[:count]
+    modules = [_seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY)[0] for _ in names]
+    schedule = Schedule(db, order)
+    schedule.run({name: module.main for name, module in zip(names, modules)})
+    return db, schedule
+
+
+def _fail_a_config_write(monkeypatch, module, db, after):
+    """The module's next write to the config table after `after` of them
+    fails, once, on a connection that stays. `then` gets each statement that
+    connection is sent afterwards, with whether it still held the lock."""
+    state = {"writes": 0, "failed": [], "then": [], "opened": []}
+    real_connect = db.connect
+
+    def connect():
+        conn = real_connect()
+        state["opened"].append(conn)
+        real_cursor = conn.cursor
+
+        def cursor():
+            cur = real_cursor()
+            real_execute = cur.execute
+
+            def execute(sql, params=()):
+                if state["failed"] and conn is state["failed"][0]:
+                    state["then"].append((" ".join(sql.split()), conn in db.locks.values()))
+                if sql.lstrip().startswith("INSERT INTO config"):
+                    if not state["failed"] and state["writes"] >= after:
+                        state["failed"].append(conn)
+                        raise ValueError("the statement failed")
+                    state["writes"] += 1
+                return real_execute(sql, params)
+
+            cur.execute = execute
+            return cur
+
+        conn.cursor = cursor
+        return conn
+
+    monkeypatch.setattr(module, "connect", connect)
+    return state
+
+
+@pytest.mark.parametrize("count", [2, 3, 4])
+def test_seeders_that_start_together_with_their_reads_and_writes_interleaved_add_each_connection_once(monkeypatch, tmp_path, count):
+    waited = 0
+    for number, order in enumerate(_orders("ABCD"[:count])):
+        db, schedule = _run_together(monkeypatch, tmp_path, count, list(order))
+        where = f"order {number}: {''.join(order[:60])}"
+        assert schedule.errors == [] and db.refused == [], where
+        # Each connection once, each address with its own settings and its own key.
+        assert db.config["openai.api_base_urls"] == [f"{GATEWAY}/v1"] * 2, where
+        assert [conf["prefix_id"] for _, conf in _gateway_connections(db)] == ["gw", "gwr"], where
+        assert sorted(db.config["openai.api_configs"]) == ["0", "1"], where
+        assert db.config["openai.api_keys"] == ["", ""], where
+        assert db.config["openai.enable"] is True and db.locks == {}, where
+        assert set(db.functions) == {"gateway_anthropic"}, where
+        # One seeder wrote the four rows; the others found them there.
+        assert len(db.config_writes) == 4 and len({name for name, _ in db.config_writes}) == 1, where
+        waited += schedule.waited_for_the_lock
+    # The orders are not all one seeder after another: in some, a seeder asked for the lock while another held it.
+    assert waited > 0
+
+
+def test_a_seeder_that_asks_for_the_lock_while_another_holds_it_reads_what_that_one_wrote(monkeypatch, tmp_path):
+    """One order by hand: A reads the three lists and stops before its
+    writes; B gets as far as it can; then each in turn."""
+    # A's first eleven statements: the function table, the function (three), the config table, BEGIN, the timeout, the lock, three reads.
+    db, schedule = _run_together(monkeypatch, tmp_path, 2, ["A"] * 11 + ["B"] * 40)
+    assert schedule.errors == [] and db.refused == []
+    assert schedule.waited_for_the_lock == 1
+    assert [conf["prefix_id"] for _, conf in _gateway_connections(db)] == ["gw", "gwr"]
+    assert db.config["openai.api_keys"] == ["", ""]
+    assert [name for name, _ in db.config_writes] == ["A"] * 4
+
+
+def test_the_seeder_takes_the_lock_before_it_reads_the_lists_and_gives_it_up(monkeypatch, tmp_path):
+    db = Database()
+    module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY)
+    module.main()
+    assert module.CONNECTIONS_LOCK == int.from_bytes(b"owuiconn", "big")
+    assert db.lock_keys == {module.CONNECTIONS_LOCK} and db.locks == {} and db.refused == []
+
+
+@pytest.mark.parametrize("written", [0, 1, 2, 3])
+def test_a_statement_that_fails_inside_the_transaction_is_followed_by_a_rollback_and_the_next_look_writes_all(monkeypatch, tmp_path, written):
+    db = Database()
+    module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY)
+    state = _fail_a_config_write(monkeypatch, module, db, after=written)
+    module.main()
+    # The first statement after the one that failed, sent while the lock was still held; nothing after it under the lock.
+    assert state["then"] == [("ROLLBACK", True)]
+    assert len(state["opened"]) == 2 and all(conn.closed for conn in state["opened"])
+    # The rows are the second look's: all four, none from the first.
+    assert len(db.config_writes) == written + 4 and len(db.config) == 4
+    assert [conf["prefix_id"] for _, conf in _gateway_connections(db)] == ["gw", "gwr"]
+    assert db.refused == [] and db.locks == {}
+
+
+@pytest.mark.parametrize("written", [1, 2, 3])
+def test_a_seeder_whose_connection_goes_between_two_of_its_writes_has_written_none(monkeypatch, tmp_path, written):
+    db = Database()
+    module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY, SEED_TIMEOUT="5")
+    real_connect = db.connect
+
+    def connect():
+        conn = real_connect()
+        real_cursor = conn.cursor
+
+        def cursor():
+            cur = real_cursor()
+            real_execute = cur.execute
+
+            def execute(sql, params=()):
+                if sql.lstrip().startswith("INSERT INTO config") and len(db.config_writes) >= written:
+                    conn.lost()
+                    raise ConnectionError("the database went away")
+                return real_execute(sql, params)
+
+            cur.execute = execute
+            return cur
+
+        conn.cursor = cursor
+        return conn
+
+    monkeypatch.setattr(module, "connect", connect)
+    module.main()
+    assert len(db.config_writes) == written and db.config == {} and db.locks == {}
+
+
 def test_the_double_refuses_a_statement_it_does_not_know():
     with pytest.raises(AssertionError):
-        Cursor(Database()).execute("DELETE FROM function")
+        Cursor(Connection(Database())).execute("DELETE FROM function")
