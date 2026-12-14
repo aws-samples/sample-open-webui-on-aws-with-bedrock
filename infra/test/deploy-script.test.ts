@@ -9,6 +9,11 @@
  * the real script against stand-ins for `aws`, `npx` and `npm` that record
  * every call, and hold it to what it is now: it prepares the input, runs
  * `cdk deploy`, and reads the stacks' outputs only from the file cdk wrote.
+ *
+ * One group runs the CDK CLI of infra/node_modules and the application
+ * itself in place of the `npx` stand-in, up to `cdk deploy` and with no
+ * credentials: what the CLI does with an application is not the stand-in's
+ * to say (`realCdk`).
  */
 import { spawn, spawnSync } from 'child_process';
 import { createHash } from 'crypto';
@@ -51,6 +56,7 @@ esac
 `,
   npx: `#!/bin/bash
 echo "npx $*" >> "$STUB_LOG"
+all=("$@")
 [ "$1" = "--no-install" ] && shift
 if [ "$1" = "cdk" ] && [ "$2" = "deploy" ]; then
   out=""; prev=""
@@ -59,6 +65,8 @@ if [ "$1" = "cdk" ] && [ "$2" = "deploy" ]; then
   env | grep '^AWS_' > "$STUB_LOG.env"
   exit "\${STUB_DEPLOY_RC:-0}"
 fi
+# A run with the CLI of infra/node_modules (realCdk): every other call is the real npx's.
+[ -n "$STUB_REAL_NPX" ] && exec "$STUB_REAL_NPX" "\${all[@]}"
 # The pinned CLI's bootstrap template, as far as the script reads it: the
 # version sits under the resource CdkBootstrapVersion, after another Value.
 if [ "$1" = "cdk" ] && [ "$2" = "bootstrap" ] && [ "$3" = "--show-template" ]; then
@@ -144,6 +152,11 @@ function run(opts: {
   /** Deploy with this named profile, whose exported credentials are `creds`. */
   profile?: string;
   creds?: string;
+  /**
+   * `npx` runs the CLI of infra/node_modules, and that CLI the application itself, for
+   * everything but `cdk deploy`; `aws`, `npm` and pip stay stand-ins. The run has no credentials.
+   */
+  realCdk?: boolean;
 }): Run {
   const dir = opts.dir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-script-'));
   for (const d of ['bin', 'infra', 'scripts', 'config', 'gateway/refresher']) {
@@ -159,6 +172,7 @@ function run(opts: {
   for (const [name, body] of Object.entries(STUBS)) {
     fs.writeFileSync(path.join(dir, 'bin', name), body, { mode: 0o755 });
   }
+  if (opts.realCdk) realInfra(path.join(dir, 'infra'));
   if (opts.resolver) fs.writeFileSync(path.join(dir, 'scripts', 'resolve-owui-image.py'), opts.resolver);
   fs.writeFileSync(path.join(dir, '.env'), opts.env ?? '');
   for (const [file, text] of Object.entries(opts.files ?? {})) fs.writeFileSync(path.join(dir, file), text);
@@ -190,6 +204,8 @@ function run(opts: {
       STUB_CLI_BOOTSTRAP: opts.cliBootstrap ?? '34',
       STUB_REAL_TEMPLATE: REAL_TEMPLATE,
       STUB_NPM_RC: String(opts.npmRc ?? 0),
+      STUB_REAL_NPX: opts.realCdk ? REAL_NPX : '',
+      ...(opts.realCdk ? NO_CREDENTIALS : {}),
       ...(opts.extraEnv ?? {}),
       STUB_LOG: log,
       STUB_COMPUTE: opts.compute ?? 'missing',
@@ -215,6 +231,24 @@ function run(opts: {
         .map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]),
     ),
   };
+}
+
+const REAL_NPX = spawnSync('bash', ['-c', 'command -v npx'], { encoding: 'utf-8' }).stdout.trim();
+// No credentials from the machine either (the rest of a run's environment is written out), and nothing sent.
+const NO_CREDENTIALS = { AWS_EC2_METADATA_DISABLED: 'true', CDK_DISABLE_CLI_TELEMETRY: 'true', CI: 'true' };
+
+/**
+ * Makes `infra` the application as the repository has it: its cdk.json and its code are
+ * copies, so that it reads the settings of this directory and not the checkout's
+ * (bin/app.ts looks beside itself); the installed packages are the checkout's.
+ */
+function realInfra(infra: string): void {
+  fs.mkdirSync(infra, { recursive: true });
+  fs.copyFileSync(path.join(REPO, 'infra', 'cdk.json'), path.join(infra, 'cdk.json'));
+  for (const d of ['bin', 'lib']) fs.cpSync(path.join(REPO, 'infra', d), path.join(infra, d), { recursive: true });
+  for (const f of ['node_modules', 'package.json', 'tsconfig.json']) {
+    if (!fs.existsSync(path.join(infra, f))) fs.symlinkSync(path.join(REPO, 'infra', f), path.join(infra, f));
+  }
 }
 
 const REAL_TEMPLATE = path.join(REPO, 'infra', 'node_modules', 'aws-cdk', 'lib', 'api', 'bootstrap', 'bootstrap-template.yaml');
@@ -1034,9 +1068,77 @@ describe('deploy.sh installs the lock file and bootstraps only when the account 
   ])('an account %s is bootstrapped before the deploy', (_what, accountBootstrap, cliBootstrap) => {
     const r = run({ config: saved, bootstrap: 'check', accountBootstrap, cliBootstrap });
     expect(r.status).toBe(0);
-    expect(bootstraps(r)).toEqual(['npx cdk bootstrap aws://111111111111/us-east-1']);
+    // The last argument is the empty --app.
+    expect(bootstraps(r)).toEqual(['npx cdk bootstrap aws://111111111111/us-east-1 --app ']);
     expect(before(r, 'npx cdk bootstrap aws://', 'npx cdk deploy')).toBe(true);
     expect(deploys(r)).toHaveLength(1);
+  });
+
+  test('a profile goes to cdk bootstrap after the empty --app', () => {
+    const r = run({ config: saved, bootstrap: 'check', profile: 'work', creds: 'export AWS_ACCESS_KEY_ID=AKIAEXAMPLE\nexport AWS_SECRET_ACCESS_KEY=example\n' });
+    expect(r.status).toBe(0);
+    expect(bootstraps(r)).toEqual(['npx cdk bootstrap aws://111111111111/us-east-1 --app  --profile work']);
+  });
+
+  // The stand-in cannot say what the CLI does with an application. These runs
+  // have the CLI the lock file installs and the application itself, as a first
+  // deployment has them: no address, no image, no bootstrap in the account.
+  // They have no credentials either, so the CLI ends at its first call to AWS:
+  // past the application, and before anything is made.
+  describe('cdk bootstrap builds no application (the pinned CLI itself)', () => {
+    const NO_ADDRESS = 'No application address';
+    const FIRST_AWS_CALL = 'Need to perform AWS calls for account 111111111111, but no credentials have been configured';
+
+    test.each([
+      ['infra/cdk.json', {}, {}],
+      // Alone: beside infra/cdk.json's, the CLI never took this one.
+      ['~/.cdk.json', { 'infra/cdk.json': '{}', '.cdk.json': '{"app": "echo RAN-HOME-APP; exit 7"}' }, {}],
+      ['CDK_APP too', {}, { CDK_APP: 'echo RAN-ENV-APP; exit 8' }],
+    ])('with an application named in %s, deploy.sh gets as far as the CLI\'s first AWS call', (_what, files, extraEnv) => {
+      const r = run({ realCdk: true, bootstrap: 'check', accountBootstrap: 'missing', files, extraEnv });
+      expect(r.out).not.toContain(NO_ADDRESS);
+      expect(r.out).not.toContain('No Open WebUI image given');
+      expect(r.out).not.toMatch(/RAN-(HOME|ENV)-APP|Subprocess exited/);
+      // The CLI gave its template's version with the application named, too.
+      expect(r.out).toMatch(/bootstrapping \(version \d+\)/);
+      expect(r.out).toContain(FIRST_AWS_CALL);
+      expect(r.status).not.toBe(0);
+      expect(r.out).not.toContain('CDK bootstrap complete');
+      expect(deploys(r)).toEqual([]);
+    }, 120_000);
+
+    // With CDK_VERBOSE the CLI prints each settings file it took, and the settings it works with.
+    const QUALIFIER = { '@aws-cdk/core:bootstrapQualifier': 'team1' };
+    const withQualifier = JSON.parse(fs.readFileSync(path.join(REPO, 'infra', 'cdk.json'), 'utf-8'));
+    Object.assign(withQualifier.context, QUALIFIER);
+    test.each([
+      ['infra/cdk.json', 'cdk.json', { 'infra/cdk.json': JSON.stringify(withQualifier) }],
+      ['infra/cdk.context.json', 'cdk.context.json', { 'infra/cdk.context.json': JSON.stringify(QUALIFIER) }],
+      ['~/.cdk.json', '~/.cdk.json', { '.cdk.json': JSON.stringify({ context: QUALIFIER }) }],
+    ])('a qualifier set in %s: the CLI that bootstraps took that file, and has no application', (_what, label, files: Record<string, string>) => {
+      const r = run({ realCdk: true, bootstrap: 'check', accountBootstrap: 'missing', files, extraEnv: { CDK_VERBOSE: '1' } });
+      expect(r.out).toContain('(/cdk-bootstrap/team1/version)');
+      const settings = /merged settings: \{\n([\s\S]*?)\n\}/.exec(r.out);
+      expect(settings).not.toBeNull();
+      expect(settings![1]).toMatch(/^ {2}app: '',$/m);
+      // The file's own block: its lines are indented, up to the brace that closes it.
+      const took = new RegExp(`\\] ${label.replace(/[.]/g, '\\.')}: \\{\\n(?: .*\\n)*? +"@aws-cdk/core:bootstrapQualifier": "team1"`);
+      expect(r.out).toMatch(took);
+      expect(r.out).not.toContain(NO_ADDRESS);
+      expect(r.out).toContain(FIRST_AWS_CALL);
+    }, 120_000);
+
+    test('the same CLI in the same directory, without the empty --app, builds the application and stops there', () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-script-'));
+      realInfra(path.join(dir, 'infra'));
+      const r = spawnSync(REAL_NPX, ['cdk', 'bootstrap', 'aws://111111111111/us-east-1'], {
+        cwd: path.join(dir, 'infra'), encoding: 'utf-8',
+        env: { PATH: process.env.PATH, HOME: dir, CDK_DEFAULT_ACCOUNT: '111111111111', CDK_DEFAULT_REGION: 'us-east-1', ...NO_CREDENTIALS },
+      });
+      expect(r.status).not.toBe(0);
+      expect(`${r.stdout}\n${r.stderr}`).toContain(NO_ADDRESS);
+      expect(`${r.stdout}\n${r.stderr}`).not.toContain(FIRST_AWS_CALL);
+    }, 120_000);
   });
 
   test('--bootstrap runs it on an account that is up to date, without the read', () => {

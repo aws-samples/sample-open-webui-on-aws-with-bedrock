@@ -698,13 +698,20 @@ bootstrap_needed() {
   log "CDK bootstrap in $ACCOUNT_ID/$AWS_REGION is at version $have (the pinned CLI brings $wanted): not run. --bootstrap runs it anyway."
   return 1
 }
+# `cdk bootstrap` gets an empty --app. Where its settings name an application
+# (infra/cdk.json does) the CLI builds that application before it bootstraps,
+# also for an environment given by name, and this one cannot be built yet: its
+# address, its image and the console build come further down, and a first
+# deployment has no address at all. With an empty --app the CLI has no
+# application, whatever cdk.json, ~/.cdk.json or CDK_APP name, and still reads
+# the context of those files, the bootstrap qualifier among them.
 if [[ "$SKIP_CDK_BOOTSTRAP" != "true" ]]; then
   header "CDK Bootstrap"
   if bootstrap_needed; then
     info "Bootstrapping CDK in $ACCOUNT_ID/$AWS_REGION..."
     cd "$INFRA_DIR"
     CDK_DEFAULT_ACCOUNT="$ACCOUNT_ID" CDK_DEFAULT_REGION="$AWS_REGION" \
-      $CDK bootstrap "aws://$ACCOUNT_ID/$AWS_REGION" ${CDK_PROFILE_ARGS[@]+"${CDK_PROFILE_ARGS[@]}"}
+      $CDK bootstrap "aws://$ACCOUNT_ID/$AWS_REGION" --app "" ${CDK_PROFILE_ARGS[@]+"${CDK_PROFILE_ARGS[@]}"}
     log "CDK bootstrap complete"
   fi
 fi

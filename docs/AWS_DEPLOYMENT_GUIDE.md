@@ -1090,6 +1090,12 @@ it when the bootstrap is managed elsewhere (a customised template, another
 team's pipeline). With a qualifier of your own, set
 `@aws-cdk/core:bootstrapQualifier` in the `context` of `infra/cdk.json`: the
 stacks, `cdk bootstrap` and the script's read then all use that qualifier.
+The script gives `cdk bootstrap` an empty `--app`, so that the CDK CLI does
+not build the stacks for it: a first deployment is bootstrapped before it has
+an address or an image. To bootstrap by hand in `infra/`, do the same
+(`npx cdk bootstrap aws://ACCOUNT/REGION --app ""`): without it the CLI builds
+the application first and, on a first deployment, stops at
+`No application address`.
 `--environment dev` (or `prod`) deploys the `OpenWebUI-Dev-*`
 (`OpenWebUI-Prod-*`) stacks, whose resources carry the environment's name, so
 that two deployments can share an account and region.
