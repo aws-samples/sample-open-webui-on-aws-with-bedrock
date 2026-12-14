@@ -51,6 +51,20 @@ case "$*" in
       denied)  echo "An error occurred (AccessDenied) when calling the DescribeStacks operation" >&2; exit 254;;
       *)       echo "$STUB_COMPUTE";;
     esac;;
+  # The Region's VPC Block Public Access: the mode and whether exclusions may be made, as --output text gives them.
+  *"ec2 describe-vpc-block-public-access-options"*)
+    case "\${STUB_VPC_BPA:-off}" in
+      denied)  echo "An error occurred (UnauthorizedOperation) when calling the DescribeVpcBlockPublicAccessOptions operation" >&2; exit 254;;
+      unknown) echo "aws: error: argument operation: Invalid choice, valid choices are:" >&2; exit 252;;
+      *)       printf '%s\t%s\n' "\${STUB_VPC_BPA:-off}" "\${STUB_VPC_BPA_EXCLUSIONS:-allowed}";;
+    esac;;
+  # The network stack's VPC ("None": no such stack) and a finished allow-bidirectional exclusion on it.
+  *"ec2 describe-vpcs"*)
+    [ "\${STUB_VPC:-None}" = denied ] && { echo "An error occurred (UnauthorizedOperation) when calling the DescribeVpcs operation" >&2; exit 254; }
+    echo "\${STUB_VPC:-None}";;
+  *"ec2 describe-vpc-block-public-access-exclusions"*)
+    [ "\${STUB_VPC_EXCLUSION:-None}" = denied ] && { echo "An error occurred (UnauthorizedOperation) when calling the DescribeVpcBlockPublicAccessExclusions operation" >&2; exit 254; }
+    echo "\${STUB_VPC_EXCLUSION:-None}";;
   *) echo "unexpected aws call: $*" >&2; exit 97;;
 esac
 `,
@@ -1184,6 +1198,227 @@ describe('deploy.sh installs the lock file and bootstraps only when the account 
       expect(help).toMatch(new RegExp(`^  ${flag} `, 'm'));
     }
     expect(guide).not.toContain('bootstraps the target account/region unless skipped');
+  });
+});
+
+describe('deploy.sh reads VPC Block Public Access before it makes anything', () => {
+  const saved = { openWebuiImage: DIGEST, appHost: HOST };
+  const VPC = 'vpc-0123456789abcdef0';
+  const EXCLUSION = 'vpcbpa-exclude-0123456789abcdef0';
+  const script = fs.readFileSync(path.join(REPO, 'deploy.sh'), 'utf-8');
+  const modeReads = (r: Run) => r.calls.filter((c) => c.includes('describe-vpc-block-public-access-options'));
+  const exclusionReads = (r: Run) => r.calls.filter((c) => c.includes('describe-vpc-block-public-access-exclusions'));
+  /** Nothing was written or made: no config file, no install, no bootstrap, no deploy.
+   *  (The preflight's read of the pinned CDK version is the one npx call before the check.) */
+  const nothingMade = (r: Run) => {
+    expect(r.calls.filter((c) => !c.startsWith('aws ') && c !== 'npx --no-install cdk --version')).toEqual([]);
+    expect(r.calls.filter((c) => /cloudformation (create|update|delete)|ecr |s3 /.test(c))).toEqual([]);
+    expect(fs.existsSync(path.join(r.dir, 'infra', 'deploy.config.json'))).toBe(false);
+  };
+  const ERROR_TEXT = "You can't update an endpoint group that has endpoints in a subnet with Block Public Access enabled";
+
+  test('off: one read, in the deployment\'s Region, before anything else is made, and the deploy goes on', () => {
+    const r = run({ config: saved, bootstrap: 'check' });
+    expect(r.status).toBe(0);
+    expect(modeReads(r)).toHaveLength(1);
+    expect(modeReads(r)[0]).toContain('--region us-east-1');
+    expect(r.out).toContain('VPC Block Public Access is off');
+    // Only the mode is read: nothing asks for the VPC or for exclusions.
+    expect(r.calls.filter((c) => c.includes('describe-vpcs'))).toEqual([]);
+    expect(exclusionReads(r)).toEqual([]);
+    const at = r.calls.indexOf(modeReads(r)[0]);
+    for (const made of ['npm ci', 'npx cdk bootstrap aws://', 'npx cdk deploy']) {
+      const first = r.calls.findIndex((c) => c.startsWith(made));
+      expect(first).toBeGreaterThan(at);
+    }
+    expect(deploys(r)).toHaveLength(1);
+    expect(deploys(r)[0]).toContain('--all');
+  });
+
+  test.each(['block-ingress', 'block-bidirectional'])('%s and no network stack yet: stops before anything is made and says what would fail and what to do', (mode) => {
+    const r = run({ args: ['--image', DIGEST], extraEnv: { STUB_VPC_BPA: mode } });
+    expect(r.status).toBe(1);
+    nothingMade(r);
+    expect(r.out).toContain(`InternetGatewayBlockMode: ${mode}`);
+    expect(r.out).toContain('OpenWebUI-Compute, the last stack');
+    expect(r.out).toContain('CloudFront VPC origin');
+    expect(r.out).toContain(ERROR_TEXT);
+    expect(r.out).toContain('There is no OpenWebUI-Network yet');
+    expect(r.out).toContain('--network-only');
+    expect(r.out).toContain('create-vpc-block-public-access-exclusion');
+    expect(r.out).toContain('--internet-gateway-exclusion-mode allow-bidirectional');
+    expect(r.out).toContain('--ignore-vpc-block-public-access');
+    expect(r.out).not.toContain('Deployment Summary');
+    // With no VPC there is no exclusion to look for.
+    expect(exclusionReads(r)).toEqual([]);
+  });
+
+  test('on, and the account may not make exclusions: says so, and offers no exclusion', () => {
+    const r = run({ config: saved, extraEnv: { STUB_VPC_BPA: 'block-ingress', STUB_VPC_BPA_EXCLUSIONS: 'not-allowed' } });
+    expect(r.status).toBe(1);
+    expect(deploys(r)).toEqual([]);
+    expect(r.out).toContain('ExclusionsAllowed: not-allowed');
+    expect(r.out).toContain('an account or Region where the mode is off');
+    expect(r.out).not.toContain('create-vpc-block-public-access-exclusion');
+    expect(r.out).not.toContain('with --network-only added');
+  });
+
+  test('on, the network stack is there and its VPC is not excluded: stops and names the VPC in the command', () => {
+    const r = run({ config: saved, extraEnv: { STUB_VPC_BPA: 'block-ingress', STUB_VPC: VPC } });
+    expect(r.status).toBe(1);
+    expect(deploys(r)).toEqual([]);
+    expect(r.calls.filter((c) => c.includes('describe-vpcs'))[0]).toContain('Name=tag:aws:cloudformation:stack-name,Values=OpenWebUI-Network');
+    expect(exclusionReads(r)).toHaveLength(1);
+    expect(exclusionReads(r)[0]).toContain(`:vpc/${VPC}'`);
+    expect(exclusionReads(r)[0]).toContain("InternetGatewayExclusionMode=='allow-bidirectional'");
+    expect(exclusionReads(r)[0]).toContain("State=='create-complete'");
+    expect(r.out).toContain(`The deployment's VPC ${VPC} holds no finished allow-bidirectional exclusion`);
+    expect(r.out).toContain(`--vpc-id ${VPC} --internet-gateway-exclusion-mode allow-bidirectional`);
+    expect(r.out).not.toContain('with --network-only added');
+  });
+
+  test('on, and the deployment\'s VPC is excluded: goes on, and says the exclusion is AWS\'s statement, not measured', () => {
+    const r = run({ config: saved, extraEnv: { STUB_VPC_BPA: 'block-ingress', STUB_VPC: VPC, STUB_VPC_EXCLUSION: EXCLUSION } });
+    expect(r.status).toBe(0);
+    expect(r.out).toContain(`The deployment's VPC ${VPC} is excluded from it (${EXCLUSION}, allow-bidirectional)`);
+    expect(r.out).toContain('has not measured it');
+    expect(deploys(r)).toHaveLength(1);
+    expect(deploys(r)[0]).toContain('--all');
+  });
+
+  test('a named environment looks for its own network stack', () => {
+    const r = run({
+      args: ['--environment', 'dev'], config: { devOpenWebuiImage: DIGEST, devAppHost: HOST },
+      stubOutputs: outputs('OpenWebUI-Dev-'), extraEnv: { STUB_VPC_BPA: 'block-ingress', STUB_VPC: VPC, STUB_VPC_EXCLUSION: EXCLUSION },
+    });
+    expect(r.status).toBe(0);
+    expect(r.calls.filter((c) => c.includes('describe-vpcs'))[0]).toContain('Values=OpenWebUI-Dev-Network');
+  });
+
+  test('on, and the exclusions cannot be read: stops and says which reads were refused', () => {
+    const refused: Record<string, string>[] = [{ STUB_VPC: 'denied' }, { STUB_VPC: VPC, STUB_VPC_EXCLUSION: 'denied' }];
+    for (const env of refused) {
+      const r = run({ config: saved, extraEnv: { STUB_VPC_BPA: 'block-bidirectional', ...env } });
+      expect(r.status).toBe(1);
+      expect(deploys(r)).toEqual([]);
+      expect(r.out).toContain('could not be read (ec2:DescribeVpcs,');
+      // What it offers is a way out of this state, not steps that end at the same stop.
+      expect(r.out).toContain('as an identity that may read them');
+      expect(r.out).not.toContain('Run this command again as it is');
+      expect(r.out).toContain('--ignore-vpc-block-public-access');
+      const go = run({ config: saved, args: ['--ignore-vpc-block-public-access'], extraEnv: { STUB_VPC_BPA: 'block-bidirectional', ...env } });
+      expect(go.status).toBe(0);
+      expect(deploys(go)).toHaveLength(1);
+    }
+  });
+
+  test('--network-only where the account may not make exclusions: goes on and says the VPC cannot be excluded', () => {
+    const r = run({ config: saved, args: ['--network-only'], extraEnv: { STUB_VPC_BPA: 'block-bidirectional', STUB_VPC_BPA_EXCLUSIONS: 'not-allowed' } });
+    expect(r.status).toBe(0);
+    expect(r.out).toContain('ExclusionsAllowed: not-allowed');
+    expect(r.out).toContain('under block-bidirectional this sample has not measured');
+    expect(deploys(r)).toHaveLength(1);
+  });
+
+  test('--ignore-vpc-block-public-access: says what will fail and goes on', () => {
+    const r = run({ config: saved, args: ['--ignore-vpc-block-public-access'], extraEnv: { STUB_VPC_BPA: 'block-ingress' } });
+    expect(r.status).toBe(0);
+    expect(r.out).toContain('InternetGatewayBlockMode: block-ingress');
+    expect(r.out).toContain('OpenWebUI-Compute, the last stack');
+    expect(r.out).toContain('--ignore-vpc-block-public-access: going on.');
+    expect(r.out).not.toContain('What you can do');
+    expect(deploys(r)).toHaveLength(1);
+  });
+
+  test('.env cannot say to go on, nor to deploy the network alone: both are flags only', () => {
+    const r = run({ config: saved, env: 'IGNORE_VPC_BPA=true\nNETWORK_ONLY=true\n', extraEnv: { STUB_VPC_BPA: 'block-ingress' } });
+    expect(r.status).toBe(1);
+    expect(deploys(r)).toEqual([]);
+    const off = run({ config: saved, env: 'NETWORK_ONLY=true\n' });
+    expect(off.status).toBe(0);
+    expect(deploys(off)[0]).toContain('--all');
+  });
+
+  test.each([
+    ['refused', 'denied'],
+    ['unknown to the AWS CLI', 'unknown'],
+    ['answered with a mode the script does not know', 'None'],
+  ])('the read is %s: says it could not read and goes on', (_name, answer) => {
+    const r = run({ config: saved, extraEnv: { STUB_VPC_BPA: answer } });
+    expect(r.status).toBe(0);
+    expect(modeReads(r)).toHaveLength(1);
+    expect(r.out).toContain('going on without the check');
+    expect(r.out).toContain('OpenWebUI-Compute fails at its CloudFront VPC origin');
+    expect(r.out).not.toContain('VPC Block Public Access is off');
+    expect(r.calls.filter((c) => c.includes('describe-vpcs'))).toEqual([]);
+    expect(deploys(r)).toHaveLength(1);
+  });
+
+  test('--network-only under the block: deploys the network stack alone, once, with the deploy\'s input, and names the VPC', () => {
+    const r = run({
+      args: ['--network-only', '--image', DIGEST], extraEnv: { STUB_VPC_BPA: 'block-ingress' },
+      stubOutputs: JSON.stringify({ 'OpenWebUI-Network': { VpcId: VPC } }),
+    });
+    expect(r.status).toBe(0);
+    expect(deploys(r)).toHaveLength(1);
+    expect(deploys(r)[0]).toMatch(/^npx cdk deploy OpenWebUI-Network /);
+    expect(deploys(r)[0]).not.toContain('--all');
+    expect(deploys(r)[0]).toContain(`-c openWebuiImage=${DIGEST}`);
+    expect(deploys(r)[0]).toContain('-c appHostPending=true');
+    expect(r.out).toContain(VPC);
+    expect(r.out).toContain('Then run the same command without --network-only');
+    expect(r.out).not.toContain('Deployment Complete');
+    // No address was made, so none is saved, and the block is not asked about twice.
+    expect(r.config.appHost).toBeUndefined();
+    expect(r.calls.filter((c) => c.includes('describe-vpcs'))).toEqual([]);
+    const at = r.calls.indexOf(deploys(r)[0]);
+    expect(r.calls.slice(at + 1).filter((c) => c.startsWith('aws '))).toEqual([]);
+  });
+
+  test('--network-only with a named environment deploys that environment\'s network stack', () => {
+    const r = run({
+      args: ['--network-only', '--environment', 'prod', '--image', DIGEST],
+      stubOutputs: JSON.stringify({ 'OpenWebUI-Prod-Network': { VpcId: VPC } }),
+    });
+    expect(r.status).toBe(0);
+    expect(deploys(r)).toHaveLength(1);
+    expect(deploys(r)[0]).toMatch(/^npx cdk deploy OpenWebUI-Prod-Network /);
+    expect(r.out).toContain(VPC);
+  });
+
+  test('a --network-only deploy that fails stops with its status', () => {
+    const r = run({ args: ['--network-only', '--image', DIGEST], deployRc: 1 });
+    expect(r.status).not.toBe(0);
+    expect(r.out).not.toContain('Network deployed');
+  });
+
+  test('the network stack the script names has the VpcId output it prints, and depends on no other stack', () => {
+    const network = fs.readFileSync(path.join(REPO, 'infra', 'lib', 'network-stack.ts'), 'utf-8');
+    expect(network).toMatch(/new cdk\.CfnOutput\(this, 'VpcId'/);
+    const app = fs.readFileSync(path.join(REPO, 'infra', 'bin', 'app.ts'), 'utf-8');
+    expect(app).toContain('new NetworkStack(app, `${prefix}Network`');
+    expect(app).not.toMatch(/networkStack\.addDependency/);
+  });
+
+  test('the guide and the help name the read, the error, both flags and the exclusion', () => {
+    const guide = fs.readFileSync(path.join(REPO, 'docs', 'AWS_DEPLOYMENT_GUIDE.md'), 'utf-8');
+    const flat = guide.replace(/\s+/g, ' ');
+    expect(script).toContain('ec2 describe-vpc-block-public-access-options');
+    expect(guide).toContain('aws ec2 describe-vpc-block-public-access-options');
+    expect(flat).toContain(ERROR_TEXT);
+    expect(script).toContain(ERROR_TEXT);
+    const help = run({ args: ['--help'] }).out;
+    for (const flag of ['--network-only', '--ignore-vpc-block-public-access']) {
+      expect(guide).toContain(`\`${flag}\``);
+      expect(help).toMatch(new RegExp(`^  ${flag}( |$)`, 'm'));
+    }
+    for (const action of ['ec2:DescribeVpcBlockPublicAccessOptions', 'ec2:DescribeVpcs', 'ec2:DescribeVpcBlockPublicAccessExclusions']) {
+      expect(guide).toContain(action);
+    }
+    expect(guide).toContain('--internet-gateway-exclusion-mode allow-bidirectional');
+    // The section the script's messages send the reader to.
+    expect(guide).toMatch(/^### VPC Block Public Access$/m);
+    expect(script).toContain('docs/AWS_DEPLOYMENT_GUIDE.md, "VPC Block Public Access"');
   });
 });
 

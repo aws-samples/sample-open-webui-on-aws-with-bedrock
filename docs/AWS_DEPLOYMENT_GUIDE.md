@@ -56,6 +56,112 @@ aws sts get-caller-identity --profile YOUR_PROFILE
 
 Treat an unknown account or role as a stop condition.
 
+### VPC Block Public Access
+
+[VPC Block Public Access](https://docs.aws.amazon.com/vpc/latest/userguide/security-vpc-bpa.html)
+is a setting of one account in one Region that blocks internet traffic through
+the internet gateways of every VPC there; an organization can set it for its
+accounts with a
+[declarative policy](https://docs.aws.amazon.com/organizations/latest/userguide/orgs_manage_policies_declarative_policies.html).
+Where it is on, this sample does not deploy as it is. Read it before the first
+deploy:
+
+```bash
+aws ec2 describe-vpc-block-public-access-options \
+  --profile YOUR_PROFILE --region YOUR_DEPLOYMENT_REGION \
+  --query 'VpcBlockPublicAccessOptions.[InternetGatewayBlockMode,ExclusionsAllowed,ManagedBy]' \
+  --output text
+```
+
+- `off`: nothing to do.
+- `block-ingress` or `block-bidirectional`: the deployment stops at its last
+  stack. `OpenWebUI-Compute` puts a CloudFront VPC origin on the internal load
+  balancer, and CloudFront refuses one in a subnet under the block. The stack
+  rolls back, and the stacks made before it stay up and billed
+  ([Troubleshooting](#compute-stack-fails-with-block-public-access-enabled)).
+
+What you can do where it is on:
+
+- **An exclusion for the deployment's VPC.** An exclusion takes one VPC or
+  subnet out of the block. The second value of the read says whether this
+  account may make one: with `not-allowed` its organization forbids them. An
+  exclusion is made in the account that owns the VPC, by someone allowed to
+  (`ec2:CreateVpcBlockPublicAccessExclusion`); the sample's stacks never make
+  one, because the block is a decision of whoever runs the account, and
+  opening it is theirs as well. The VPC is made by `OpenWebUI-Network`, so it
+  has to exist before it can be excluded:
+
+  1. Deploy the network stack alone. `--network-only` goes with the options of
+     your deploy command ([Deploy](#deploy)); it makes `OpenWebUI-Network`,
+     prints the VPC's id and stops.
+
+     ```bash
+     ./deploy.sh --image-latest --profile YOUR_PROFILE --region us-east-1 --network-only
+     ```
+
+  2. Have the VPC excluded, in both directions:
+
+     ```bash
+     aws ec2 create-vpc-block-public-access-exclusion \
+       --profile YOUR_PROFILE --region us-east-1 \
+       --vpc-id vpc-XXXXXXXXXXXXXXXXX \
+       --internet-gateway-exclusion-mode allow-bidirectional
+     ```
+
+  3. Wait until its `State` is `create-complete`:
+
+     ```bash
+     aws ec2 describe-vpc-block-public-access-exclusions \
+       --profile YOUR_PROFILE --region us-east-1 --max-results 100 \
+       --query 'VpcBlockPublicAccessExclusions[].[ExclusionId,ResourceArn,InternetGatewayExclusionMode,State]' \
+       --output text
+     ```
+
+  4. Run the deploy command again, without `--network-only`.
+
+- **Another account or Region** where the mode is `off`.
+
+`deploy.sh` makes the same read before it creates or writes anything
+(`ec2:DescribeVpcBlockPublicAccessOptions`). With `off` it goes on. With a
+block it looks for the VPC of `OpenWebUI-Network` (`ec2:DescribeVpcs`) and for
+a finished `allow-bidirectional` exclusion on that VPC
+(`ec2:DescribeVpcBlockPublicAccessExclusions`): with one it goes on, without
+one it says what will fail and what to do, and stops. `--network-only` is not
+stopped. `--ignore-vpc-block-public-access` makes the script go on whatever it
+found: use it when subnets are excluded instead of the VPC (the script reads
+only an exclusion of the VPC itself), or when the read of exclusions is
+refused to the deploying role. When the first read is refused, or the
+installed AWS CLI does not know the call, the script says that it could not
+read the setting and goes on. A deployment role that lists its actions needs
+the three named here for the check to decide anything.
+
+What was measured, and what is AWS's statement:
+
+- Measured (us-east-1, 2026-12-14, `block-ingress`, no exclusion): the VPC
+  origin is refused, `OpenWebUI-Compute` ends in `ROLLBACK_COMPLETE` and the
+  other stacks are created.
+- Not measured with this sample: that Compute completes once the VPC holds an
+  `allow-bidirectional` exclusion. It is AWS's statement: AWS lists CloudFront
+  VPC origins among what the block stops
+  ([AWS service impact and support](https://docs.aws.amazon.com/vpc/latest/userguide/security-vpc-bpa-basics.html)),
+  says that CloudFront sends no connection to a subnet under it
+  ([CloudFront FAQ, "How does VPC origins work with AWS VPC Block Public Access?"](https://aws.amazon.com/cloudfront/faqs/)),
+  and tells those who use the block to exclude the VPC or the origin's private
+  subnets before they make a VPC origin
+  ([Migrate Amazon CloudFront public origins to private VPC origins, Prerequisites](https://aws.amazon.com/blogs/networking-and-content-delivery/migrate-amazon-cloudfront-public-origins-to-private-vpc-origins/)).
+- Not measured: `block-bidirectional`. AWS's documentation says that it also
+  blocks traffic through NAT gateways, which is how the tasks pull the Open
+  WebUI image and reach the services that have no VPC endpoint here
+  ([Network](#network-nat-gateways-and-vpc-endpoints)), so without an
+  exclusion more than the VPC origin would fail, and whether
+  `OpenWebUI-Network` itself deploys under it is not measured either.
+- Not measured: an `allow-egress` exclusion. AWS describes it as leaving
+  inbound traffic blocked, which is why the steps above ask for
+  `allow-bidirectional`.
+- AWS also states that turning the block on for the subnets of a VPC origin
+  that already serves ends CloudFront's connections to it: a deployment that
+  runs stops answering until its VPC is excluded.
+
 ### Region and model prerequisites
 
 The script defaults to `us-east-1`, the documented region for the full
@@ -1161,6 +1267,10 @@ an address or an image. To bootstrap by hand in `infra/`, do the same
 (`npx cdk bootstrap aws://ACCOUNT/REGION --app ""`): without it the CLI builds
 the application first and, on a first deployment, stops at
 `No application address`.
+Before any of this the script reads the Region's VPC Block Public Access and
+stops when it is on and the deployment's VPC is not excluded;
+`--network-only` and `--ignore-vpc-block-public-access` belong to that case:
+[VPC Block Public Access](#vpc-block-public-access).
 `--environment dev` (or `prod`) deploys the `OpenWebUI-Dev-*`
 (`OpenWebUI-Prod-*`) stacks, whose resources carry the environment's name, so
 that two deployments can share an account and region.
@@ -1169,7 +1279,10 @@ that two deployments can share an account and region.
 
 The supported script:
 
-1. validates local tools, AWS credentials, account, and configuration;
+1. validates local tools, AWS credentials, account, and configuration, and
+   reads the Region's [VPC Block Public Access](#vpc-block-public-access):
+   where it is on and the deployment's VPC is not excluded, the script stops
+   here, before it has written or created anything;
 2. checks the application settings in `.env` and keeps them in
    `infra/deploy.config.json`;
 3. installs the CDK dependencies as `infra/package-lock.json` names them
@@ -1186,7 +1299,9 @@ The supported script:
    `infra/deploy.config.json`;
 7. finds the application's address (below); and
 8. runs `cdk deploy --all` with the selected feature/sizing contexts and
-   prints the stacks' outputs from the file `cdk deploy` wrote.
+   prints the stacks' outputs from the file `cdk deploy` wrote. With
+   `--network-only` it deploys `OpenWebUI-Network` in place of `--all`, prints
+   the VPC's id and ends: no second run follows.
 
 The script ends there. It makes no call to AWS after `cdk deploy`: the task
 definition, the app client and the service are what CloudFormation deployed.
@@ -1861,6 +1976,43 @@ aws cloudformation wait stack-delete-complete \
 Deleting `OpenWebUI-Compute` is not a data operation — Aurora, Cognito, the
 upload bucket, and the metering table belong to the other stacks. Confirm those
 stacks are still `CREATE_COMPLETE`, then re-run the same deploy command.
+
+### Compute stack fails with `Block Public Access enabled`
+
+The create of `OpenWebUI-Compute` fails at the resource `VpcOrigin`
+(`AWS::CloudFront::VpcOrigin`), and CloudFormation's events give its reason
+as:
+
+```text
+You can't update an endpoint group that has endpoints in a subnet with Block Public Access enabled
+```
+
+The distribution fails with it, no ECS service or task is made, and the stack
+rolls back to `ROLLBACK_COMPLETE`. The other stacks are complete and billed.
+[VPC Block Public Access](#vpc-block-public-access) is on in the Region and
+the deployment's VPC is not excluded from it; `deploy.sh` stops before this
+unless it could not read the setting, read a mode it does not know, or was
+run with `--ignore-vpc-block-public-access`. Confirm it:
+
+```bash
+aws ec2 describe-vpc-block-public-access-options \
+  --profile "$PROFILE" --region "$REGION" \
+  --query 'VpcBlockPublicAccessOptions.[InternetGatewayBlockMode,ExclusionsAllowed]' \
+  --output text
+```
+
+Then one of two:
+
+- **Go on in this account and Region.** The VPC exists now: its id is the
+  `VpcId` output of `OpenWebUI-Network`. Have it excluded as in
+  [VPC Block Public Access](#vpc-block-public-access), steps 2 and 3. A stack
+  whose first create rolled back cannot be updated, so delete
+  `OpenWebUI-Compute` with the `delete-stack` and `wait` commands of the
+  section above, "A failed create leaves the stack in `ROLLBACK_FAILED`" (it
+  holds no data), and run the same deploy command again.
+- **Leave.** Where the account allows no exclusion (`not-allowed`), or nobody
+  will make one, remove the stacks that are left with [Cleanup](#cleanup) and
+  deploy in an account or Region where the mode is `off`.
 
 ### Sign-in redirects or reports `redirect_mismatch`
 

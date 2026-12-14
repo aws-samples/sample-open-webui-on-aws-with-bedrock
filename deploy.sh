@@ -60,6 +60,8 @@ FORCE_CDK_BOOTSTRAP=false
 ENVIRONMENT=""
 APP_HOST=""
 IMAGE_LATEST=false
+NETWORK_ONLY=false
+IGNORE_VPC_BPA=false
 
 # Colors
 RED='\033[0;31m'
@@ -100,6 +102,14 @@ Options:
                         already at the version the pinned CDK CLI brings
   --skip-bootstrap     Never run "cdk bootstrap", and do not read the version
                         (default: one read, and bootstrap only when it is needed)
+  --network-only       Deploy the network stack alone and stop: the VPC, which
+                        an exclusion from VPC Block Public Access has to name
+                        before the other stacks are made (see the guide,
+                        "VPC Block Public Access")
+  --ignore-vpc-block-public-access
+                        Deploy although VPC Block Public Access is on in the
+                        Region and the script found no exclusion for the
+                        deployment's VPC (default: stop before anything is made)
   --metering           Enable the opt-in metering/quota module (docs/METERING.md)
   --metering-mode MODE  Metering decision mode: enforce (default) or observe
   --metering-gsi-phase N
@@ -156,6 +166,8 @@ while [[ $# -gt 0 ]]; do
     --app-host)      APP_HOST="$2"; shift 2;;
     --bootstrap)     FORCE_CDK_BOOTSTRAP=true; shift;;
     --skip-bootstrap) SKIP_CDK_BOOTSTRAP=true; shift;;
+    --network-only)  NETWORK_ONLY=true; shift;;
+    --ignore-vpc-block-public-access) IGNORE_VPC_BPA=true; shift;;
     --env-only|--skip-cdk)
       err "$1 was removed: this script no longer changes the service outside CloudFormation."
       err "Edit .env and run ./deploy.sh; cdk deploy rolls the service to the new settings."
@@ -176,7 +188,7 @@ done
 # ── Load .env file ──────────────────────────────────────────
 # These are set by flags only: a line of the same name in .env is not read
 # (ENVIRONMENT=dev there would otherwise choose the stacks).
-FLAGS_ONLY=" ENVIRONMENT APP_HOST IMAGE_LATEST ENV_FILE ENV_FILE_GIVEN ENV_FILE_IMAGE FORCE_CDK_BOOTSTRAP "
+FLAGS_ONLY=" ENVIRONMENT APP_HOST IMAGE_LATEST ENV_FILE ENV_FILE_GIVEN ENV_FILE_IMAGE FORCE_CDK_BOOTSTRAP NETWORK_ONLY IGNORE_VPC_BPA "
 ENV_FILE_IMAGE=""
 load_env_file() {
   if [[ -f "$ENV_FILE" ]]; then
@@ -572,6 +584,147 @@ if [[ "$CDK_ACCOUNT_ID" != "$ACCOUNT_ID" ]]; then
   exit 1
 fi
 
+# ── VPC Block Public Access ─────────────────────────────────
+# A Region-wide setting of the account, often set for it by its organization
+# (a declarative policy). While it is on, CloudFront refuses the VPC origin
+# that ${STACK_PREFIX}Compute puts on the internal load balancer ("You can't
+# update an endpoint group that has endpoints in a subnet with Block Public
+# Access enabled"), and Compute is the last stack: it fails after the others
+# are up and billed. So the mode is read here, before anything is made.
+#   off                 the deploy goes on.
+#   not off             the deploy stops, unless the deployment's VPC (the one
+#                       ${STACK_PREFIX}Network made) holds an allow-bidirectional
+#                       exclusion, the run is --network-only (which makes that
+#                       VPC and nothing else), or the operator said
+#                       --ignore-vpc-block-public-access.
+#   no answer           (the read is refused, or this AWS CLI does not know
+#                       the call) the script says so and goes on.
+# The script never makes an exclusion: the block is someone's decision, and
+# opening it is theirs too.
+VPC_BPA_GUIDE='docs/AWS_DEPLOYMENT_GUIDE.md, "VPC Block Public Access"'
+vpc_bpa_options() {
+  aws_cmd ec2 describe-vpc-block-public-access-options \
+    --query 'VpcBlockPublicAccessOptions.[InternetGatewayBlockMode,ExclusionsAllowed]' \
+    --output text 2>/dev/null
+}
+# The VPC of this deployment's network stack; nothing when there is none yet.
+deployment_vpc() {
+  local vpc
+  vpc=$(aws_cmd ec2 describe-vpcs \
+    --filters "Name=tag:aws:cloudformation:stack-name,Values=${STACK_PREFIX}Network" \
+    --query 'Vpcs[0].VpcId' --output text 2>/dev/null) || return 1
+  vpc="${vpc%$'\r'}"
+  [[ "$vpc" =~ ^vpc-[0-9a-f]+$ ]] && echo "$vpc"
+  return 0
+}
+# The id of a finished allow-bidirectional exclusion on that VPC, if any. An
+# exclusion of single subnets is not read: which subnets would be enough is
+# not this script's to judge.
+vpc_bpa_exclusion() {
+  local found
+  found=$(aws_cmd ec2 describe-vpc-block-public-access-exclusions --max-results 1000 \
+    --query "VpcBlockPublicAccessExclusions[?ends_with(ResourceArn || '', ':vpc/$1') && InternetGatewayExclusionMode=='allow-bidirectional' && (State=='create-complete' || State=='update-complete')].ExclusionId | [0]" \
+    --output text 2>/dev/null) || return 1
+  found="${found%$'\r'}"
+  [[ "$found" =~ ^[A-Za-z0-9-]+$ && "$found" != "None" ]] && echo "$found"
+  return 0
+}
+check_vpc_block_public_access() {
+  local answer mode exclusions_allowed vpc="" exclusion="" exclusions_read=true
+  if ! answer="$(vpc_bpa_options)"; then
+    warn "Could not read VPC Block Public Access in $ACCOUNT_ID/$AWS_REGION (most often ec2:DescribeVpcBlockPublicAccessOptions"
+    warn "is refused, or this AWS CLI does not know the call): going on without the check."
+    warn "If it is on, ${STACK_PREFIX}Compute fails at its CloudFront VPC origin: $VPC_BPA_GUIDE."
+    return 0
+  fi
+  read -r mode exclusions_allowed <<< "${answer%$'\r'}" || true
+  case "$mode" in
+    off) log "VPC Block Public Access is off in $ACCOUNT_ID/$AWS_REGION"; return 0;;
+    block-ingress|block-bidirectional) ;;
+    *)
+      warn "VPC Block Public Access in $ACCOUNT_ID/$AWS_REGION: the read gave no mode this script knows ('$mode'): going on without the check."
+      warn "If it is on, ${STACK_PREFIX}Compute fails at its CloudFront VPC origin: $VPC_BPA_GUIDE."
+      return 0;;
+  esac
+
+  warn "VPC Block Public Access is on in $ACCOUNT_ID/$AWS_REGION (InternetGatewayBlockMode: $mode)."
+  if [[ "$NETWORK_ONLY" == "true" ]]; then
+    info "--network-only: this run makes ${STACK_PREFIX}Network alone, which has no CloudFront VPC origin."
+    if [[ "$mode" == "block-bidirectional" ]]; then
+      info "Whether ${STACK_PREFIX}Network deploys under block-bidirectional this sample has not measured."
+    fi
+    if [[ "$exclusions_allowed" == "not-allowed" ]]; then
+      warn "This account may not make exclusions (ExclusionsAllowed: not-allowed), so the VPC this run makes"
+      warn "(with its NAT gateways, billed) cannot be excluded until whoever set that allows it."
+    fi
+    return 0
+  fi
+  if vpc="$(deployment_vpc)"; then
+    if [[ -n "$vpc" ]]; then
+      exclusion="$(vpc_bpa_exclusion "$vpc")" || exclusions_read=false
+    fi
+  else
+    exclusions_read=false
+  fi
+  if [[ -n "$exclusion" ]]; then
+    log "The deployment's VPC $vpc is excluded from it ($exclusion, allow-bidirectional): going on."
+    info "That a VPC origin is accepted under such an exclusion is AWS's statement; this sample has not measured it."
+    return 0
+  fi
+
+  local go_on=false
+  [[ "$IGNORE_VPC_BPA" == "true" ]] && go_on=true
+  bpa_say() { if [[ "$go_on" == "true" ]]; then warn "$*"; else err "$*"; fi; }
+  bpa_say "${STACK_PREFIX}Compute, the last stack, puts a CloudFront VPC origin on the internal load balancer,"
+  bpa_say "and CloudFront refuses one in a subnet under the block. CloudFormation then shows:"
+  bpa_say "  You can't update an endpoint group that has endpoints in a subnet with Block Public Access enabled"
+  bpa_say "Compute rolls back, and the stacks made before it stay up and billed."
+  if [[ "$exclusions_read" != "true" ]]; then
+    bpa_say "Whether the deployment's VPC is excluded could not be read (ec2:DescribeVpcs,"
+    bpa_say "ec2:DescribeVpcBlockPublicAccessExclusions)."
+  elif [[ -n "$vpc" ]]; then
+    bpa_say "The deployment's VPC $vpc holds no finished allow-bidirectional exclusion."
+  else
+    bpa_say "There is no ${STACK_PREFIX}Network yet, so no VPC an exclusion could name."
+  fi
+  if [[ "$go_on" == "true" ]]; then
+    warn "--ignore-vpc-block-public-access: going on."
+    return 0
+  fi
+  local as="--region $AWS_REGION"
+  [[ -n "${AWS_PROFILE:-}" ]] && as="--profile $AWS_PROFILE $as"
+  err "What you can do:"
+  if [[ "$exclusions_read" != "true" ]]; then
+    err "  Run this command as an identity that may read them (the two actions above), or, if the VPC"
+    err "  that ${STACK_PREFIX}Network made is already excluded (allow-bidirectional), add"
+    err "  --ignore-vpc-block-public-access. If there is no ${STACK_PREFIX}Network yet: --network-only makes it,"
+    err "  and whoever may do that in this account then excludes its VPC:"
+    err "       aws ec2 create-vpc-block-public-access-exclusion $as \\"
+    err "         --vpc-id <the VPC> --internet-gateway-exclusion-mode allow-bidirectional"
+    err "  Or deploy in an account or Region where the mode is off."
+  elif [[ "$exclusions_allowed" == "not-allowed" ]]; then
+    err "  This account may not make exclusions (ExclusionsAllowed: not-allowed, set by its organization)."
+    err "  Deploy in an account or Region where the mode is off, or ask whoever set the block."
+  else
+    if [[ -z "$vpc" ]]; then
+      err "  1. Run this command again with --network-only added: it makes ${STACK_PREFIX}Network, the VPC, and stops."
+      err "  2. Have the VPC excluded by whoever may do that in this account:"
+      err "       aws ec2 create-vpc-block-public-access-exclusion $as \\"
+      err "         --vpc-id <the VPC> --internet-gateway-exclusion-mode allow-bidirectional"
+      err "  3. Run this command again as it is."
+    else
+      err "  1. Have the VPC excluded by whoever may do that in this account:"
+      err "       aws ec2 create-vpc-block-public-access-exclusion $as \\"
+      err "         --vpc-id $vpc --internet-gateway-exclusion-mode allow-bidirectional"
+      err "  2. Run this command again as it is, once the exclusion's State is create-complete."
+    fi
+    err "  Or deploy in an account or Region where the mode is off."
+  fi
+  err "To deploy as things are: --ignore-vpc-block-public-access. More: $VPC_BPA_GUIDE."
+  exit 1
+}
+check_vpc_block_public_access
+
 # ── Summary ─────────────────────────────────────────────────
 header "Deployment Summary"
 
@@ -580,12 +733,16 @@ echo -e "  AWS Region:     ${BOLD}$AWS_REGION${NC}"
 echo -e "  Account ID:     ${BOLD}$ACCOUNT_ID${NC}"
 echo -e "  Domain:         ${BOLD}${APP_DOMAIN:-<CloudFront default>}${NC}"
 echo -e "  .env file:      ${BOLD}${ENV_FILE}${NC}"
-echo -e "  Stacks:         ${BOLD}${STACK_PREFIX}*${NC}"
+if [[ "$NETWORK_ONLY" == "true" ]]; then
+  echo -e "  Stacks:         ${BOLD}${STACK_PREFIX}Network alone (--network-only)${NC}"
+else
+  echo -e "  Stacks:         ${BOLD}${STACK_PREFIX}*${NC}"
+fi
 echo -e "  Fargate CPU:    ${BOLD}$FARGATE_CPU${NC}"
 echo -e "  Fargate Memory: ${BOLD}${FARGATE_MEMORY} MiB${NC}"
 echo -e "  Self sign-up:   ${BOLD}$SELF_SIGNUP${NC}"
 echo -e "  Web ACL (WAF):  ${BOLD}$WAF${NC}"
-if [[ "$SERVICE_STOPPED" == "on" ]]; then
+if [[ "$SERVICE_STOPPED" == "on" && "$NETWORK_ONLY" != "true" ]]; then
   echo -e "  Service:        ${BOLD}${RED}stopped: deployed with no task (desired count 0)${NC}"
 fi
 echo -e "  Group check:    ${BOLD}${GATEWAY_GROUP_CHECK:-on unless infra/deploy.config.json says off}${NC}"
@@ -745,7 +902,9 @@ bash "$SCRIPT_DIR/scripts/vendor-gateway-packages.sh" ${VENDOR_ARGS[@]+"${VENDOR
 header "CDK Deploy"
 cd "$INFRA_DIR"
 
-if [[ "$METERING" == "on" ]]; then
+if [[ "$NETWORK_ONLY" == "true" ]]; then
+  info "Deploying ${STACK_PREFIX}Network alone (--network-only)."
+elif [[ "$METERING" == "on" ]]; then
   info "Deploying the five base stacks plus opt-in Metering (CDK resolves dependencies)."
 else
   info "Deploying the five base stacks (CDK resolves dependencies)."
@@ -906,16 +1065,33 @@ APPROVAL="$([ "$SKIP_CONFIRM" = "true" ] && echo never || echo broadening)"
 
 # ${arr[@]+...} expansion: bash <4.4 treats an empty array as unset under
 # set -u, so a bare "${REFRESH_CTX[@]}" would abort default deploys on macOS.
+# Its arguments say which stacks: --all, or one stack's name.
 run_cdk_deploy() {
   CDK_DEFAULT_ACCOUNT="$ACCOUNT_ID" CDK_DEFAULT_REGION="$AWS_REGION" \
-    $CDK deploy --all ${ENVIRONMENT_CTX[@]+"${ENVIRONMENT_CTX[@]}"} "${METERING_CTX[@]}" "${SIGNUP_CTX[@]}" "${WAF_CTX[@]}" "${STOPPED_CTX[@]}" \
+    $CDK deploy "$@" ${ENVIRONMENT_CTX[@]+"${ENVIRONMENT_CTX[@]}"} "${METERING_CTX[@]}" "${SIGNUP_CTX[@]}" "${WAF_CTX[@]}" "${STOPPED_CTX[@]}" \
     ${GROUP_CHECK_CTX[@]+"${GROUP_CHECK_CTX[@]}"} \
     ${REFRESH_CTX[@]+"${REFRESH_CTX[@]}"} "${IMAGE_CTX[@]}" "${SIZE_CTX[@]}" \
     ${ADDRESS_CTX[@]+"${ADDRESS_CTX[@]}"} ${CDK_PROFILE_ARGS[@]+"${CDK_PROFILE_ARGS[@]}"} \
     --outputs-file "$OUTPUTS_FILE" --require-approval "$APPROVAL"
 }
 
-run_cdk_deploy
+# --network-only: the one stack that depends on no other, with the same
+# input as a whole deploy (the application is built whole either way), and
+# nothing after it: no second run follows, and no address is read back.
+if [[ "$NETWORK_ONLY" == "true" ]]; then
+  run_cdk_deploy "${STACK_PREFIX}Network"
+  log "CDK deploy complete: ${STACK_PREFIX}Network"
+  NETWORK_VPC=$(deployed_output "$OUTPUTS_FILE" "${STACK_PREFIX}Network" "VpcId")
+  header "Network deployed (--network-only)"
+  echo -e "  ${GREEN}VPC:${NC}  ${BOLD}${NETWORK_VPC:-<not in $OUTPUTS_FILE: read the VpcId output of ${STACK_PREFIX}Network>}${NC}"
+  echo ""
+  info "Nothing else is deployed. Where VPC Block Public Access is on, have this VPC excluded"
+  info "(allow-bidirectional) before the next run: $VPC_BPA_GUIDE."
+  info "Then run the same command without --network-only."
+  exit 0
+fi
+
+run_cdk_deploy --all
 log "CDK deploy complete"
 
 CF_DOMAIN=$(deployed_output "$OUTPUTS_FILE" "${STACK_PREFIX}Compute" "DistributionDomainName")
@@ -931,7 +1107,7 @@ if [[ "$APP_HOST_PENDING" == "true" ]]; then
   config_set "$APP_HOST_KEY" "$APP_HOST"
   ADDRESS_CTX=(-c "appHost=${APP_HOST}")
   info "Application address: https://$APP_HOST (saved in $DEPLOY_CONFIG)"
-  run_cdk_deploy
+  run_cdk_deploy --all
   log "Second CDK deploy complete"
 fi
 
