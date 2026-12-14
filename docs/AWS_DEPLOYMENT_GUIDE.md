@@ -349,7 +349,7 @@ A value a setting does not take stops the synthesis.
 | `redisSnapshotRetentionDays` | `0` | `0` to `35` | Days ElastiCache keeps each daily snapshot of the Redis node. `0`, the default, takes no snapshot. |
 | `redisSnapshotNode` | unset | a node id | The Redis node the snapshot is taken from. Only for turning snapshots on in a deployment that exists (below); refused while `redisSnapshotRetentionDays` is `0`. |
 | `redisFailover` | `off` | `on`, `off` | `on` adds a second Redis node in another Availability Zone and lets ElastiCache promote it when the first fails. |
-| `redisAccessControl` | `off` | `off`, `attached`, `optional`, `required` | Whether Redis asks its clients for a user name and a password. Four values, taken one at a time: [Redis access control](#redis-access-control). |
+| `redisAccessControl` | `off` | `off`, `attached`, `optional`, `required` | Whether Redis asks its clients for a user name and a password. Four values, taken in order in a deployment that serves: [Redis access control](#redis-access-control). |
 | `redisPasswordSerial` | `1` | `1` to `9999` | Which generated password the application's Redis user has; raising it by one makes a new one ([Redis access control](#redis-access-control)). Refused while `redisAccessControl` is `off`. |
 
 What keeps the data needs no setting. The stores a deployment cannot
@@ -556,20 +556,54 @@ asks for.
 `attached` and `optional` protect nothing. They are the steps on the way,
 not places to stay.
 
+**Why it is off by default.** Three reasons, none of them against turning
+it on:
+
+- A default has to pass on the update of a deployment that exists; the
+  snapshot default is `0` for the same reason (the note in
+  `infra/lib/data-settings.ts`). A
+  deployment made before this setting existed is at `off`. Were the default
+  `required`, its next deploy would go from `off` straight to `required`,
+  and Redis would refuse the running tasks until the Compute stack had
+  replaced them (the order, below).
+- The role CloudFormation deploys the Data stack with must read the
+  password's secret ("Where the password is", below). The default CDK
+  bootstrap's role can; a narrowed one cannot until it is granted, and
+  until then a default other than `off` would fail its Data stack.
+- In a deployment as the sample makes it, Redis's security group admits
+  the application's tasks and nothing else, and the tasks hold the
+  password. So `required` keeps out no client that reaches Redis today:
+  what it adds is against a client that the security group is later
+  opened to.
+
+**A new deployment that wants it** sets `required` in
+`infra/deploy.config.json` before the first deploy, with a deploying role
+that is allowed `secretsmanager:GetSecretValue` on the password's secret
+(the default CDK bootstrap's is): the Data stack is created before the
+Compute stack, so the first task starts with the password, and there is
+no order to keep.
+
 Give the setting like the ones above: a key of `infra/deploy.config.json`
 (`devRedisAccessControl`, `prodRedisAccessControl` for a named environment)
 or, with bare CDK, context. Any other value stops the synthesis.
 
 **The order, in a deployment that serves.** One value at a time, one deploy
-for each, and let each deploy finish:
+for each (one exception, below), and let each deploy finish:
 
 - Up: `off` → `attached` → `optional` → `required`.
 - Down: `required` → `optional` → `attached` → `off`.
 
-A deployment that does not exist yet can start at any value: the Data
-stack is created before the Compute stack, so the first task starts with
-the password. Do not skip a value in a deployment that serves. The Data
-stack is deployed before the Compute stack, so from `off` or `attached`
+One pair may be taken in one deploy: `off` straight to `optional`. The
+Data stack is deployed before the Compute stack, and at `optional` the
+Data stack is `attached`'s, which leaves the open `default` in the group.
+So that deploy is `attached` and then `optional`, in the order above: the
+running tasks, which send no password, are let in until the Compute stack
+has replaced them with tasks that sign in. If the Compute stack's update
+fails, the deployment is where `attached` leaves it. A deployment with one
+task was taken this way with Open WebUI running (measured, below).
+
+Apart from that pair, do not skip a value in a deployment that serves. The
+Data stack is deployed before the Compute stack, so from `off` or `attached`
 straight to `required` Redis refuses the running tasks before the new ones
 exist; and
 from `optional` or `required` straight to `off` the Data stack would
@@ -722,11 +756,42 @@ the password from the start. What follows from the table:
   `{{resolve:secretsmanager:…}}`. The events written after a password's
   secret was deleted were not compared with it.
 
-Not measured: Open WebUI itself on any of these steps, among it whether
-its Redis client connects again after Redis closes a connection; a
-two-node group (`redisFailover=on`); a Redis version other than 7.1.0;
-load during a step. The steps were run on the group alone, with the
-client above in the place of the tasks.
+The steps in the table were run on the group alone, with the client above
+in the place of the tasks.
+
+**With Open WebUI running.** Two of the steps up were then taken in a
+deployment of this sample that serves, by two deploys, with Open WebUI
+v0.14.0. What bounds the result: one task, one node, Redis 7.1, and about
+one request a minute at the load balancer throughout.
+
+| | `off` → `optional`, one deploy (Data, then Compute) | `optional` → `required` (Data alone) |
+|---|---|---|
+| What was `modifying`, and how long | The replication group, 1 min 34 s. The Data stack's update took 2 min 52 s. | The user group, 2 min 18 s; the replication group stayed `available`. The Data stack's update took 2 min 35 s. |
+| The tasks | Replaced by the Compute stack: the service was steady 10 min 9 s after that update began. | Not replaced: the Compute stack had no change. |
+| 5xx, from the load balancer and from the task | 0 | 0 |
+| Failed sign-ins to Redis (`AuthenticationFailures`), and commands refused (`CommandAuthorizationFailures`) | 0 | 0 |
+| Redis errors in the task's log (`WRONGPASS`, `NOAUTH`, `NOPERM`, a connection error, a traceback) | 0 | 0 |
+| The connections that were open | Not read: the tasks were replaced. The keys Redis held were kept. | 14 before, during and after (ElastiCache's own among them), none new, and the commands kept their rate. So the task's connections stayed open and went on working, which with `default` closed means they were signed in as `openwebui` (inferred, not read). |
+| Log lines holding a Redis URL with the password | 0 | 0, over all the log group keeps |
+| Replaced | The task definition's revision, nothing else. | Nothing. |
+
+A task started after `default` was closed was read as well (the service's
+tasks were replaced with `aws ecs update-service --force-new-deployment`):
+it opened 4 connections, with no failed sign-in, no refused command and
+no Redis error in its log, and the commands kept their rate, so its
+connections signed in. The service was steady 10 min 1 s after the call,
+with no 5xx.
+
+So with one task and next to no traffic, neither deploy cost the
+application anything that these measures show. The zeros of 5xx are from
+about one request a minute and are weak evidence for a deployment under
+load.
+
+Not measured: a two-node group (`redisFailover=on`); a Redis version
+other than 7.1; load during a step, and a signed-in person's chat during
+one; whether Open WebUI's Redis client connects again after Redis closes
+a connection (by the count above, Redis closed none at `required`);
+more than one task; Open WebUI on the steps down and on a new password.
 
 ### Network: NAT gateways and VPC endpoints
 
