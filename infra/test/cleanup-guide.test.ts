@@ -14,7 +14,7 @@
  * empty directory, against a stand-in for `aws` that keeps a set of stacks.
  * The stand-in cancels the deletion of a stack while another stack still reads
  * one of its exports, as CloudFormation does, and which stack reads which is
- * taken from the templates of the real application (one synthesis). `npx`,
+ * taken from the templates of the real application (two syntheses: with metering, and without). `npx`,
  * `npm` and `cdk` are stand-ins that fail: the section may not need them.
  */
 import { spawnSync } from 'child_process';
@@ -219,6 +219,8 @@ function readersOf(templates: Record<string, Template>): Record<string, string[]
 describe('the guide\'s Cleanup section', () => {
   useConsolePlaceholder();
   let readers: Record<string, string[]>;
+  let withMetering: Record<string, Template>;
+  let withoutMetering: Record<string, Template>;
   let synthesized: string[];
   let devReaders: Record<string, string[]>;
   let inventory: string;
@@ -234,6 +236,10 @@ describe('the guide\'s Cleanup section', () => {
   beforeAll(() => {
     const s = synthesize([...OFFLINE_ARGS, '-c', 'metering=on']);
     if (s.status !== 0) throw new Error(s.output);
+    const off = synthesize(OFFLINE_ARGS);
+    if (off.status !== 0) throw new Error(off.output);
+    withMetering = s.templates;
+    withoutMetering = off.templates;
     readers = readersOf(s.templates);
     synthesized = Object.keys(s.templates);
     devReaders = Object.fromEntries(Object.entries(readers).map(([stack, r]) => [
@@ -242,7 +248,7 @@ describe('the guide\'s Cleanup section', () => {
     inventory = blockWith('sts get-caller-identity');
     loop = blockWith('delete-stack');
     all = `${inventory}\n${loop}\n`;
-  }, 240_000);
+  }, 480_000);
   afterAll(() => made.forEach((dir) => fs.rmSync(dir, { recursive: true, force: true })));
 
   const COMPLETE = {
@@ -404,5 +410,72 @@ describe('the guide\'s Cleanup section', () => {
     expect(SECTION).toContain('nothing from a clone of this repository');
     expect(SECTION).toContain('`infra/deploy.config.json`');
     expect(SECTION).not.toContain('clean clone');
+  });
+
+  test('the section names the permission of every call it makes, and no other', () => {
+    // The operations of the section's commands, as IAM names them. `wait` polls DescribeStacks
+    // (StackDeleteComplete in the CLI's waiters-2.json).
+    const operations = BLOCKS.flatMap((block) => [...block.matchAll(/aws cloudformation ([a-z-]+)/g)].map((m) => m[1]));
+    expect(operations).toContain('wait');
+    const needed = new Set(operations.map((operation) => (operation === 'wait' ? 'describe-stacks' : operation))
+      .map((operation) => `cloudformation:${operation.split('-').map((w) => w[0].toUpperCase() + w.slice(1)).join('')}`));
+    // A describe-stacks that names no stack reads them all, and CloudFormation then asks for
+    // ListStacks as well (API reference, DescribeStacks, StackName). The inventory is that call.
+    const unnamed = BLOCKS.flatMap((block) => block.split(/\n(?=\S)/))
+      .filter((command) => /aws cloudformation describe-stacks/.test(command) && !command.includes('--stack-name'));
+    expect(unnamed).toHaveLength(1);
+    needed.add('cloudformation:ListStacks');
+    expect([...needed].sort()).toEqual([
+      'cloudformation:DeleteStack', 'cloudformation:DescribeStackEvents', 'cloudformation:DescribeStacks',
+      'cloudformation:ListStacks', 'cloudformation:UpdateTerminationProtection',
+    ]);
+    // Each is a row of the section's table, and the section names no other permission as needed.
+    const rows = [...SECTION.matchAll(/^\| `([a-z0-9-]+:[A-Za-z0-9*]+)` \|/gm)].map((m) => m[1]);
+    expect(rows.sort()).toEqual([...needed].sort());
+    const named = new Set([...SECTION.matchAll(/`([a-z0-9-]+:[A-Z*][A-Za-z0-9*]*)`/g)].map((m) => m[1]));
+    expect([...named].sort()).toEqual([...needed, 'iam:PassRole'].sort());
+    expect(SECTION).toContain('So the profile needs neither `iam:PassRole` nor any permission on the\nresources in the stacks');
+    // No command of the section names a role: CloudFormation uses the one the stack was given.
+    for (const block of BLOCKS) expect(block).not.toContain('--role-arn');
+    // The only other service the section calls needs no permission.
+    expect(BLOCKS.flatMap((block) => [...block.matchAll(/aws (?!cloudformation )(\S+ \S+)/g)].map((m) => m[1])))
+      .toEqual(['sts get-caller-identity']);
+  });
+
+  test('the Metering stack alone: METERING.md says why neither order removes it, as the templates have it', () => {
+    const exportsOf = (templates: Record<string, Template>) => Object.values(templates)
+      .flatMap((t) => Object.values(t.Outputs ?? {})).map((o) => o.Export?.Name).filter((n) => typeof n === 'string');
+    const reads = [...JSON.stringify(withMetering['OpenWebUI-Metering']).matchAll(/"Fn::ImportValue":"([^"]+)"/g)].map((m) => m[1]);
+    // What the Metering stack reads and a deploy without metering no longer exports.
+    const gone = [...new Set(reads)].filter((name) => !exportsOf(withoutMetering).includes(name)).sort();
+    expect(gone).toEqual([
+      expect.stringMatching(/^OpenWebUI-Auth:ExportsOutputFnGetAttOpenWebUIUserPool\w+Arn\w+$/),
+      expect.stringMatching(/^OpenWebUI-Gateway:ExportsOutputRefMeteringCanaryClient\w+$/),
+    ]);
+    // And Compute reads the Metering stack: its deletion first is cancelled.
+    expect(readers['OpenWebUI-Metering']).toEqual(['OpenWebUI-Compute']);
+    expect(Object.keys(withoutMetering)).not.toContain('OpenWebUI-Metering');
+    const importsOf = (t: Template) => [...new Set([...JSON.stringify(t).matchAll(/"Fn::ImportValue":"([^"]+)"/g)].map((m) => m[1]))];
+    expect(importsOf(withMetering['OpenWebUI-Compute']).filter((name) => name.startsWith('OpenWebUI-Metering:')).sort()).toEqual([
+      expect.stringMatching(/^OpenWebUI-Metering:ExportsOutputRefMeteringBus\w+$/),
+      expect.stringMatching(/^OpenWebUI-Metering:ExportsOutputRefMeteringTable\w+$/),
+    ]);
+    // The order the text gives as the one CloudFormation would accept starts with Compute alone
+    // deployed without metering: all it then reads is exported by the stacks as they stand.
+    for (const name of importsOf(withoutMetering['OpenWebUI-Compute'])) expect(exportsOf(withMetering)).toContain(name);
+    // When this fails because the stacks no longer hold each other, the warning goes and the
+    // section gets the commands that remove the one stack.
+    const metering = fs.readFileSync(path.join(REPO, 'docs', 'METERING.md'), 'utf-8');
+    const dewire = /\n### De-wire the module\n([\s\S]*?)\n## /.exec(metering)?.[1] ?? '';
+    expect(dewire).toContain('that deploy does not complete');
+    expect(dewire).toContain('cannot be deleted first');
+    expect(dewire).toContain('as it is in use by OpenWebUI-Metering');
+    expect(dewire).toContain('as it is in use by OpenWebUI-Compute');
+    expect(dewire).toContain('the user pool\'s ARN from the Auth stack');
+    expect(dewire).toContain('app client from the Gateway stack');
+    expect(dewire).toContain('](AWS_DEPLOYMENT_GUIDE.md#cleanup)');
+    expect(dewire).toContain('does not delete the metering table');
+    // The loop of the section this sends to does delete Compute before Metering.
+    expect(/for name in ([^;]+); do/.exec(loop)![1]).toMatch(/^Compute Metering /);
   });
 });

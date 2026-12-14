@@ -223,8 +223,9 @@ before that deploy.
 
 If scheduled capability refresh is enabled, retain
 `ENABLE_MODEL_REFRESH=true` in `.env`. Omitting `--metering` de-wires capture
-and admission from newly synthesized Gateway/Compute resources even though an
-older Metering stack may remain.
+and admission from newly synthesized Gateway/Compute resources, but that
+deploy does not complete while a Metering stack stands: read
+[De-wire the module](METERING.md#de-wire-the-module) first.
 
 The script prints the selected image. Compare it to the approved digest before
 accepting the deployment. The ECS service uses a circuit breaker, healthy-host
