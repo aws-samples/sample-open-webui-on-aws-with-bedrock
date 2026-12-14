@@ -61,9 +61,6 @@ class FakeDdb:
     not taught is an error."""
 
     class exceptions:
-        class ConditionalCheckFailedException(Exception):
-            pass
-
         class TransactionCanceledException(Exception):
             def __init__(self, reasons):
                 super().__init__("TransactionCanceled")
@@ -117,16 +114,6 @@ class FakeDdb:
             item["ttl"] = vals[":ttl"]
         else:
             raise AssertionError(f"FakeDdb was not taught the update: {expr}")
-
-    def update_item(self, TableName, Key, **kw):
-        self.calls.append("update_item")
-        if self.fail:
-            raise RuntimeError("store down")
-        vals = kw.get("ExpressionAttributeValues", {})
-        if not self._holds(kw.get("ConditionExpression"), self.items.get(self._k(Key)), vals):
-            raise self.exceptions.ConditionalCheckFailedException()
-        self._apply(Key, kw["UpdateExpression"], vals)
-        return {}
 
     def transact_write_items(self, TransactItems):
         self.calls.append("transact_write_items")
@@ -440,21 +427,6 @@ def test_no_grace_when_grace_requests_is_zero():
     ddb.fail = True
     r = mod.lambda_handler(gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt()), None)
     assert r["http"]["transformedGatewayResponse"]["statusCode"] == 503
-
-
-def test_gateway_retry_duplicate_admission_is_noop():
-    ddb = FakeDdb()
-    mod = load_interceptor(ddb)
-    ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
-    mod.lambda_handler(ev, None)
-    mod.lambda_handler(ev, None)  # same body, same minute → same est key
-    ests = [v for (pk, sk), v in ddb.items.items() if pk.startswith("EST#")]
-    assert len(ests) == 1
-    window = time.strftime("%Y-%m", time.gmtime())
-    counter = ddb.items[(f"USE#user-1#{window}", "COUNTER")]
-    # est_usd added exactly once
-    est_row_usd = float(ests[0]["usd"]["N"])
-    assert abs(float(counter["est_usd"]["N"]) - est_row_usd) < 1e-9
 
 
 def test_a_path_outside_the_lanes_is_not_forwarded_in_enforce():
@@ -1039,22 +1011,179 @@ def test_observe_forwards_a_contended_request_as_it_came():
     assert _forwarded_untouched(r, ev) and _deny_reasons(mod) == [("OBSERVE", "contention")]
 
 
-def test_a_gateway_retry_of_the_same_request_leaves_one_estimate_and_counts_the_rate():
+def _settle_oldest(ddb):
+    """What the debit function's transaction does to the estimate it matched
+    (the oldest OPEN row of the user and model): the row is closed and its
+    amount comes off the counter's open estimates. Returns that row."""
+    est = min((e for e in _rows(ddb, "EST#") if e["state"]["S"] == "OPEN"), key=lambda e: int(e["created_at"]["N"]))
+    est["state"] = {"S": "SETTLED"}
+    counter = _counter(ddb)
+    counter["est_usd"] = {"N": repr(round(float(counter["est_usd"]["N"]) - float(est["usd"]["N"]), 10))}
+    return est
+
+
+class _SweeperTable:
+    """The interceptor's rows as the sweeper function reads and writes them:
+    its query of the estimates index, and its refund transaction."""
+
+    def __init__(self, ddb):
+        self.ddb = ddb
+
+    def query(self, **kw):
+        assert kw["IndexName"] == "estimates" and kw["KeyConditionExpression"] == "#s = :open AND created_at < :cutoff"
+        cutoff = int(kw["ExpressionAttributeValues"][":cutoff"]["N"])
+        return {"Items": [dict(e) for e in _rows(self.ddb, "EST#")
+                          if e["state"]["S"] == "OPEN" and int(e["created_at"]["N"]) < cutoff]}
+
+    def transact_write_items(self, TransactItems):
+        est, counter = (t["Update"] for t in TransactItems)
+        assert est["ConditionExpression"] == "#s = :open"
+        assert counter["UpdateExpression"] == "ADD est_usd :neg SET updated_at = :now, w = :w"
+        row = self.ddb.items[self.ddb._k(est["Key"])]
+        assert row["state"]["S"] == "OPEN"
+        row["state"] = est["ExpressionAttributeValues"][":refunded"]
+        held = self.ddb.items[self.ddb._k(counter["Key"])]
+        neg = float(counter["ExpressionAttributeValues"][":neg"]["N"])
+        held["est_usd"] = {"N": repr(round(float(held["est_usd"]["N"]) + neg, 10))}
+
+
+def _sweep(ddb, at):
+    """One run of the sweeper function as it is (refund, as the stack deploys it), at time `at`."""
+    env = {"TABLE": "metering", "MAX_STREAM_SECONDS": "900", "SWEEPER_MODE": "refund"}
+    spec = importlib.util.spec_from_file_location("sweeper_for_interceptor", HERE.parent / "sweeper" / "index.py")
+    sweeper = importlib.util.module_from_spec(spec)
+    with mock.patch.dict(os.environ, env), mock.patch("boto3.client", return_value=mock.MagicMock()):
+        spec.loader.exec_module(sweeper)
+    sweeper.ddb = _SweeperTable(ddb)
+    with mock.patch.object(sweeper.time, "time", return_value=at):
+        sweeper.handler({}, None)
+
+
+def test_a_gateway_retry_reserves_again_is_forwarded_and_the_sweeper_refunds_the_second():
+    """The gateway runs the function a second time for one request: the event
+    is the same, and nothing in it says so. Each run reserves. One model call
+    follows, so one settlement closes the older row; the other is refunded by
+    the sweeper, which this change does not touch."""
+    ddb = FakeDdb()
+    seed_pricing(ddb)
+    mod = load_interceptor(ddb)
+    _warm_price(ddb, mod)
+    ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
+    with mock.patch.object(mod.time, "time", return_value=time.time()):   # both runs in one second
+        first = mod.lambda_handler(ev, None)
+        again = mod.lambda_handler(ev, None)
+    assert "transformedGatewayRequest" in again["http"] and _req_body(first) == _req_body(again)
+    assert ddb.calls == ["batch_get_item", "transact_write_items"] * 2   # no step of its own for a retry
+    a, b = _rows(ddb, "EST#")
+    assert a["pk"] != b["pk"] and a["state"] == b["state"] == {"S": "OPEN"}
+    assert {k: v for k, v in a.items() if k != "pk"} == {k: v for k, v in b.items() if k != "pk"}
+    assert float(_counter(ddb)["est_usd"]["N"]) == pytest.approx(2 * float(a["usd"]["N"]))
+    assert _rows(ddb, "RPM#")[0]["n"]["N"] == "2"
+
+    settled = _settle_oldest(ddb)
+    left, = [e for e in _rows(ddb, "EST#") if e["state"]["S"] == "OPEN"]
+    assert float(_counter(ddb)["est_usd"]["N"]) == pytest.approx(float(left["usd"]["N"]))
+    made = int(left["created_at"]["N"])
+    _sweep(ddb, made + 900)      # not yet older than the stream limit: still held
+    assert left["state"] == {"S": "OPEN"}
+    _sweep(ddb, made + 901)
+    assert left["state"] == {"S": "REFUNDED"} and settled["state"] == {"S": "SETTLED"}
+    assert float(_counter(ddb)["est_usd"]["N"]) == pytest.approx(0)
+
+
+@pytest.mark.parametrize("rpm", ["30", "0"], ids=["the default rate", "the rate disabled"])
+@pytest.mark.parametrize("bodies", ["one body", "distinct bodies"])
+def test_requests_of_one_body_racing_at_the_limit_are_admitted_as_distinct_bodies_are(bodies, rpm):
+    """Six requests read the same counter, with room for three estimates
+    (each about 0.0049; the write holds while the open estimates are below the
+    room). Three are forwarded, each on a row of its own, and three refused
+    with nothing written: the same for one body sent six times as for six
+    bodies, with the request rate on or off."""
+    ddb = FakeDdb()
+    seed_pricing(ddb)
+    _seed_counter(ddb, used="4.99")
+    mod = load_interceptor(ddb, RPM_LIMIT_DEFAULT=rpm)
+    body = (lambda i: CHAT_BODY) if bodies == "one body" else _other_body
+    events = [gw_event("/v1/chat/completions", body(i), mint_jwt()) for i in range(6)]
+    inner = _arrives_with(ddb, mod, events[1:])
+    outer = mod.lambda_handler(events[0], None)
+    results = [*inner, outer]
+    assert len(results) == 6
+    forwarded = [r for r in results if "transformedGatewayRequest" in r["http"]]
+    refused = [r for r in results if _status(r) == 429]
+    assert len(forwarded) == 3 and len(refused) == 3
+    assert all(_resp_body(r)["error"]["code"] == "quota_exceeded" for r in refused)
+    ests = _rows(ddb, "EST#")
+    assert len(ests) == 3 and len({e["pk"]["S"] for e in ests}) == 3
+    held = float(_counter(ddb)["est_usd"]["N"])
+    assert held == pytest.approx(sum(float(e["usd"]["N"]) for e in ests))
+    # over the limit by less than one request's estimate, as for any three requests
+    assert 5 <= 4.99 + held < 5 + max(float(e["usd"]["N"]) for e in ests)
+    assert _rows(ddb, "RPM#")[0]["n"]["N"] == "3"
+    assert _deny_reasons(mod) == [("ENFORCE", "quota")] * 3
+
+
+def test_a_repeat_after_the_first_has_settled_reserves():
+    """The first call's row is closed; the same body again in the same minute
+    is not forwarded on it: it has a row of its own, and is refused when the
+    settled spend has reached the limit."""
     ddb = FakeDdb()
     seed_pricing(ddb)
     mod = load_interceptor(ddb)
     ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
-    first = mod.lambda_handler(ev, None)
-    ddb.calls.clear()
-    again = mod.lambda_handler(ev, None)   # same body, same minute: same estimate key
-    assert _req_body(first) == _req_body(again)
+    assert "transformedGatewayRequest" in mod.lambda_handler(ev, None)["http"]
+    first = _settle_oldest(ddb)
+    assert float(_counter(ddb)["est_usd"]["N"]) == pytest.approx(0)
+    assert "transformedGatewayRequest" in mod.lambda_handler(ev, None)["http"]
+    second, = [e for e in _rows(ddb, "EST#") if e["state"]["S"] == "OPEN"]
+    assert second["pk"] != first["pk"]
+    assert float(_counter(ddb)["est_usd"]["N"]) == pytest.approx(float(second["usd"]["N"]))
+    _counter(ddb)["used_usd"] = {"N": "5"}     # the calls settled, and reached the limit
+    r = mod.lambda_handler(ev, None)
+    assert _status(r) == 429 and _resp_body(r)["error"]["code"] == "quota_exceeded"
+    assert len(_rows(ddb, "EST#")) == 2
+
+
+def test_the_estimate_key_is_made_once_per_request_and_not_from_the_request():
+    ddb = FakeDdb()
+    mod = load_interceptor(ddb)
+    _conflict(ddb, 2)
+    seen = []
+    conflict = ddb.before_transact
+    ddb.before_transact = lambda tx: (seen.append(tx[0]["Put"]["Item"]["pk"]["S"]), conflict(tx))
+    ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
+    with mock.patch.object(mod.time, "sleep"), mock.patch.object(mod.time, "time", return_value=time.time()):
+        mod.lambda_handler(ev, None)   # three tries of one request: one key
+        mod.lambda_handler(ev, None)   # the same event at the same second: another
+    assert len(seen) == 4 and len(set(seen[:3])) == 1 and seen[3] != seen[0]
+    assert all(len(pk) == len("EST#est#") + 32 and pk.startswith("EST#est#") for pk in seen)
+    assert sorted(e["pk"]["S"] for e in _rows(ddb, "EST#")) == sorted({seen[0], seen[3]})
+
+
+def test_a_key_that_already_names_a_row_ends_at_the_attempts_limit():
+    """No request is admitted on a row it did not write. A key that is taken
+    (128 random bits: not in practice) is tried ADMIT_ATTEMPTS times and
+    refused, with nothing written and no grace."""
+    ddb = FakeDdb()
+    seed_pricing(ddb)
+    mod = load_interceptor(ddb)
+    ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
+    with mock.patch.object(mod, "_est_key", return_value="0" * 32) as key, \
+            mock.patch.object(mod.time, "sleep") as sleep:
+        assert "transformedGatewayRequest" in mod.lambda_handler(ev, None)["http"]
+        ddb.calls.clear()
+        r = mod.lambda_handler(ev, None)
+    assert key.call_count == 2          # once per request, not once per try
+    assert ddb.calls == ["batch_get_item"] + ["transact_write_items"] * mod.ADMIT_ATTEMPTS
+    assert sleep.call_count == mod.ADMIT_ATTEMPTS - 1
+    assert _status(r) == 429 and _resp_body(r)["error"]["code"] == "too_many_concurrent_requests"
+    assert _deny_reasons(mod) == [("ENFORCE", "contention")] and _degraded_reasons(mod) == [] and mod._grace == {}
     est, = _rows(ddb, "EST#")
     assert float(_counter(ddb)["est_usd"]["N"]) == pytest.approx(float(est["usd"]["N"]))
-    assert _rows(ddb, "RPM#")[0]["n"]["N"] == "2"
-    assert ddb.calls == ["batch_get_item", "transact_write_items", "update_item"]
+    assert _rows(ddb, "RPM#")[0]["n"]["N"] == "1"
 
 
-def test_a_gateway_retry_at_the_rate_limit_is_refused():
+def test_a_repeat_at_the_rate_limit_is_refused():
     ddb = FakeDdb()
     mod = load_interceptor(ddb, RPM_LIMIT_DEFAULT="1")
     ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
@@ -1064,16 +1193,18 @@ def test_a_gateway_retry_at_the_rate_limit_is_refused():
     assert _rows(ddb, "RPM#")[0]["n"]["N"] == "1" and len(_rows(ddb, "EST#")) == 1
 
 
-def test_a_gateway_retry_whose_own_estimate_reached_the_limit_is_refused():
-    """The limit keeps its meaning: what is recorded, this request's first
-    estimate included, is at or above it."""
+def test_a_repeat_that_finds_the_limit_reached_by_the_first_is_refused():
+    """The limit keeps its meaning: what is recorded, the first request's
+    estimate included, is at or above it. A gateway retry of that first
+    request is such a repeat."""
     ddb = FakeDdb()
     seed_pricing(ddb)
     _seed_counter(ddb, used="4.999")
     mod = load_interceptor(ddb)
     ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
     assert "transformedGatewayRequest" in mod.lambda_handler(ev, None)["http"]
-    assert _status(mod.lambda_handler(ev, None)) == 429
+    r = mod.lambda_handler(ev, None)
+    assert _status(r) == 429 and _resp_body(r)["error"]["code"] == "quota_exceeded"
     assert len(_rows(ddb, "EST#")) == 1
 
 
@@ -1137,23 +1268,6 @@ def test_the_same_body_from_two_users_is_two_estimates():
         assert "transformedGatewayRequest" in r["http"]
     assert sorted(e["sub"]["S"] for e in _rows(ddb, "EST#")) == ["user-1", "user-2"]
     assert float(_counter(ddb, "user-1")["est_usd"]["N"]) > 0 and float(_counter(ddb, "user-2")["est_usd"]["N"]) > 0
-    assert "update_item" not in ddb.calls  # neither was taken for a retry of the other
-
-
-def test_the_same_request_in_another_minute_is_another_estimate():
-    ddb = FakeDdb()
-    seed_pricing(ddb)
-    mod = load_interceptor(ddb)
-    ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
-    start = time.time()
-    start -= start % 60
-    with mock.patch.object(mod.time, "time", return_value=start + 5):
-        mod.lambda_handler(ev, None)
-        mod.lambda_handler(ev, None)   # the same minute: the same estimate
-    assert len(_rows(ddb, "EST#")) == 1
-    with mock.patch.object(mod.time, "time", return_value=start + 65):
-        r = mod.lambda_handler(ev, None)
-    assert "transformedGatewayRequest" in r["http"] and len(_rows(ddb, "EST#")) == 2
 
 
 def test_a_request_with_no_room_and_no_place_in_the_bucket_gets_the_quota_answer():
@@ -1187,53 +1301,6 @@ def test_a_counter_removed_between_the_read_and_the_write_is_decided_as_empty():
     assert "used_usd" not in _counter(ddb) and float(_counter(ddb)["est_usd"]["N"]) > 0
 
 
-def test_a_gateway_retry_that_finds_the_bucket_full_at_its_own_step_is_refused():
-    """The bucket fills between the cancelled write and the retry's own tick."""
-    ddb = FakeDdb()
-    mod = load_interceptor(ddb, RPM_LIMIT_DEFAULT="2")
-    ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
-    assert "transformedGatewayRequest" in mod.lambda_handler(ev, None)["http"]
-    tick = ddb.update_item
-
-    def fills_first(**kw):
-        ddb.items[ddb._k(kw["Key"])]["n"] = {"N": "2"}
-        return tick(**kw)
-    with mock.patch.object(ddb, "update_item", side_effect=fills_first):
-        r = mod.lambda_handler(ev, None)
-    assert _status(r) == 429 and _resp_body(r)["error"]["code"] == "rate_limit_exceeded"
-    assert _rows(ddb, "RPM#")[0]["n"]["N"] == "2" and len(_rows(ddb, "EST#")) == 1
-
-
-class _TickConflict(Exception):
-    response = {"Error": {"Code": "TransactionConflictException"}}
-
-
-def test_a_gateway_retry_whose_tick_meets_another_admission_is_tried_again():
-    ddb = FakeDdb()
-    mod = load_interceptor(ddb)
-    ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
-    mod.lambda_handler(ev, None)
-    with mock.patch.object(ddb, "update_item", side_effect=[_TickConflict(), mock.DEFAULT]) as upd, \
-            mock.patch.object(mod.time, "sleep") as sleep:
-        upd.return_value = {}
-        r = mod.lambda_handler(ev, None)
-    assert "transformedGatewayRequest" in r["http"] and sleep.call_count == 1
-    assert upd.call_count == 2 and _degraded_reasons(mod) == []
-    assert len(_rows(ddb, "EST#")) == 1
-
-
-def test_a_gateway_retry_whose_tick_always_meets_another_admission_is_contended():
-    ddb = FakeDdb()
-    mod = load_interceptor(ddb)
-    ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
-    mod.lambda_handler(ev, None)
-    with mock.patch.object(ddb, "update_item", side_effect=_TickConflict()) as upd, \
-            mock.patch.object(mod.time, "sleep"):
-        r = mod.lambda_handler(ev, None)
-    assert _status(r) == 429 and _resp_body(r)["error"]["code"] == "too_many_concurrent_requests"
-    assert upd.call_count == mod.ADMIT_ATTEMPTS and _degraded_reasons(mod) == []
-
-
 def test_observe_still_records_a_request_it_would_have_refused():
     ddb = FakeDdb()
     seed_pricing(ddb)
@@ -1247,6 +1314,23 @@ def test_observe_still_records_a_request_it_would_have_refused():
     assert len(_rows(ddb, "EST#")) == 3
     assert float(_counter(ddb)["est_usd"]["N"]) > 0
     assert sorted(x["n"]["N"] for x in _rows(ddb, "RPM#")) == ["1", "2"]
+
+
+def test_observe_records_a_row_for_each_refused_repeat():
+    """Over the limit in OBSERVE: the same body twice is forwarded twice and
+    recorded twice, each on a row of its own."""
+    ddb = FakeDdb()
+    seed_pricing(ddb)
+    _seed_counter(ddb, used="6.0")
+    mod = load_interceptor(ddb, enforce="OBSERVE", RPM_LIMIT_DEFAULT="1")
+    ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
+    results = [mod.lambda_handler(ev, None) for _ in range(3)]
+    assert all("transformedGatewayRequest" in r["http"] for r in results)
+    assert _deny_reasons(mod) == [("OBSERVE", "quota")] * 3
+    ests = _rows(ddb, "EST#")
+    assert len(ests) == 3 and len({e["pk"]["S"] for e in ests}) == 3
+    assert float(_counter(ddb)["est_usd"]["N"]) == pytest.approx(sum(float(e["usd"]["N"]) for e in ests))
+    assert _rows(ddb, "RPM#")[0]["n"]["N"] == "3"
 
 
 # ── a failed admission write is a store failure ─────────────────────────────
@@ -1294,16 +1378,6 @@ def test_observe_forwards_a_failed_admission_write_past_the_grace():
     assert _forwarded_untouched(results[2], ev)  # past the grace: as it came
     assert _degraded_reasons(mod) == ["store"] * 3 and _deny_reasons(mod) == [("OBSERVE", "store")]
     assert _no_state_written(ddb)
-
-
-def test_a_failed_rate_tick_on_a_gateway_retry_is_a_store_failure():
-    ddb = FakeDdb()
-    mod = load_interceptor(ddb, GRACE_REQUESTS="0")
-    ev = gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt())
-    mod.lambda_handler(ev, None)
-    with mock.patch.object(ddb, "update_item", side_effect=RuntimeError("write refused")):
-        r = mod.lambda_handler(ev, None)
-    assert _status(r) == 503 and _degraded_reasons(mod) == ["store"]
 
 
 # ── the output-token field ──────────────────────────────────────────────────
@@ -1509,8 +1583,8 @@ def test_observe_forwards_a_path_in_no_lane_as_it_came_and_counts_it(path):
 
 
 @pytest.mark.parametrize("event", [
-    {}, {"http": {}}, {"http": {"gatewayRequest": {}}}, {"mcp": {"gatewayRequest": {"body": {"method": "tools/list"}}}},
-], ids=["an empty event", "no request", "a request with no path", "an event with no http part"])
+    {}, {"http": {}}, {"http": {"gatewayRequest": {}}}, {"mcp": None}, {"other": {"gatewayRequest": {}}},
+], ids=["an empty event", "no request", "a request with no path", "an mcp key with no part", "neither part"])
 def test_an_event_that_names_no_path_is_refused_as_a_path_in_no_lane(event):
     mod = load_interceptor(FakeDdb())
     r = mod.lambda_handler(event, None)
@@ -1579,3 +1653,503 @@ def test_a_path_that_is_not_text_names_no_lane():
     mod = load_interceptor(FakeDdb())
     assert mod._lane(None) is None and mod._lane(["/v1/messages"]) is None
     assert not mod._is_models(None) and not mod._is_models(["/v1/models"])
+
+
+# ── an MCP request: on no lane, read and answered under `mcp` ───────────────
+# The gateway hands a request for an MCP target to the interceptor under `mcp`,
+# with no `http` part, and takes the answer only under `mcp`.
+
+def mcp_event(body=None, response=None, token="valid"):
+    """An MCP event with the keys the gateway sends: `interceptorInputVersion`
+    and `mcp`; under it `gatewayRequest`, `gatewayResponse` (None in the
+    request phase) and `rawGatewayRequest`; the request's `body` a JSON object."""
+    body = {"jsonrpc": "2.0", "id": 7, "method": "tools/list"} if body is None else body
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    if token:
+        headers["authorization"] = f"Bearer {mint_jwt()}"
+    return {
+        "interceptorInputVersion": "1.0",
+        "mcp": {
+            "rawGatewayRequest": {"body": json.dumps(body)},
+            "gatewayRequest": {
+                "path": "/mcp", "httpMethod": "POST", "headers": headers, "context": None, "body": body,
+            },
+            "gatewayResponse": response,
+        },
+    }
+
+
+MCP_RESPONSE = {"statusCode": 200, "headers": {"Mcp-Session-Id": "s-1"},
+                "body": {"jsonrpc": "2.0", "id": 7, "result": {"tools": []}}}
+
+
+def _mcp_passed_on(result, event):
+    """The MCP request goes on exactly as it came, in the MCP shape."""
+    return result == {"interceptorOutputVersion": "1.0", "mcp": {
+        "transformedGatewayRequest": {"body": event["mcp"]["gatewayRequest"]["body"]}}}
+
+
+def _mcp_response_passed_on(result, event):
+    resp = event["mcp"]["gatewayResponse"]
+    return result == {"interceptorOutputVersion": "1.0", "mcp": {
+        "transformedGatewayResponse": {"statusCode": resp["statusCode"], "body": resp["body"]}}}
+
+
+def _mcp_refused(result, mod, rpc_id, reason="path"):
+    """Answered in the MCP shape, not forwarded: a JSON-RPC error with the
+    request's id, as an object (not base64), with a status below 500."""
+    _http_status, etype, code, message, _headers = mod.REFUSALS[reason]
+    assert set(result) == {"interceptorOutputVersion", "mcp"} and result["interceptorOutputVersion"] == "1.0"
+    assert set(result["mcp"]) == {"transformedGatewayResponse"}
+    resp = result["mcp"]["transformedGatewayResponse"]
+    assert set(resp) == {"statusCode", "body"}
+    assert resp["statusCode"] == 200  # as docs/METERING.md has it; never 404, never 5xx
+    assert set(resp["body"]) == {"jsonrpc", "id", "error"}  # an error response: no `result`
+    assert resp["body"]["jsonrpc"] == "2.0"
+    assert resp["body"]["id"] == rpc_id and type(resp["body"]["id"]) is type(rpc_id)
+    assert resp["body"]["error"] == {
+        "code": {"path": -32600, "internal": -32603}[reason], "message": message,
+        "data": {"type": etype, "code": code},
+    }
+    assert resp["body"]["error"]["data"] == {
+        "path": {"type": "invalid_request_error", "code": "unsupported_path"},
+        "internal": {"type": "internal_error", "code": "internal_error"},
+    }[reason]
+    assert {"path": "The request named another path", "internal": "could not be processed"}[reason] in message
+    json.dumps(result, allow_nan=False)  # what the function returns must be JSON
+    return True
+
+
+@pytest.mark.parametrize("token", [None, "valid"], ids=["no token", "a valid token"])
+def test_enforce_refuses_an_mcp_request_as_a_path_in_the_mcp_shape(token):
+    ddb = FakeDdb()
+    mod = load_interceptor(ddb)
+    ev = mcp_event(token=token)
+    with mock.patch.object(mod.log, "info") as info:
+        r = mod.lambda_handler(ev, None)
+    assert _mcp_refused(r, mod, 7)
+    assert r["mcp"]["transformedGatewayResponse"]["body"]["error"]["data"]["code"] == "unsupported_path"
+    assert _deny_reasons(mod) == [("ENFORCE", "path")] and _degraded_reasons(mod) == []
+    (entry,) = _decisions(info)
+    assert entry == {"decision": "deny", "mode": "ENFORCE", "reason": "path", "sub": "unknown", "path": "/mcp"}
+    # refused before the token is read or the table is touched
+    assert ddb.calls == [] and _no_state_written(ddb)
+
+
+def test_observe_passes_an_mcp_request_on_in_the_mcp_shape_and_counts_it():
+    ddb = FakeDdb()
+    mod = load_interceptor(ddb, enforce="OBSERVE")
+    ev = mcp_event({"jsonrpc": "2.0", "id": "a-1", "method": "tools/call",
+                    "params": {"name": "t", "arguments": {"q": "x"}}})
+    with mock.patch.object(mod.log, "info") as info:
+        r = mod.lambda_handler(ev, None)
+    assert _mcp_passed_on(r, ev)
+    assert _deny_reasons(mod) == [("OBSERVE", "path")] and _degraded_reasons(mod) == []
+    (entry,) = _decisions(info)
+    assert entry == {"decision": "deny", "mode": "OBSERVE", "reason": "path", "sub": "unknown", "path": "/mcp"}
+    assert ddb.calls == [] and _no_state_written(ddb)
+
+
+@pytest.mark.parametrize("body, rpc_id", [
+    ({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}, 7),
+    ({"jsonrpc": "2.0", "id": "req-9", "method": "initialize", "params": {}}, "req-9"),
+    ({"jsonrpc": "2.0", "id": 0, "method": "ping"}, 0),
+    ({"jsonrpc": "2.0", "id": 1.5, "method": "ping"}, 1.5),
+    ({"jsonrpc": "2.0", "id": float("inf"), "method": "ping"}, None),
+    ({"jsonrpc": "2.0", "id": float("nan"), "method": "ping"}, None),
+    ({"jsonrpc": "2.0", "method": "notifications/initialized"}, None),
+    ({"jsonrpc": "2.0", "id": True, "method": "tools/list"}, None),
+    ({"jsonrpc": "2.0", "id": {"a": 1}, "method": "tools/list"}, None),
+    ([{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}], None),
+    ("not an object", None),
+], ids=["a number", "a string", "zero", "a fraction", "infinity", "not a number", "a notification", "a boolean",
+        "an object", "a batch", "a body that is text"])
+def test_the_refusal_of_an_mcp_request_carries_its_id(body, rpc_id):
+    mod = load_interceptor(FakeDdb())
+    assert _mcp_refused(mod.lambda_handler(mcp_event(body), None), mod, rpc_id)
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    ev = mcp_event(body)
+    assert _mcp_passed_on(mod.lambda_handler(ev, None), ev)
+
+
+@pytest.mark.parametrize("body", [[], "", 0, False], ids=repr)
+def test_observe_passes_on_an_mcp_body_that_is_empty_but_present_as_it_came(body):
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    ev = mcp_event()
+    ev["mcp"]["gatewayRequest"]["body"] = body
+    r = mod.lambda_handler(ev, None)
+    passed = r["mcp"]["transformedGatewayRequest"]["body"]
+    assert passed == body and type(passed) is type(body)
+
+
+def test_the_decision_line_of_an_mcp_request_carries_its_own_path_cut_to_200_characters():
+    for mode in ("ENFORCE", "OBSERVE"):
+        mod = load_interceptor(FakeDdb(), enforce=mode)
+        ev = mcp_event()
+        ev["mcp"]["gatewayRequest"]["path"] = "/mcp/" + "x" * 400
+        with mock.patch.object(mod.log, "info") as info:
+            mod.lambda_handler(ev, None)
+        (entry,) = _decisions(info)
+        assert entry["path"] == ("/mcp/" + "x" * 400)[:200]
+
+
+@pytest.mark.parametrize("empty", [None, {}, "", 0, False], ids=repr)
+def test_an_mcp_event_with_an_empty_response_is_in_the_request_phase(empty):
+    """As under `http`: only a response that carries something makes the response phase."""
+    mod = load_interceptor(FakeDdb())
+    assert _mcp_refused(mod.lambda_handler(mcp_event(response=empty), None), mod, 7)
+    assert _deny_reasons(mod) == [("ENFORCE", "path")]
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    ev = mcp_event(response=empty)
+    assert _mcp_passed_on(mod.lambda_handler(ev, None), ev)
+    assert _deny_reasons(mod) == [("OBSERVE", "path")]
+
+
+@pytest.mark.parametrize("mode", ["ENFORCE", "OBSERVE"])
+@pytest.mark.parametrize("response, passed", [
+    ({"statusCode": 200}, {"statusCode": 200, "body": {}}),
+    ({"statusCode": None, "body": {"a": 1}}, {"statusCode": 200, "body": {"a": 1}}),
+    ({"statusCode": True, "body": {"a": 1}}, {"statusCode": 200, "body": {"a": 1}}),
+    ({"statusCode": 404, "body": {"a": 1}}, {"statusCode": 404, "body": {"a": 1}}),
+    ("not-a-map", {"statusCode": 200, "body": {}}),
+], ids=["no body", "a status of null", "a status that is no number", "another status", "a response that is not a map"])
+def test_an_mcp_response_that_lacks_a_part_is_still_passed_on_in_the_mcp_shape(mode, response, passed):
+    mod = load_interceptor(FakeDdb(), enforce=mode)
+    r = mod.lambda_handler(mcp_event(response=response), None)
+    assert r == {"interceptorOutputVersion": "1.0", "mcp": {"transformedGatewayResponse": passed}}
+    assert _deny_reasons(mod) == []
+
+
+@pytest.mark.parametrize("mode", ["ENFORCE", "OBSERVE"])
+def test_the_response_phase_of_an_mcp_event_is_passed_on(mode):
+    ddb = FakeDdb()
+    mod = load_interceptor(ddb, enforce=mode)
+    ev = mcp_event(response=dict(MCP_RESPONSE))
+    r = mod.lambda_handler(ev, None)
+    assert _mcp_response_passed_on(r, ev)
+    assert _deny_reasons(mod) == [] and ddb.calls == []
+    # a later event of a streamed response carries no status of its own
+    ev = mcp_event(response={"isStreamingResponse": True, "body": MCP_RESPONSE["body"]})
+    r = mod.lambda_handler(ev, None)
+    assert r["mcp"] == {"transformedGatewayResponse": {"statusCode": 200, "body": MCP_RESPONSE["body"]}}
+
+
+@pytest.mark.parametrize("event", [
+    {"mcp": {}},
+    {"mcp": {"gatewayRequest": None, "gatewayResponse": None}},
+    {"mcp": {"gatewayRequest": "not-a-map"}},
+    {"mcp": {"gatewayRequest": {"path": None, "headers": "not-a-map"}}},
+], ids=["an empty part", "no request", "a request that is not a map", "no body and no path"])
+def test_an_mcp_event_that_carries_no_request_is_still_answered_in_the_mcp_shape(event):
+    mod = load_interceptor(FakeDdb())
+    assert _mcp_refused(mod.lambda_handler(event, None), mod, None)
+    assert _deny_reasons(mod) == [("ENFORCE", "path")] and _degraded_reasons(mod) == []
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    assert mod.lambda_handler(event, None) == {
+        "interceptorOutputVersion": "1.0", "mcp": {"transformedGatewayRequest": {"body": {}}}}
+    assert _deny_reasons(mod) == [("OBSERVE", "path")]
+
+
+def test_an_unhandled_error_on_an_mcp_request_is_answered_in_the_mcp_shape():
+    mod = load_interceptor(FakeDdb())
+    ev = mcp_event()
+    with mock.patch.object(mod, "_handle", side_effect=RuntimeError("boom: secret detail")):
+        r = mod.lambda_handler(ev, None)
+    assert _mcp_refused(r, mod, 7)
+    assert "boom" not in json.dumps(r) and "RuntimeError" not in json.dumps(r)
+    assert _deny_reasons(mod) == [("ENFORCE", "path")] and _degraded_reasons(mod) == ["outer"]
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    with mock.patch.object(mod, "_handle", side_effect=RuntimeError("boom")):
+        assert _mcp_passed_on(mod.lambda_handler(ev, None), ev)
+    assert _deny_reasons(mod) == [("OBSERVE", "path")] and _degraded_reasons(mod) == ["outer"]
+    for mode in ("ENFORCE", "OBSERVE"):
+        mod = load_interceptor(FakeDdb(), enforce=mode)
+        response_phase = mcp_event(response=dict(MCP_RESPONSE))
+        with mock.patch.object(mod, "_handle", side_effect=RuntimeError("boom")):
+            assert _mcp_response_passed_on(mod.lambda_handler(response_phase, None), response_phase)
+        assert _deny_reasons(mod) == [] and _degraded_reasons(mod) == ["outer"]
+
+
+def test_when_even_the_last_resort_fails_an_mcp_event_is_answered_in_the_mcp_shape():
+    ev = mcp_event()
+    response_phase = mcp_event(response=dict(MCP_RESPONSE))
+
+    def both_fail(mod):
+        """The decision line cannot be written: _handle raises, then _unhandled."""
+        return mock.patch.object(mod.log, "info", side_effect=RuntimeError("boom: secret detail"))
+
+    mod = load_interceptor(FakeDdb())
+    with both_fail(mod):
+        r = mod.lambda_handler(ev, None)
+    assert _mcp_refused(r, mod, 7, reason="internal")
+    assert "boom" not in json.dumps(r)
+    with mock.patch.object(mod, "_handle", side_effect=RuntimeError("boom")), \
+            mock.patch.object(mod, "_unhandled", side_effect=RuntimeError("boom again")):
+        assert _mcp_response_passed_on(mod.lambda_handler(response_phase, None), response_phase)
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    with both_fail(mod):
+        assert _mcp_passed_on(mod.lambda_handler(ev, None), ev)
+    with mock.patch.object(mod, "_handle", side_effect=RuntimeError("boom")), \
+            mock.patch.object(mod, "_unhandled", side_effect=RuntimeError("boom again")):
+        assert _mcp_response_passed_on(mod.lambda_handler(response_phase, None), response_phase)
+
+
+def _http_events():
+    """One http event of each kind of answer: a lane, the listing, another path, the response phase."""
+    response_phase = gw_event("/v1/chat/completions", CHAT_BODY, None)
+    response_phase["http"]["gatewayResponse"] = {"statusCode": 200}
+    return [
+        gw_event("/v1/chat/completions", CHAT_BODY, mint_jwt()),
+        gw_event("/v1/chat/completions", CHAT_BODY, None),
+        gw_event("/v1/models", None, None),
+        gw_event("/v1/embeddings", {"model": "x", "input": "y"}, None),
+        response_phase, {}, None,
+    ]
+
+
+def _mcp_events():
+    return [mcp_event(), mcp_event(token=None), mcp_event(response=dict(MCP_RESPONSE)), {"mcp": {}}]
+
+
+@pytest.mark.parametrize("mode", ["ENFORCE", "OBSERVE"])
+@pytest.mark.parametrize("fail", [None, "_handle", "_unhandled"],
+                         ids=["nothing fails", "the handler fails", "the last resort"])
+def test_an_answer_is_in_the_shape_of_its_event_and_no_other(mode, fail):
+    ddb = FakeDdb()
+    seed_pricing(ddb)
+    for events, shape, other in ((_mcp_events(), "mcp", "http"), (_http_events(), "http", "mcp")):
+        for ev in events:
+            mod = load_interceptor(ddb, enforce=mode)
+            patches = []
+            if fail:
+                patches.append(mock.patch.object(mod, "_handle", side_effect=RuntimeError("boom")))
+            if fail == "_unhandled":
+                patches.append(mock.patch.object(mod, "_unhandled", side_effect=RuntimeError("boom again")))
+            for p in patches:
+                p.start()
+            try:
+                r = mod.lambda_handler(ev, None)
+            finally:
+                for p in patches:
+                    p.stop()
+            assert set(r) == {"interceptorOutputVersion", shape}, (ev, r)
+            assert other not in r
+
+
+def test_an_event_with_an_http_part_is_read_as_http_whatever_else_it_carries():
+    mod = load_interceptor(FakeDdb())
+    ev = gw_event("/v1/embeddings", {"model": "x", "input": "y"}, None)
+    ev["mcp"] = mcp_event()["mcp"]
+    r = mod.lambda_handler(ev, None)
+    assert set(r) == {"interceptorOutputVersion", "http"} and _status(r) == 404
+
+
+@pytest.mark.parametrize("http", [{}, None], ids=repr)
+def test_an_mcp_event_with_an_empty_http_part_is_read_as_mcp(http):
+    ev = mcp_event()
+    ev["http"] = http
+    mod = load_interceptor(FakeDdb())
+    assert _mcp_refused(mod.lambda_handler(ev, None), mod, 7)
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    assert _mcp_passed_on(mod.lambda_handler(ev, None), ev)
+
+
+# ── the service tier a request is forwarded asking for ──────────────────────
+
+LANE_PATHS = {"chat/completions": "/v1/chat/completions", "responses": "/v1/responses",
+              "messages": "/v1/messages"}
+
+
+def _tier_rewrites(mod):
+    """(Mode, Lane) of every Metering/TierRewrites datapoint the module sent."""
+    out = []
+    for call in mod.cw.put_metric_data.call_args_list:
+        for datum in call.kwargs["MetricData"]:
+            if datum["MetricName"] == "TierRewrites":
+                dims = {d["Name"]: d["Value"] for d in datum["Dimensions"]}
+                out.append((dims["Mode"], dims["Lane"]))
+    return out
+
+
+def _tier_body(tier):
+    return {"model": "bedrock/qwen.qwen3-32b", "messages": [{"role": "user", "content": "hi"}],
+            "service_tier": tier}
+
+
+# what a body asks for that is not the standard tier: the item's two values on
+# each lane they are taken on, the other tier names, a name no tier has, and
+# values that are not a name
+OTHER_TIERS = [(lane, tier) for lane in LANE_PATHS for tier in
+               ("priority", "flex", "auto", "scale", "reserved", "Default", "", None, 7, {"type": "priority"})]
+OTHER_TIERS += [("responses", "ultrafast"), ("messages", "default")]
+
+
+@pytest.mark.parametrize("mode", ["ENFORCE", "OBSERVE"])
+@pytest.mark.parametrize("lane,tier", OTHER_TIERS, ids=[f"{l}:{t!r}" for l, t in OTHER_TIERS])
+def test_a_request_for_another_tier_is_forwarded_asking_for_standard(lane, tier, mode):
+    ddb = FakeDdb()
+    seed_pricing(ddb)
+    mod = load_interceptor(ddb, enforce=mode)
+    with mock.patch.object(mod.log, "info") as info:
+        r = mod.lambda_handler(gw_event(LANE_PATHS[lane], _tier_body(tier), mint_jwt()), None)
+    body = _req_body(r)
+    assert "service_tier" not in body  # no tier named: served at standard
+    assert body["messages"] == _tier_body(tier)["messages"] and body["model"] == "bedrock/qwen.qwen3-32b"
+    assert "transformedGatewayResponse" not in r["http"]  # rewritten, not refused
+    assert _tier_rewrites(mod) == [(mode, lane)]
+    assert _deny_reasons(mod) == []
+    asked = tier if isinstance(tier, str) else type(tier).__name__
+    rewrite, decision = _decisions(info)
+    assert rewrite == {"decision": "tier_rewrite", "mode": mode, "lane": lane, "asked": asked,
+                       "path": LANE_PATHS[lane]}
+    assert (decision["decision"], decision["sub"], decision["tier_asked"]) == ("allow", "user-1", asked)
+    # metered as any other request: one estimate
+    assert len(_rows(ddb, "EST#")) == 1
+
+
+STANDARD_NAMES = [("chat/completions", "default"), ("responses", "default"), ("messages", "standard_only")]
+
+
+@pytest.mark.parametrize("lane,tier", STANDARD_NAMES, ids=[f"{l}:{t}" for l, t in STANDARD_NAMES])
+def test_a_request_for_the_standard_tier_keeps_its_field_and_is_not_counted(lane, tier):
+    ddb = FakeDdb()
+    mod = load_interceptor(ddb)
+    with mock.patch.object(mod.log, "info") as info:
+        r = mod.lambda_handler(gw_event(LANE_PATHS[lane], _tier_body(tier), mint_jwt()), None)
+    assert _req_body(r)["service_tier"] == tier
+    assert _tier_rewrites(mod) == []
+    (decision,) = _decisions(info)
+    assert decision["decision"] == "allow" and "tier_asked" not in decision
+
+
+@pytest.mark.parametrize("lane", list(LANE_PATHS))
+def test_a_request_that_names_no_tier_is_not_given_one(lane):
+    mod = load_interceptor(FakeDdb())
+    r = mod.lambda_handler(gw_event(LANE_PATHS[lane], CHAT_BODY, mint_jwt()), None)
+    assert "service_tier" not in _req_body(r)
+    assert _tier_rewrites(mod) == []
+
+
+def _store_down(mod, ddb):
+    ddb.fail = True
+
+
+# OBSERVE forwards a request it could not meter; id → (env, setup, token)
+OBSERVE_WAYS_OUT = {
+    "no token": ({}, None, lambda: None),
+    "token does not verify": ({}, None, lambda: "not-a-jwt"),
+    "no table": ({"TABLE": ""}, None, mint_jwt),
+    "quota store down": ({}, _store_down, mint_jwt),
+    "output-token limit that cannot be used": ({}, None, mint_jwt),
+}
+
+
+@pytest.mark.parametrize("lane", list(LANE_PATHS))
+@pytest.mark.parametrize("case", OBSERVE_WAYS_OUT, ids=list(OBSERVE_WAYS_OUT))
+def test_observe_forwards_what_it_could_not_meter_asking_for_standard(case, lane):
+    env_over, setup, token = OBSERVE_WAYS_OUT[case]
+    ddb = FakeDdb()
+    mod = load_interceptor(ddb, enforce="OBSERVE", **env_over)
+    if setup:
+        setup(mod, ddb)
+    sent = _tier_body("priority")
+    if case.startswith("output-token"):
+        sent["max_output_tokens" if lane == "responses" else "max_tokens"] = "many"
+    r = mod.lambda_handler(gw_event(LANE_PATHS[lane], sent, token()), None)
+    del sent["service_tier"]
+    assert _req_body(r) == sent  # as it came, but for the tier
+    assert "headers" not in r["http"]["transformedGatewayRequest"]
+    assert _tier_rewrites(mod) == [("OBSERVE", lane)]
+
+
+@pytest.mark.parametrize("fail", [_fail_after_admission, _fail_outermost],
+                         ids=["inside the handler", "outermost handler"])
+@pytest.mark.parametrize("lane", list(LANE_PATHS))
+def test_observe_forwards_on_an_unhandled_error_asking_for_standard(fail, lane):
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    with fail(mod):
+        r = mod.lambda_handler(gw_event(LANE_PATHS[lane], _tier_body("priority"), mint_jwt()), None)
+    assert "service_tier" not in _req_body(r)
+    assert _deny_reasons(mod) == [("OBSERVE", "internal")]
+    assert _tier_rewrites(mod) == [("OBSERVE", lane)]  # once, though the tier was taken out twice
+
+
+def test_each_request_is_counted_once_in_a_warm_container():
+    mod = load_interceptor(FakeDdb())
+    for _ in range(2):
+        mod.lambda_handler(gw_event("/v1/messages", _tier_body("priority"), mint_jwt()), None)
+    assert _tier_rewrites(mod) == [("ENFORCE", "messages")] * 2
+
+
+def test_the_logged_tier_is_cut_at_forty_characters():
+    mod = load_interceptor(FakeDdb())
+    with mock.patch.object(mod.log, "info") as info:
+        mod.lambda_handler(gw_event("/v1/responses", _tier_body("p" * 500), mint_jwt()), None)
+    assert _decisions(info)[0]["asked"] == "p" * 40
+
+
+def test_a_refused_request_that_asked_for_another_tier_is_counted_and_not_forwarded():
+    mod = load_interceptor(FakeDdb())
+    r = mod.lambda_handler(gw_event("/v1/chat/completions", _tier_body("priority"), None), None)
+    assert r["http"]["transformedGatewayResponse"]["statusCode"] == 401
+    assert "transformedGatewayRequest" not in r["http"]
+    assert _tier_rewrites(mod) == [("ENFORCE", "chat/completions")]
+
+
+def test_observe_forwards_a_body_it_cannot_read_as_it_came():
+    """Not a JSON object here: nothing to judge, so nothing rewritten or counted."""
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    ev = _raw_event(_b64('{"service_tier": "priority", not json'), mint_jwt())
+    assert _forwarded_untouched(mod.lambda_handler(ev, None), ev)
+    assert _tier_rewrites(mod) == []
+
+
+def test_observe_still_forwards_when_the_tier_cannot_be_taken_out():
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    ev = gw_event("/v1/chat/completions", _tier_body("priority"), mint_jwt())
+    with mock.patch.object(mod, "_hold_tier", side_effect=RuntimeError("boom")):
+        r = mod.lambda_handler(ev, None)
+    assert _forwarded_untouched(r, ev)
+    assert _deny_reasons(mod) == [("OBSERVE", "internal")]
+
+
+def test_enforce_refuses_when_the_tier_cannot_be_taken_out():
+    mod = load_interceptor(FakeDdb())
+    with mock.patch.object(mod, "_hold_tier", side_effect=RuntimeError("boom")):
+        r = mod.lambda_handler(gw_event("/v1/chat/completions", _tier_body("priority"), mint_jwt()), None)
+    assert r["http"]["transformedGatewayResponse"]["statusCode"] == 500
+    assert "transformedGatewayRequest" not in r["http"]
+
+
+def test_grace_forwards_asking_for_standard_in_enforce():
+    ddb = FakeDdb()
+    mod = load_interceptor(ddb)
+    ddb.fail = True
+    r = mod.lambda_handler(gw_event("/v1/responses", _tier_body("ultrafast"), mint_jwt()), None)
+    assert "service_tier" not in _req_body(r)
+    assert _tier_rewrites(mod) == [("ENFORCE", "responses")]
+
+
+@pytest.mark.parametrize("as_b64", [True, False], ids=["base64 body", "plain body"])
+@pytest.mark.parametrize("first,last", [("priority", "default"), ("default", "priority")])
+def test_the_forwarded_tier_is_the_one_that_was_read(first, last, as_b64):
+    """A body that names the field twice goes on with it once at most: the value judged."""
+    raw = ('{"model": "bedrock/qwen.qwen3-32b", "service_tier": "%s", '
+           '"messages": [{"role": "user", "content": "hi"}], "service_tier": "%s"}' % (first, last))
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE", TABLE="")
+    r = mod.lambda_handler(_raw_event(_b64(raw) if as_b64 else raw, mint_jwt()), None)
+    out = r["http"]["transformedGatewayRequest"]["body"]
+    out = base64.b64decode(out).decode() if as_b64 else out
+    if last == "default":
+        assert out.count("service_tier") == 1 and json.loads(out)["service_tier"] == "default"
+        assert _tier_rewrites(mod) == []
+    else:
+        assert "service_tier" not in out and "priority" not in out
+        assert _tier_rewrites(mod) == [("OBSERVE", "chat/completions")]
+
+
+def test_a_path_in_no_lane_is_not_read_for_a_tier():
+    mod = load_interceptor(FakeDdb(), enforce="OBSERVE")
+    ev = gw_event("/v1/embeddings", _tier_body("priority"), mint_jwt())
+    assert _forwarded_untouched(mod.lambda_handler(ev, None), ev)
+    assert _tier_rewrites(mod) == []

@@ -241,7 +241,7 @@ export default function DashboardPage() {
                         {c.email || c.sub?.slice(0, 12)}
                       </Link>
                       <Box fontSize="body-s">{c.model}</Box>
-                      <Badge color="grey">{usd(c.usd, 4)}</Badge>
+                      <Badge color="grey">{c.synthetic ? 'canary, not spend' : usd(c.usd, 4)}</Badge>
                     </SpaceBetween>
                   </Box>
                 ))}

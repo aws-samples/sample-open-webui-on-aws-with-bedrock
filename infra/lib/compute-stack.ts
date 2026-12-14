@@ -17,9 +17,40 @@ import * as acm from 'aws-cdk-lib/aws-certificatemanager';
 import * as path from 'path';
 import { Construct } from 'constructs';
 import { Asset } from 'aws-cdk-lib/aws-s3-assets';
-import { IMAGE_BY_DIGEST, checkedAppEnv } from './app-settings';
+import { IMAGE_BY_DIGEST, checkedAppEnv, operatorDefaultsFor } from './app-settings';
 import { appEdge } from './app-edge';
+import { REDIS_APPLICATION_USER } from './data-settings';
 import { alarmNamePrefix } from './alarm-notification';
+import { guardDutyAgentPullStatements } from './guardduty-agent-pull';
+import { DEFAULT_HEALTH_CHECK_GRACE_SECONDS, deploymentGateMinutes } from './service-settings';
+
+/** The logical id of the Compute stack's AWS::ECS::TaskDefinition (see where it is set). */
+export const TASK_DEFINITION_LOGICAL_ID = 'TaskDefB';
+
+/**
+ * The family of the task definition, by Compute stack name (bin/app.ts names
+ * the three). Each is the name CDK gave from the path `<stack>/TaskDef`, which
+ * existing deployments have revisions under.
+ */
+export const TASK_DEFINITION_FAMILIES: Record<string, string> = {
+  'OpenWebUI-Compute': 'OpenWebUIComputeTaskDefD509BE51',
+  'OpenWebUI-Dev-Compute': 'OpenWebUIDevComputeTaskDefF1B07D34',
+  'OpenWebUI-Prod-Compute': 'OpenWebUIProdComputeTaskDefDF0D04F9',
+};
+
+/**
+ * The family for a Compute stack. A stack under another name has no family
+ * here and is refused: a new environment names its own, in the table above.
+ */
+export function taskDefinitionFamily(stackName: string): string {
+  if (!Object.prototype.hasOwnProperty.call(TASK_DEFINITION_FAMILIES, stackName)) {
+    throw new Error(
+      `No task definition family for the stack "${stackName}". `
+      + 'Add one to TASK_DEFINITION_FAMILIES (lib/compute-stack.ts): a name no other stack in the account and Region uses.',
+    );
+  }
+  return TASK_DEFINITION_FAMILIES[stackName];
+}
 
 export interface ComputeStackProps extends cdk.StackProps {
   vpc: ec2.Vpc;
@@ -28,6 +59,13 @@ export interface ComputeStackProps extends cdk.StackProps {
   auroraCluster: rds.DatabaseCluster;
   uploadBucket: s3.Bucket;
   redisEndpoint: string;
+  /**
+   * The password of the application's Redis user (the Data stack's, context
+   * `redisAccessControl` at `optional` or `required`). Given, the task
+   * signs in to Redis: REDIS_PASSWORD is a task secret and the command
+   * composes both Redis URLs. Not given, the URLs are plain environment.
+   */
+  redisPassword?: secretsmanager.ISecret;
   userPool: cognito.UserPool;
   userPoolClient: cognito.UserPoolClient;
   userPoolDomainName: string;
@@ -73,6 +111,18 @@ export interface ComputeStackProps extends cdk.StackProps {
   ecsMinCapacity?: number;
   ecsMaxCapacity?: number;
   enableAutoScaling?: boolean;
+  /**
+   * The service runs no task: desired count 0 and, where it scales, a minimum
+   * of 0 (context `serviceStopped`, one run only; lib/service-settings.ts).
+   * Not given: the counts above.
+   */
+  serviceStopped?: boolean;
+  /**
+   * Seconds after a task starts in which the service ignores the load
+   * balancer's health checks (context or config `healthCheckGraceSeconds`).
+   * The deployment gate's window follows it. Not given: 180.
+   */
+  healthCheckGraceSeconds?: number;
   /** Environment name for resource name prefixing (e.g., "dev", "prod"). Undefined for backward compat. */
   environmentPrefix?: string;
   /** AgentCore inference gateway base URL (…/inference), from the GatewayStack output. */
@@ -112,8 +162,14 @@ export class ComputeStack extends cdk.Stack {
     const cpu = props.cpu ?? 1024;
     const memoryLimitMiB = props.memoryLimitMiB ?? 2048;
     const envPrefix = props.environmentPrefix ? `${props.environmentPrefix}-` : '';
-    const desiredCount = props.ecsDesiredCount ?? 1;
-    const minCapacity = props.ecsMinCapacity ?? 1;
+    // Stopped: no task, and no minimum that Service Auto Scaling could raise
+    // the count back to. The maximum stays: the next deploy without the
+    // switch changes the count and the minimum and nothing else.
+    const serviceStopped = props.serviceStopped ?? false;
+    const desiredCount = serviceStopped ? 0 : (props.ecsDesiredCount ?? 1);
+    const minCapacity = serviceStopped ? 0 : (props.ecsMinCapacity ?? 1);
+    const healthCheckGraceSeconds = props.healthCheckGraceSeconds ?? DEFAULT_HEALTH_CHECK_GRACE_SECONDS;
+    const gateMinutes = deploymentGateMinutes(healthCheckGraceSeconds);
     const maxCapacity = props.ecsMaxCapacity ?? 10;
     const enableAutoScaling = props.enableAutoScaling ?? true;
 
@@ -152,16 +208,9 @@ export class ComputeStack extends cdk.Stack {
       },
     });
 
-    // No longer read by the task definition: OAUTH_CLIENT_SECRET comes from
-    // the Auth stack's secret (props.appClientSecret). This one and the
-    // execution role's read of it (below) stay for one release, because a
-    // task-definition revision registered before this change still names it,
-    // and an ECS rollback to such a revision fails at provisioning if the
-    // secret or the read is gone.
-    const cognitoClientSecret = new secretsmanager.Secret(this, 'CognitoClientSecret', {
-      secretName: `open-webui/${envPrefix}cognito-client-secret`,
-      description: 'Cognito User Pool Client Secret',
-    });
+    // The app client's secret is not here: OAUTH_CLIENT_SECRET comes from the
+    // Auth stack's secret (props.appClientSecret), and this stack holds no
+    // copy of it (test/client-secret.test.ts).
 
     // =====================
     // ECS Cluster
@@ -169,7 +218,9 @@ export class ComputeStack extends cdk.Stack {
     this.ecsCluster = new ecs.Cluster(this, 'OpenWebUICluster', {
       vpc,
       clusterName: `${envPrefix}open-webui-cluster`,
-      containerInsights: true,
+      // Container Insights at the level the cluster had: `enabled`, not the
+      // enhanced observability level, which adds metrics and their charge.
+      containerInsightsV2: ecs.ContainerInsights.ENABLED,
     });
 
     // =====================
@@ -179,28 +230,54 @@ export class ComputeStack extends cdk.Stack {
       assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
     });
 
-    // The Claude pipe discovers models by listing bedrock-mantle (SigV4, task
-    // role) since Open WebUI's pipe discovery hook runs with no user context.
-    // Actual inference goes through the gateway with the USER's OAuth token, so
-    // the task role needs only the read/list surface here — not broad invoke.
-    // bedrock-mantle is its own IAM service prefix (not plain bedrock:*).
+    // The Claude pipe lists the models of bedrock-mantle with this role
+    // (`GET /v1/models`, SigV4: Open WebUI asks a pipe for its models with no
+    // user in the request), and that is the one bedrock-mantle call the
+    // container makes with it. Inference goes through the gateway with the
+    // user's own token. `bedrock-mantle` is an IAM service prefix of its own
+    // (not `bedrock:`), and the Service Authorization Reference gives
+    // `ListModels` the resource type `project`: the request is authorized on
+    // the project it runs in, so the allow is on the account's projects in
+    // the Region the pipe lists (MANTLE_REGION below).
+    // The pipe's `SIGV4_FALLBACK` valve (off by default) would send inference
+    // with this role; that is `bedrock-mantle:CreateInference`, which this
+    // role is not given (docs/AWS_DEPLOYMENT_GUIDE.md, "Identity and permissions").
     taskRole.addToPolicy(new iam.PolicyStatement({
-      actions: ['bedrock-mantle:Get*', 'bedrock-mantle:List*', 'bedrock-mantle:CallWithBearerToken'],
-      resources: ['*'],
+      actions: ['bedrock-mantle:ListModels'],
+      resources: [
+        `arn:${cdk.Aws.PARTITION}:bedrock-mantle:${props.mantleRegion ?? cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:project/*`,
+      ],
     }));
     uploadBucket.grantReadWrite(taskRole);
     webuiSecret.grantRead(taskRole);
     // The task role reads no client secret: ECS injects OAUTH_CLIENT_SECRET
     // with the execution role, and nothing in the container fetches it.
-    taskRole.addToPolicy(new iam.PolicyStatement({
-      actions: ['logs:CreateLogGroup', 'logs:CreateLogStream', 'logs:PutLogEvents'],
-      resources: ['*'],
-    }));
+    // It holds no CloudWatch Logs action either: the container's output
+    // reaches the log group through the awslogs driver, which writes with the
+    // execution role, and nothing in the container calls CloudWatch Logs.
 
     // =====================
     // Task Definition
     // =====================
-    const taskDefinition = new ecs.FargateTaskDefinition(this, 'TaskDef', { cpu, memoryLimitMiB, taskRole });
+    // The family is written out, per Compute stack, as the value CDK derived
+    // from the construct path until now: a deployment keeps the family whose
+    // revisions its service runs, whatever the construct is called later. The
+    // three environments keep one family each, so two of them in one account
+    // and Region never register revisions into each other's.
+    const family = taskDefinitionFamily(this.stackName);
+    // The construct id stays `TaskDef`: the execution role is its child, and
+    // the revisions a service returns to on a failed deployment run as that
+    // role, so the role must not be removed and made again.
+    const taskDefinition = new ecs.FargateTaskDefinition(this, 'TaskDef', { family, cpu, memoryLimitMiB, taskRole });
+    // The task definition alone has a logical id of its own. CloudFormation
+    // replaces an AWS::ECS::TaskDefinition on almost any change, and refuses
+    // every replacement in an update made with rollback off. Under a new
+    // logical id with the same family the update is an addition (the next
+    // revision of the family) and a removal (the revision the stack made
+    // before, which the service no longer runs), and the service's circuit
+    // breaker still returns it to the revision it ran if the new one does not
+    // start. Changing this id again does the same once more.
+    (taskDefinition.node.defaultChild as ecs.CfnTaskDefinition).overrideLogicalId(TASK_DEFINITION_LOGICAL_ID);
 
     const logGroup = new logs.LogGroup(this, 'LogGroup', {
       logGroupName: `/ecs/${envPrefix}open-webui`,
@@ -248,13 +325,23 @@ export class ComputeStack extends cdk.Stack {
       // The filter publishes usage events and reads its own soft-warn snapshot.
       taskRole.addToPolicy(new iam.PolicyStatement({
         actions: ['events:PutEvents'],
-        resources: [`arn:aws:events:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:event-bus/${props.metering.busName}`],
+        resources: [`arn:${cdk.Aws.PARTITION}:events:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:event-bus/${props.metering.busName}`],
       }));
       taskRole.addToPolicy(new iam.PolicyStatement({
         actions: ['dynamodb:GetItem'],
-        resources: [`arn:aws:dynamodb:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:table/${props.metering.tableName}`],
+        resources: [`arn:${cdk.Aws.PARTITION}:dynamodb:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:table/${props.metering.tableName}`],
       }));
     }
+
+    // With a Redis password (props.redisPassword) the two Redis URLs are
+    // composed here, as DATABASE_URL is: the password is the task secret
+    // REDIS_PASSWORD and no URL that holds it is in the task definition.
+    // The password is letters and digits (data-stack.ts), so it needs no
+    // URL-encoding. Without one this is empty and the command is unchanged.
+    const redisUrlsFromPassword = props.redisPassword
+      ? `export REDIS_URL="rediss://${REDIS_APPLICATION_USER}:\${REDIS_PASSWORD}@${redisEndpoint}:6379" && `
+        + 'export WEBSOCKET_REDIS_URL="${REDIS_URL}/0" && '
+      : '';
 
     taskDefinition.addContainer('OpenWebUI', {
       image: containerImage,
@@ -266,6 +353,7 @@ export class ComputeStack extends cdk.Stack {
       // URL-safe (see data-stack.ts excludeCharacters).
       command: ['/bin/sh', '-lc',
         'export DATABASE_URL="postgresql://${DATABASE_USER}:${DATABASE_PASSWORD}@${DATABASE_HOST}:${DATABASE_PORT}/${DATABASE_NAME}" && ' +
+        redisUrlsFromPassword +
         pipeBootstrap +
         'exec bash start.sh'],
       environment: this.withAppEnv(props.appEnv, {
@@ -282,7 +370,7 @@ export class ComputeStack extends cdk.Stack {
         DATABASE_PORT: '5432',
         DATABASE_NAME: 'openwebui',
         DATABASE_USER: 'postgres',
-        REDIS_URL: `rediss://${redisEndpoint}:6379`,
+        ...(props.redisPassword ? {} : { REDIS_URL: `rediss://${redisEndpoint}:6379` }),
         // WebSocket / Socket.IO. CloudFront supports WebSocket over VPC origins
         // (GA 2026-05-01), and Open WebUI defaults ENABLE_WEBSOCKET_SUPPORT to
         // 'True' when unset — so the live tasks have ALREADY been serving
@@ -298,7 +386,7 @@ export class ComputeStack extends cdk.Stack {
         // also enabled. Prod runs autoscaling up to 10 tasks, so the manager is
         // required, not optional. Redis (ElastiCache) is already provisioned.
         WEBSOCKET_MANAGER: 'redis',
-        WEBSOCKET_REDIS_URL: `rediss://${redisEndpoint}:6379/0`,
+        ...(props.redisPassword ? {} : { WEBSOCKET_REDIS_URL: `rediss://${redisEndpoint}:6379/0` }),
         // OIDC/OAuth — Cognito as standard OIDC provider
         ENABLE_OAUTH_SIGNUP: 'true',
         OAUTH_CLIENT_ID: userPoolClient.userPoolClientId,
@@ -361,6 +449,19 @@ export class ComputeStack extends cdk.Stack {
         // users it refuses sign-in. Fixed here so no operator setting can
         // change it.
         WEBUI_AUTH: 'true',
+        // Open WebUI's own JSON code stays on Python's json module. With
+        // ENABLE_ORJSON on (the image's default from v0.12.0; off at v0.11.3)
+        // the orjson library parses every request body and renders every JSON
+        // response, and the release Open WebUI pins (3.11.9, read at v0.11.3,
+        // v0.12.0, v0.13.5 and v0.14.0) is in the range of four advisories
+        // that have no fixed release: PYSEC-2026-4403, PYSEC-2026-4404,
+        // PYSEC-2026-4405 and PYSEC-2026-4406. Fixed here so no operator
+        // setting can turn it on.
+        // It goes back to the application's default once an orjson release
+        // fixes all four and the Open WebUI release deployed pins that one.
+        // What it does not cover: docs/AWS_DEPLOYMENT_GUIDE.md, "Select the
+        // upstream image behavior".
+        ENABLE_ORJSON: 'false',
         // Encrypt tool/function valve values at rest (Fernet keyed off
         // WEBUI_SECRET_KEY). Existing plaintext valve rows stay readable
         // (decrypt_valves passes dicts through) and encrypt on next save.
@@ -376,6 +477,9 @@ export class ComputeStack extends cdk.Stack {
         WEBUI_SECRET_KEY: ecs.Secret.fromSecretsManager(webuiSecret, 'WEBUI_SECRET_KEY'),
         OAUTH_CLIENT_SECRET: ecs.Secret.fromSecretsManager(props.appClientSecret),
         DATABASE_PASSWORD: ecs.Secret.fromSecretsManager(auroraCluster.secret!, 'password'),
+        ...(props.redisPassword
+          ? { REDIS_PASSWORD: ecs.Secret.fromSecretsManager(props.redisPassword) }
+          : {}),
       },
       healthCheck: {
         command: ['CMD-SHELL', 'curl -f http://localhost:8080/health || exit 1'],
@@ -390,10 +494,13 @@ export class ComputeStack extends cdk.Stack {
     // task-definition revisions that still declare the secret fail at
     // provisioning if the role loses the grant.
     auroraCluster.secret!.grantRead(taskDefinition.executionRole!);
-    // The same for the client secret of earlier revisions (see
-    // CognitoClientSecret above). The read of the Auth stack's secret is
-    // granted by the `secrets` entry itself.
-    cognitoClientSecret.grantRead(taskDefinition.executionRole!);
+    // The read of the Auth stack's app client secret is granted by the
+    // `secrets` entry itself.
+
+    // The pull of the GuardDuty Runtime Monitoring agent, which GuardDuty adds
+    // to the task where the account has it on (lib/guardduty-agent-pull.ts).
+    const executionRole = taskDefinition.executionRole!;
+    for (const statement of guardDutyAgentPullStatements(this)) executionRole.addToPrincipalPolicy(statement);
 
     // =====================
     // Internal ALB (private subnets — not internet-facing)
@@ -423,8 +530,12 @@ export class ComputeStack extends cdk.Stack {
       assignPublicIp: false,
       // 180s grace: first task on a new image digest needs time to pull the
       // ~2-3 GB container (cold ECR cache) and warm up the ML models loaded
-      // during container startup before /health can respond reliably.
-      healthCheckGracePeriod: cdk.Duration.seconds(180),
+      // during container startup before /health can respond reliably. A
+      // release whose database migration takes longer sets
+      // `healthCheckGraceSeconds` (docs/UPGRADE_RUNBOOK.md): past the grace
+      // the service stops a task whose target is not healthy yet, in the
+      // middle of the migration.
+      healthCheckGracePeriod: cdk.Duration.seconds(healthCheckGraceSeconds),
       // Automatic rollback to the previous task definition if the new
       // deployment fails to stabilize. Prevents the service from getting
       // stuck after a bad image or bad task definition revision.
@@ -436,6 +547,13 @@ export class ComputeStack extends cdk.Stack {
       // 20+ minutes of churn.
       bakeTime: cdk.Duration.minutes(5),
     });
+
+    // The first task starts only once the execution role holds everything
+    // above. CloudFormation otherwise orders the service after the role but
+    // not after the role's policy, and a task started in between cannot read
+    // its secrets or pull the GuardDuty agent. The dependency is on the
+    // service's construct, so its scaling target and policies carry it too.
+    this.fargateService.node.addDependency(executionRole);
 
     const targetGroup = new elbv2.ApplicationTargetGroup(this, 'TargetGroup', {
       vpc,
@@ -487,6 +605,12 @@ export class ComputeStack extends cdk.Stack {
     // it from period x evaluationPeriods), which is the intended trade: a
     // spurious rollback here is far more expensive than a slow one.
     //
+    // The 15 minutes are for the default grace. A longer grace is asked for
+    // because a migration is expected to take that long, and the registered
+    // target publishes 0 for every minute of it: the window is the larger of
+    // 15 and the grace in minutes plus 5 (lib/service-settings.ts), so the
+    // gate never rolls back a migration the grace allows.
+    //
     // That trade also means this is a deployment gate, not a fast outage page —
     // it has no alarm action. A page wants a short window on a metric that a
     // starting task cannot breach, so give it its own alarm rather than
@@ -499,13 +623,13 @@ export class ComputeStack extends cdk.Stack {
       .createAlarm(this, 'HealthyHostAlarm', {
         alarmName: `${props.environmentPrefix ?? 'owui'}-open-webui-no-healthy-hosts`,
         alarmDescription:
-          'No healthy Open WebUI targets behind the internal ALB for 15 consecutive minutes. '
+          `No healthy Open WebUI targets behind the internal ALB for ${gateMinutes} consecutive minutes. `
           + 'Gates ECS deployments (rollback on alarm). Sized to tolerate a cold start: '
           + 'image pull + first boot + the ELB healthy-threshold ramp.',
         threshold: 1,
         comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
-        evaluationPeriods: 15,
-        datapointsToAlarm: 15,
+        evaluationPeriods: gateMinutes,
+        datapointsToAlarm: gateMinutes,
         // An empty target group publishes no datapoints at all. That is a
         // not-yet-started service, not an outage — treating it as breaching is
         // what broke create.
@@ -627,8 +751,15 @@ export class ComputeStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'ServiceName', { value: this.fargateService.serviceName });
   }
 
-  /** The stack's own environment plus the operator's checked settings. */
+  /**
+   * The stack's own environment, the operator's checked settings, then the
+   * default of each operator setting that has one and was not given
+   * or was given empty (DEFAULT_USER_ROLE=pending). The defaults come last,
+   * so a deployment whose `appEnv` already names them keeps its task
+   * definition as it was.
+   */
   private withAppEnv(appEnv: unknown, stackEnvironment: Record<string, string>): Record<string, string> {
-    return { ...stackEnvironment, ...checkedAppEnv(appEnv, stackEnvironment) };
+    const operator = checkedAppEnv(appEnv, stackEnvironment);
+    return { ...stackEnvironment, ...operator, ...operatorDefaultsFor(operator) };
   }
 }

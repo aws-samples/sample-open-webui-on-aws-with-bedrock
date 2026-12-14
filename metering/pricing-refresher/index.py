@@ -17,7 +17,9 @@ Identity resolution per parsed product (design §4.2), first hit wins:
   1. operator alias  (PRICING#_ALIAS — operator intent outranks inference)
   2. direct model id (the usage type embeds one, e.g. mantle shapes)
   3. control-plane name join (bedrock:ListFoundationModels, normalized
-     name-to-name comparison — never applied to a model id)
+     name-to-name comparison — never applied to a model id); a name no
+     model carries is compared once more with "<provider> <name>", the form
+     a marketplace product is listed under
 Zero or multiple candidates → PRICING#_UNMATCHED, which never prices a
 request (Requirements 2.7, 3.1, 3.2).
 
@@ -203,6 +205,7 @@ def _resolve(parsed_by_service: dict, aliases: dict, cp_models: list,
     """Join parsed rates to model ids → (resolved by canonical id, unmatched by name)."""
     cp_index = identity.build_index(mid for mid, _, _ in cp_models)
     name_index = identity.build_name_index((mid, name) for mid, name, _ in cp_models)
+    provider_name_index = identity.build_provider_name_index(cp_models)
     cp_provider = {mid: prov for mid, _, prov in cp_models}
     cp_by_id = {mid: name for mid, name, _ in cp_models}
 
@@ -221,7 +224,7 @@ def _resolve(parsed_by_service: dict, aliases: dict, cp_models: list,
                 if bound:
                     canonical, via, group_ids = bound, "alias", [bound]
                 else:
-                    hit = name_index.get(identity.normalize_name(pl_name))
+                    hit = identity.match_name(pl_name, name_index, provider_name_index)
                     if hit and hit[0]:
                         canonical, group_ids = hit[0], list(hit[1])
                         via = "control-plane-name"
@@ -826,6 +829,11 @@ def handler(event, context):
             "coverage": coverage["counts"], "coverage_error": catalog_error,
             "excluded": len(acc.excluded), "unclassified": len(acc.unclassified),
             "rate_conflicts": len(acc.rate_conflicts),
+            # the ids behind UnpricedGatewayModels: the coverage row holds them
+            # too, but a role with no read of the table's data has only this
+            # line to tell which models the count is
+            "unpriced": sorted(m["id"] for m in coverage["models"]
+                               if m["catalog_available"] and not m["priced"]),
         }
         log.info(json.dumps(summary))
         return summary

@@ -1,3 +1,5 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
 """HTTPv2 Function URL entry point: runtime.handler.handler (Python 3.12 ARM64).
 
 POST /search accepts bearer authentication and JSON {query, count}; positive

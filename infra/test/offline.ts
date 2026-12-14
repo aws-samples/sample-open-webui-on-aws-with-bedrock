@@ -50,25 +50,36 @@ export interface Synthesis {
   templates: Record<string, Template>;
   /** Warning annotations, as `<construct path>: <text>`. */
   warnings: string[];
+  /** Termination protection by stack name, as the assembly's manifest gives it to `cdk deploy`. */
+  terminationProtection: Record<string, boolean>;
 }
 
-/** `cdk synth` over the whole app with exactly these arguments. Never throws. */
-export function synthesize(args: string[]): Synthesis {
+/**
+ * `cdk synth` over the whole app with exactly these arguments. Never throws.
+ * `without` names environment variables the synthesis runs without.
+ */
+export function synthesize(args: string[], without: string[] = []): Synthesis {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-synth-test-'));
   try {
     const r = spawnSync('npx', ['cdk', 'synth', '--quiet', '--output', outDir, ...args], {
       cwd: INFRA_DIR,
       encoding: 'utf-8',
       timeout: 180_000,
+      env: Object.fromEntries(Object.entries(process.env).filter(([name]) => !without.includes(name))),
     });
     const templates: Record<string, Template> = {};
     const warnings: string[] = [];
+    const terminationProtection: Record<string, boolean> = {};
     if (r.status === 0) {
       for (const file of fs.readdirSync(outDir).filter((f) => f.endsWith('.template.json'))) {
         templates[file.replace('.template.json', '')] = JSON.parse(fs.readFileSync(path.join(outDir, file), 'utf-8'));
       }
       const manifest = JSON.parse(fs.readFileSync(path.join(outDir, 'manifest.json'), 'utf-8'));
-      for (const artifact of Object.values(manifest.artifacts as Record<string, any>)) {
+      for (const [id, artifact] of Object.entries(manifest.artifacts as Record<string, any>)) {
+        if (artifact.type === 'aws:cloudformation:stack') {
+          // The manifest names the stack only where its name is not the artifact's id.
+          terminationProtection[artifact.properties.stackName ?? id] = artifact.properties.terminationProtection === true;
+        }
         // Annotations are in the manifest, or in the file the manifest names.
         const metadata = artifact.additionalMetadataFile
           ? JSON.parse(fs.readFileSync(path.join(outDir, artifact.additionalMetadataFile), 'utf-8'))
@@ -80,7 +91,7 @@ export function synthesize(args: string[]): Synthesis {
         }
       }
     }
-    return { status: r.status, output: `${r.stdout}\n${r.stderr}`, templates, warnings };
+    return { status: r.status, output: `${r.stdout}\n${r.stderr}`, templates, warnings, terminationProtection };
   } finally {
     fs.rmSync(outDir, { recursive: true, force: true });
   }

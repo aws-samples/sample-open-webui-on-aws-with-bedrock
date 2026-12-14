@@ -152,10 +152,17 @@ describe('the model refresher and the capability list', () => {
         .filter((s) => !actions(s).some((a) => a.startsWith('lambda:') || a.startsWith('dynamodb:')));
     expect(rest(on)).toEqual(rest(off));
     expect(rest(off).map(actions)).toEqual([
-      ['bedrock-mantle:*'],
+      ['bedrock-mantle:ListModels', 'bedrock-mantle:CreateInference'],
       ['bedrock-agentcore:ListGatewayTargets', 'bedrock-agentcore:GetGatewayTarget', 'bedrock-agentcore:UpdateGatewayTarget'],
       ['sns:Publish'],
     ]);
+    // In both modes the first is on the account's bedrock-mantle projects, not on `*`.
+    expect(rest(off)[0].Resource).toEqual({
+      'Fn::Join': ['', [
+        'arn:', { Ref: 'AWS::Partition' }, ':bedrock-mantle:', { Ref: 'AWS::Region' }, ':',
+        { Ref: 'AWS::AccountId' }, ':project/*',
+      ]],
+    });
   });
 
   test('the pricing refresher reads no function', () => {

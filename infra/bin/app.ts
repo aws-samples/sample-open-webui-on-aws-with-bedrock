@@ -12,7 +12,14 @@ import { GatewayStack } from '../lib/gateway-stack';
 import { ComputeStack } from '../lib/compute-stack';
 import { MeteringStack } from '../lib/metering-stack';
 import { absent, checkedDataSettings } from '../lib/data-settings';
+import { checkedNetworkSettings } from '../lib/network-settings';
+import { checkDefaultUserRole, checkedGatewaySettings, permittedGroups } from '../lib/gateway-settings';
+import { checkedTerminationProtection, protectStacks } from '../lib/stack-settings';
+import { checkedHealthCheckGraceSeconds, checkedServiceStopped } from '../lib/service-settings';
+import { checkedAuthSettings } from '../lib/auth-settings';
+import { checkedAdminApiSettings } from '../lib/admin-api-settings';
 import { checkedAppClientIdentityProviders } from '../lib/app-client-settings';
+import { checkedServedCanaryLanes } from '../lib/served-canary-settings';
 import { NotifyAlarms, alarmTopicArn, checkedAlarmNotification } from '../lib/alarm-notification';
 import { EnvironmentConfig, getDevConfig, getProdConfig } from '../lib/environment-config';
 
@@ -158,7 +165,10 @@ function getDataSetting(key: string): unknown {
 const dataSettings = checkedDataSettings({
   auroraBackupRetentionDays: getDataSetting('auroraBackupRetentionDays'),
   redisSnapshotRetentionDays: getDataSetting('redisSnapshotRetentionDays'),
+  redisSnapshotNode: getDataSetting('redisSnapshotNode'),
   redisFailover: getDataSetting('redisFailover'),
+  redisAccessControl: getDataSetting('redisAccessControl'),
+  redisPasswordSerial: getDataSetting('redisPasswordSerial'),
 });
 
 // Where every alarm of this deployment notifies (lib/alarm-notification.ts):
@@ -174,8 +184,13 @@ const appClientIdentityProviders = checkedAppClientIdentityProviders(
   getDataSetting('appClientIdentityProviders'),
 );
 
-// Network Stack
-const networkStack = new NetworkStack(app, `${prefix}Network`, { env });
+// Network Stack. `natGateways` (lib/network-settings.ts) is this deployment's
+// own, read like the data layer's settings.
+const networkSettings = checkedNetworkSettings({ natGateways: getDataSetting('natGateways') });
+const networkStack = new NetworkStack(app, `${prefix}Network`, {
+  env,
+  natGateways: networkSettings.natGateways,
+});
 
 // Data Stack
 const dataStack = new DataStack(app, `${prefix}Data`, {
@@ -187,13 +202,22 @@ const dataStack = new DataStack(app, `${prefix}Data`, {
   auroraDeletionProtection: envConfig?.auroraDeletionProtection,
   auroraBackupRetentionDays: dataSettings.auroraBackupRetentionDays,
   redisSnapshotRetentionDays: dataSettings.redisSnapshotRetentionDays,
+  redisSnapshotNode: dataSettings.redisSnapshotNode,
   redisFailover: dataSettings.redisFailover,
+  redisAccessControl: dataSettings.redisAccessControl,
+  redisPasswordSerial: dataSettings.redisPasswordSerial,
   environmentPrefix: envConfig?.environment,
   alarmEmail: alarmNotification.kind === 'email' ? alarmNotification.address : undefined,
 });
 dataStack.addDependency(networkStack);
 
-// Auth Stack
+// Auth Stack. `passwordMinLength` and `mfa` (lib/auth-settings.ts) are this
+// deployment's own, read like the data layer's settings; neither given, the
+// pool is what it was.
+const authSettings = checkedAuthSettings(
+  { passwordMinLength: getDataSetting('passwordMinLength'), mfa: getDataSetting('mfa') },
+  { metering: meteringEnabled },
+);
 const authStack = new AuthStack(app, `${prefix}Auth`, {
   env,
   callbackUrls: effectiveAppUrl
@@ -205,17 +229,28 @@ const authStack = new AuthStack(app, `${prefix}Auth`, {
   cognitoDomainPrefix,
   selfSignUp,
   appClientIdentityProviders,
+  passwordMinLength: authSettings.passwordMinLength,
+  mfa: authSettings.mfa,
   environmentPrefix: envConfig?.environment,
 });
 
 // Gateway Stack — AgentCore inference gateway fronting bedrock-mantle, trusting
 // the Auth stack's Cognito pool for per-user (system_oauth) model access.
+//
+// `gatewayGroupCheck` (lib/gateway-settings.ts), this deployment's own and
+// read like the data layer's settings: on unless it says `off`. On, the
+// gateway refuses a token in none of the application's groups, and a
+// DEFAULT_USER_ROLE that would open the application to such an account is
+// refused here.
+const gatewaySettings = checkedGatewaySettings({ gatewayGroupCheck: getDataSetting('gatewayGroupCheck') });
+checkDefaultUserRole(getAppEnv(), gatewaySettings);
 const gatewayStack = new GatewayStack(app, `${prefix}Gateway`, {
   env,
   userPool: authStack.userPool,
   userPoolClient: authStack.userPoolClient,
   environmentPrefix: envConfig?.environment,
   metering: meteringEnabled,
+  permittedGroups: gatewaySettings.groupCheck ? permittedGroups(meteringEnabled) : undefined,
 });
 gatewayStack.addDependency(authStack);
 if (!effectiveAppUrl) {
@@ -230,6 +265,15 @@ if (!effectiveAppUrl) {
 // metering bus/table.
 let meteringStack: MeteringStack | undefined;
 if (meteringEnabled) {
+  // The served canary's lanes and models (lib/served-canary-settings.ts):
+  // this deployment's own, read like the data layer's settings.
+  const servedCanaryLanes = checkedServedCanaryLanes(getDataSetting('servedCanaryLanes'));
+  // The admin API's request limits (lib/admin-api-settings.ts), this
+  // deployment's own like the settings above.
+  const adminApiSettings = checkedAdminApiSettings({
+    adminApiRateLimit: getDataSetting('adminApiRateLimit'),
+    adminApiBurstLimit: getDataSetting('adminApiBurstLimit'),
+  });
   meteringStack = new MeteringStack(app, `${prefix}Metering`, {
     env,
     userPool: authStack.userPool,
@@ -239,6 +283,9 @@ if (meteringEnabled) {
     gatewayInferenceUrl: gatewayStack.gatewayInferenceUrl,
     userPoolDomainName: `${cognitoDomainPrefix}.auth.${env.region}.amazoncognito.com`,
     environmentPrefix: envConfig?.environment,
+    servedCanaryLanes,
+    adminApiRateLimit: adminApiSettings.adminApiRateLimit,
+    adminApiBurstLimit: adminApiSettings.adminApiBurstLimit,
   });
   meteringStack.addDependency(gatewayStack);
 }
@@ -263,6 +310,34 @@ const openWebuiImage: string | undefined = getDeploymentConfig('openWebuiImage')
 const fargateCpu = getConfig('fargateCpu');
 const fargateMemory = getConfig('fargateMemory');
 
+// The service's two settings (lib/service-settings.ts).
+//
+// `serviceStopped` is said by one run and never kept: `-c serviceStopped=on`
+// (deploy.sh --stopped) deploys the service with no task, and the next deploy
+// that does not say it starts the service again. In the config file it would
+// stop the service on every later deploy until someone found it, so there it
+// is refused under each of its names.
+for (const key of ['serviceStopped', 'devServiceStopped', 'prodServiceStopped']) {
+  if (!absent(fileConfig[key])) {
+    throw new Error(
+      `${key} is in the deployment's config file. A stop is given for one run only: `
+      + 'remove the key, and pass -c serviceStopped=on (deploy.sh --stopped) to the deploy that stops the service.',
+    );
+  }
+}
+// The one key stops the service of whichever environment the run names. An
+// environment's own key would be passed over without a word, and the operator
+// would take a running service for a stopped one.
+for (const key of ['devServiceStopped', 'prodServiceStopped']) {
+  if (!absent(app.node.tryGetContext(key))) {
+    throw new Error(`${key} is not a setting: the stop is -c serviceStopped=on in every environment (deploy.sh --stopped).`);
+  }
+}
+const serviceStopped = checkedServiceStopped(app.node.tryGetContext('serviceStopped'));
+// `healthCheckGraceSeconds` is this deployment's own and read like the data
+// layer's settings.
+const healthCheckGraceSeconds = checkedHealthCheckGraceSeconds(getDataSetting('healthCheckGraceSeconds'));
+
 // Compute Stack
 const computeStack = new ComputeStack(app, `${prefix}Compute`, {
   env,
@@ -272,6 +347,11 @@ const computeStack = new ComputeStack(app, `${prefix}Compute`, {
   auroraCluster: dataStack.auroraCluster,
   uploadBucket: dataStack.uploadBucket,
   redisEndpoint: dataStack.redisEndpoint,
+  // The tasks sign in to Redis from `optional` on (lib/data-settings.ts).
+  // Before that the Compute stack is given no password and is what it was.
+  redisPassword: dataSettings.redisAccessControl === 'optional' || dataSettings.redisAccessControl === 'required'
+    ? dataStack.redisPassword
+    : undefined,
   userPool: authStack.userPool,
   userPoolClient: authStack.userPoolClient,
   userPoolDomainName: `${cognitoDomainPrefix}.auth.${env.region}.amazoncognito.com`,
@@ -289,6 +369,8 @@ const computeStack = new ComputeStack(app, `${prefix}Compute`, {
   ecsMinCapacity: envConfig?.ecsMinCapacity,
   ecsMaxCapacity: envConfig?.ecsMaxCapacity,
   enableAutoScaling: envConfig?.enableAutoScaling,
+  serviceStopped,
+  healthCheckGraceSeconds,
   environmentPrefix: envConfig?.environment,
   gatewayInferenceUrl: gatewayStack.gatewayInferenceUrl,
   metering: meteringStack
@@ -301,6 +383,13 @@ computeStack.addDependency(gatewayStack);
 if (meteringStack) {
   computeStack.addDependency(meteringStack);
 }
+
+// CloudFormation's termination protection, on every stack of this deployment
+// or on none (lib/stack-settings.ts): `-c terminationProtection=on`, or the
+// key in deploy.config.json, this deployment's own like the settings above.
+// Off unless asked for: a deployment made to try the sample out is deleted
+// with one command.
+protectStacks(app, checkedTerminationProtection(getDataSetting('terminationProtection')));
 
 // The notification target, on every alarm of every stack but the one that
 // gates ECS deployments, which stays as it was: no action.

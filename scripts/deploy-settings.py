@@ -14,6 +14,8 @@ The names come from config/app-settings.json, which the Compute stack reads
 too. Each line of the .env file is one of:
 
   an operator setting    passed on (`operatorSettings`).
+                         One left out gets the stack's default where the
+                         file has one (`operatorDefaults`).
   set by the stack       the stack's value stands. The same value in .env is
                          fine; a different one STOPS the deploy, because it
                          would otherwise be dropped without a word. Change the
@@ -44,7 +46,7 @@ DEFAULT_SETTINGS = os.path.join(HERE, '..', 'config', 'app-settings.json')
 DEPLOY_INPUTS = {
     'AWS_DEPLOY_PROFILE', 'BEDROCK_REGION', 'APP_DOMAIN', 'CERTIFICATE_ARN',
     'FARGATE_CPU', 'FARGATE_MEMORY', 'METERING', 'METERING_MODE',
-    'METERING_GSI_PHASE', 'SELF_SIGNUP', 'WAF', 'OPEN_WEBUI_IMAGE',
+    'METERING_GSI_PHASE', 'SELF_SIGNUP', 'WAF', 'SERVICE_STOPPED', 'GATEWAY_GROUP_CHECK', 'OPEN_WEBUI_IMAGE',
     'ENABLE_MODEL_REFRESH', 'MODEL_REFRESH_RATE_HOURS', 'USE_AMBIENT_CREDS',
     'DEPLOY_ACCOUNT_ID',
 }

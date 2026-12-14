@@ -46,7 +46,10 @@ system topology.
    database. The official Open WebUI startup script still runs unchanged.
 4. A native connection or the Claude pipe sends the user's access token to the
    AgentCore inference endpoint. The gateway's `CUSTOM_JWT` authorizer trusts
-   the deployment's Cognito discovery metadata and allowed app client.
+   the deployment's Cognito discovery metadata and allowed app client and,
+   with the group check on (the default, `gatewayGroupCheck`), accepts only a
+   token whose `cognito:groups` holds one of the application's role groups
+   (`OAUTH_ALLOWED_ROLES`); any other is answered 403 `insufficient_scope`.
 5. The gateway execution role signs the outbound Mantle request. This role—not
    a Cognito user IAM principal—is the AWS caller at that boundary.
 6. The Claude pipe performs one material exception: its model-discovery hook has
@@ -64,8 +67,8 @@ system topology.
 | Browser sign-in | Cognito authorization-code session | Open WebUI application client | Cognito groups map to Open WebUI roles/groups. |
 | Native model inference | User's Cognito access token at AgentCore | Gateway execution role to Mantle | `system_oauth`; no static provider key. |
 | Claude inference | User's Cognito access token at AgentCore | Gateway execution role to Mantle | Pipe translates OpenAI-shaped input/output to Anthropic Messages. |
-| Claude model discovery | No user context | Fargate task role, signed directly to Mantle | Read/list only; bypasses the gateway interceptor. |
-| Claude `SIGV4_FALLBACK=true` | No user token required | Fargate task role, direct to Mantle | Off by default; loses per-user gateway attribution. |
+| Claude model discovery | No user context | Fargate task role, signed directly to Mantle | `bedrock-mantle:ListModels` only; bypasses the gateway interceptor. |
+| Claude `SIGV4_FALLBACK=true` | No user token required | Fargate task role, direct to Mantle | Off by default; loses per-user gateway attribution. Refused (403) until you add `bedrock-mantle:CreateInference` to the task role, which the stack does not grant. |
 
 AgentCore Policy and Bedrock Guardrails are **not configured by this
 repository**. The JWT boundary is a place where an operator can design
@@ -103,10 +106,9 @@ event. It runs in the background and does not replace or patch upstream code.
 
 | Source | Responsibility |
 |---|---|
-| [`infra/lib/gateway-stack.ts`](../infra/lib/gateway-stack.ts) | AgentCore gateway, JWT authorizer, interceptor selection, IAM role, target custom resource, optional model refresher |
+| [`infra/lib/gateway-stack.ts`](../infra/lib/gateway-stack.ts) | AgentCore gateway, JWT authorizer, interceptor selection, IAM role, inference target, optional model refresher |
 | [`gateway/interceptor/index.py`](../gateway/interceptor/index.py) | Base native-lane model-list short circuit and request passthrough |
 | [`gateway/metering-interceptor/index.py`](../gateway/metering-interceptor/index.py) | Model listing plus optional quota admission, reservation, request mutation, and attribution headers |
-| [`gateway/provisioner/index.py`](../gateway/provisioner/index.py) | Inference-target create/update/delete lifecycle |
 | [`config/model-capabilities.json`](../config/model-capabilities.json) | Checked-in, dated lane snapshot for a specific probe context |
 | [`gateway/refresher/`](../gateway/refresher/) | Optional scheduled catalog probe, collapse guard, write of the served list, target refresh, and SNS diff |
 | [`pipe/seed.py`](../pipe/seed.py) | Idempotent installation of runtime connections and pipe |
@@ -224,60 +226,67 @@ whenever the row is absent, held without a list or not valid.
 
 ## Inference target lifecycle
 
-The inference target is a custom resource of the gateway stack
-([`gateway/provisioner/index.py`](../gateway/provisioner/index.py)). Its
-properties are the gateway, the target name, and the connector ID; the stack
-sets the name `bedrock` and the connector `bedrock-mantle`.
+The inference target is a resource of the gateway stack, of CloudFormation's
+type `AWS::BedrockAgentCore::GatewayTarget` (`InferenceTarget` in
+[`infra/lib/gateway-stack.ts`](../infra/lib/gateway-stack.ts)). It holds the
+gateway, the name `bedrock`, the connector `bedrock-mantle`, the gateway's own
+role as its only credential, and the description
+`Inference target of <stack name>`. CloudFormation creates, updates, and
+deletes it with the credentials of the deployment:
 
-- **Create** looks for a target of that name on the gateway first, and takes
-  over only a target this resource made. The function writes a mark in the
-  description of each target it creates: a digest of the stack ID and the
-  resource's logical ID. A target with that mark, the requested connector, and
-  the gateway's own role as its only credential is taken over, so a deployment
-  retried after a lost or timed-out answer ends with one target. A target with
-  the mark that failed, or that holds another configuration, is deleted and
-  created again. Any other target of that name is left as it is, and the
-  deployment fails with its ID, connector, and credential types. That covers a
-  target made by hand, one made by another stack, and one made for this
-  resource under another logical ID: moving the resource to a new logical ID
-  takes a new target name, or the old target's deletion first.
-- **Update, nothing of the target changed:** no call to the gateway, and no
-  check that the target still exists.
-- **Update, another target name:** the new target is created and must be
-  `READY` before CloudFormation deletes the old one, which serves until then.
-  The stack's `TargetName` alone is not a rename: the interceptors'
-  `TARGET_PREFIX`, the refresher's `CONNECTOR_TARGET_NAME`, and the pipe's
-  model prefix name `bedrock` too and change with it.
-- **Update, the same name with another connector:** the resource's old target
-  is deleted before the new one is created, because the name is in use until
-  then. The
-  gateway has no inference target while that runs. If the new target fails,
-  CloudFormation's rollback is the same step back to the old connector, and
-  the gateway has no target until that ends. Changing a target in place would
-  take `UpdateGatewayTarget`, which the provisioner's role is not granted.
-  Plan this change for a quiet period.
-- **Delete** of a target that is already gone succeeds. A delete the service
-  refuses, or one that is not finished when the function's time ends, fails
-  the resource's deletion; run the stack operation again.
+- **A change of the connector or the description** is one update in place.
+  The target keeps its ID and is not `READY` for a few seconds.
+- **A new gateway** (another logical ID) gets its target before the old target
+  and the old gateway are deleted.
+- **The name is not a setting.** The interceptors' `TARGET_PREFIX`, the
+  refresher's `CONNECTOR_TARGET_NAME`, and the pipe's model prefix name
+  `bedrock` too and would change with it.
+- **A name that is in use** on the gateway fails the create (`AlreadyExists`),
+  and the update rolls back with the other target untouched.
 
-A target the function created that ends `FAILED` is deleted again, and the
-deployment fails with the target's status reasons. A target still being
-created when the function's time ends is left: the deployment fails naming its
-status, and the next deployment of the same resource with that name takes it
-over. After a rollback to another name it stays on the gateway under the new
-name until it is deleted by hand or that deployment is run again.
+The model refresher updates the same target outside CloudFormation and sends
+the description back unchanged.
 
-A target made by a version of the function that wrote no mark stays the
-resource's own through the ID CloudFormation holds for it: updates treat it
-as above, and its successor carries the mark. When a rename is rolled back,
-that ID is the new target's; the update then takes the old target again if it
-has no description and still holds the requested connector and credential. Do not edit the description of
-the inference target; without the mark a retried deployment no longer
-recognizes it. The model refresher sends the description back unchanged when
-it updates the target.
+### What the deploying role needs
 
-A target whose later update or synchronization failed (`UPDATE_UNSUCCESSFUL`,
-`SYNCHRONIZE_UNSUCCESSFUL`) is taken over as it is; the function's log says so.
+The role CloudFormation deploys the gateway stack with (the CDK bootstrap's
+execution role, unless you deploy with another) calls the service for the
+target. It needs `bedrock-agentcore:CreateGatewayTarget` on the gateway, and
+`bedrock-agentcore:GetGatewayTarget`, `UpdateGatewayTarget`, and
+`DeleteGatewayTarget` on the gateway's targets. At each create and update the
+service lists the connector's models with the gateway's role, which the stack
+already allows. The stack adds no IAM statement for the target.
+
+### A deployment made before the target was this type
+
+Earlier releases made the target with a custom resource (`MantleTarget`) and
+a function of the stack. One release handed it over: in a single stack update
+the custom resource deleted its target and `InferenceTarget` created the new
+one. This release has neither the custom resource nor its function, its role,
+or the role's `bedrock-agentcore` statement.
+
+- **A deployment that has `InferenceTarget` already** loses the custom
+  resource, its provider, the function, and their roles at the first update
+  to this release. The target is not touched: it keeps its ID and stays
+  `READY`. The custom resource's delete, answered by the hand-over
+  release's function, makes one `DeleteGatewayTarget` call on the earlier
+  target's ID. That target went at the hand-over, so the answer is
+  `ResourceNotFoundException`, which the function takes as done; CloudTrail
+  shows the call. `InferenceTarget` is not called. A stack first created at
+  the hand-over release never had an earlier target, and its delete makes no
+  call.
+- **A deployment that still has the custom resource's target must deploy the
+  hand-over release first.** Deployed over it, this release's create of
+  `InferenceTarget` finds the name `bedrock` in use (`CREATE_FAILED`,
+  `AlreadyExists`, 409), and the update rolls back with the earlier target
+  untouched and serving.
+  [`UPGRADE_RUNBOOK.md`](UPGRADE_RUNBOOK.md#the-inference-targets-hand-over)
+  has the check that tells the two apart, how to find the hand-over release,
+  and what its update does.
+- **A release from before the hand-over cannot be deployed over this one.**
+  Its function finds the type's target under the name; the update fails and
+  rolls back, and the type's target keeps serving.
+- A new deployment makes one target, of the type.
 
 ## Optional metering interceptor
 
@@ -299,12 +308,27 @@ contract—including what ENFORCE refuses and what OBSERVE forwards—is owned b
   discovery-error pseudo-model if its catalog request fails.
 - The checked-in snapshot is region/account specific; GatewayStack does not
   reject a different deployment region automatically.
-- `SIGV4_FALLBACK` trades away per-user attribution and bypasses the gateway.
+- `SIGV4_FALLBACK` trades away per-user attribution and bypasses the gateway,
+  its group check included.
+- The gateway's group check reads the token, not the application's role: an
+  account with a role in the application and no permitted Cognito group gets
+  no model
+  ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#4-review-registration-and-groups)).
 - AgentCore Policy, Guardrails, and custom per-model authorization are not part
   of the deployed default.
-- `bedrock-mantle:*` remains broad on the gateway execution role because the
-  connector's service authorization surface does not offer narrower resources
-  in this implementation.
+- The gateway execution role is allowed two `bedrock-mantle` actions, the
+  model list (`ListModels`) and inference (`CreateInference`), on the
+  account's Mantle projects in the gateway's Region
+  (`arn:<partition>:bedrock-mantle:<region>:<account>:project/*`), and no
+  other. A request runs in the project it names, or in `default`. The
+  resource of both actions is the project; holding the role to named models
+  would be a condition on `bedrock-mantle:Model`, which this sample does not
+  set and has not tested. A request the
+  connector would send on as any other Mantle action is refused with 403
+  `access_denied`. With the metering
+  module on, the role also denies
+  inference that names a service tier other than standard
+  ([METERING.md](METERING.md#the-service-tier-a-request-is-forwarded-at)).
 - Availability of AgentCore, Mantle APIs, and individual models changes. Verify
   the target account and region rather than relying on model counts in prose.
 

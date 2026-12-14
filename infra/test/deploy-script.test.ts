@@ -10,9 +10,10 @@
  * every call, and hold it to what it is now: it prepares the input, runs
  * `cdk deploy`, and reads the stacks' outputs only from the file cdk wrote.
  */
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { createHash } from 'crypto';
 import * as fs from 'fs';
+import * as http from 'http';
 import * as os from 'os';
 import * as path from 'path';
 
@@ -31,6 +32,14 @@ echo "aws $*" >> "$STUB_LOG"
 case "$*" in
   *"sts get-caller-identity"*) echo 111111111111;;
   *"configure list-profiles"*) ;;
+  # The real CLI prints lines of the form: export AWS_ACCESS_KEY_ID=value (no quotes).
+  *"configure export-credentials"*) printf '%s' "$STUB_CREDS";;
+  *"ssm get-parameter"*)
+    case "\${STUB_BOOTSTRAP:-missing}" in
+      missing) echo "An error occurred (ParameterNotFound) when calling the GetParameter operation" >&2; exit 254;;
+      denied)  echo "An error occurred (AccessDeniedException) when calling the GetParameter operation" >&2; exit 254;;
+      *)       echo "$STUB_BOOTSTRAP";;
+    esac;;
   *"cloudformation describe-stacks"*)
     case "\${STUB_COMPUTE:-missing}" in
       missing) echo "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id X does not exist" >&2; exit 254;;
@@ -47,15 +56,25 @@ if [ "$1" = "cdk" ] && [ "$2" = "deploy" ]; then
   out=""; prev=""
   for a in "$@"; do [ "$prev" = "--outputs-file" ] && out="$a"; prev="$a"; done
   [ -n "$out" ] && printf '%s' "$STUB_OUTPUTS" > "$out"
+  env | grep '^AWS_' > "$STUB_LOG.env"
   exit "\${STUB_DEPLOY_RC:-0}"
+fi
+# The pinned CLI's bootstrap template, as far as the script reads it: the
+# version sits under the resource CdkBootstrapVersion, after another Value.
+if [ "$1" = "cdk" ] && [ "$2" = "bootstrap" ] && [ "$3" = "--show-template" ]; then
+  [ "\${STUB_CLI_BOOTSTRAP:-34}" = none ] && exit 1
+  [ "$STUB_CLI_BOOTSTRAP" = real ] && exec cat "$STUB_REAL_TEMPLATE"
+  printf 'Resources:\n  Other:\n    Properties:\n      Value: "7"\n  CdkBootstrapVersion:\n    Type: AWS::SSM::Parameter\n    Properties:\n      Type: String\n      Value: "%s"\nOutputs:\n  BootstrapVersion:\n    Value: "99"\n' "\${STUB_CLI_BOOTSTRAP:-34}"
+  exit 0
 fi
 [ "$2" = "--version" ] && echo "2.0.0 (build stub)"
 exit 0
 `,
-  npm: '#!/bin/bash\necho "npm $*" >> "$STUB_LOG"\n',
+  npm: '#!/bin/bash\necho "npm $*" >> "$STUB_LOG"\nexit "${STUB_NPM_RC:-0}"\n',
   // Stands for pip: installs, into --target, a directory and its metadata for each
   // `name==version` line of the -r file. STUB_PIP_RC is its exit status.
   pip3: `#!/bin/bash
+[ "$1" = "--version" ] && exit 0
 echo "pip3 $*" >> "$STUB_LOG"
 [ "\${STUB_PIP_RC:-0}" = 0 ] || exit "$STUB_PIP_RC"
 target=""; req=""; prev=""
@@ -77,7 +96,11 @@ exec "$REAL_PYTHON3" "$@"
 `,
 };
 
-interface Run { status: number | null; out: string; calls: string[]; config: Record<string, any>; dir: string }
+interface Run {
+  status: number | null; out: string; calls: string[]; config: Record<string, any>; dir: string;
+  /** The AWS_ variables `cdk deploy` ran with. */
+  cdkEnv: Record<string, string>;
+}
 
 function outputs(prefix: string, host = HOST): string {
   return JSON.stringify({
@@ -101,18 +124,36 @@ function run(opts: {
   dir?: string;
   /** Exit status of the stand-in `pip3 install`. */
   pipRc?: number;
+  /** What the operator types, a line per question; without it the run has --yes. */
+  typed?: string[];
+  /** 'skip' (the default) passes --skip-bootstrap, 'check' passes nothing, 'force' passes --bootstrap. */
+  bootstrap?: 'skip' | 'check' | 'force';
+  /** The account's bootstrap version: a number, 'missing' (the default) or 'denied'. */
+  accountBootstrap?: string;
+  /**
+   * The version in the pinned CLI's bootstrap template; 'none' when the CLI prints no
+   * template, 'real' for the template of the CLI installed in infra/node_modules.
+   */
+  cliBootstrap?: string;
+  /** Exit status of the stand-in `npm`. */
+  npmRc?: number;
+  /** Files written into the run's directory (its HOME too) before the run, by relative path. */
+  files?: Record<string, string>;
+  /** More of the environment the script starts with. */
+  extraEnv?: Record<string, string>;
+  /** Deploy with this named profile, whose exported credentials are `creds`. */
+  profile?: string;
+  creds?: string;
 }): Run {
   const dir = opts.dir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-script-'));
-  for (const d of ['bin', 'infra', 'scripts', 'config', 'gateway/provisioner', 'gateway/refresher']) {
+  for (const d of ['bin', 'infra', 'scripts', 'config', 'gateway/refresher']) {
     fs.mkdirSync(path.join(dir, d), { recursive: true });
   }
   if (!opts.dir) {
-    for (const d of ['gateway/provisioner', 'gateway/refresher']) {
-      fs.copyFileSync(path.join(REPO, d, 'requirements.txt'), path.join(dir, d, 'requirements.txt'));
-    }
+    fs.copyFileSync(path.join(REPO, 'gateway/refresher/requirements.txt'), path.join(dir, 'gateway/refresher/requirements.txt'));
   }
   fs.copyFileSync(path.join(REPO, 'deploy.sh'), path.join(dir, 'deploy.sh'));
-  for (const f of ['scripts/deploy-settings.py', 'scripts/resolve-owui-image.py', 'config/app-settings.json']) {
+  for (const f of ['scripts/deploy-settings.py', 'scripts/resolve-owui-image.py', 'scripts/vendor-gateway-packages.sh', 'config/app-settings.json']) {
     fs.copyFileSync(path.join(REPO, f), path.join(dir, f));
   }
   for (const [name, body] of Object.entries(STUBS)) {
@@ -120,18 +161,36 @@ function run(opts: {
   }
   if (opts.resolver) fs.writeFileSync(path.join(dir, 'scripts', 'resolve-owui-image.py'), opts.resolver);
   fs.writeFileSync(path.join(dir, '.env'), opts.env ?? '');
+  for (const [file, text] of Object.entries(opts.files ?? {})) fs.writeFileSync(path.join(dir, file), text);
   if (opts.config || opts.rawConfig !== undefined) {
     fs.writeFileSync(path.join(dir, 'infra', 'deploy.config.json'), opts.rawConfig ?? JSON.stringify(opts.config));
   }
   const log = path.join(dir, 'calls.log');
   fs.rmSync(log, { force: true });
   const realPython = spawnSync('bash', ['-c', 'command -v python3'], { encoding: 'utf-8' }).stdout.trim();
-  const r = spawnSync('bash', [path.join(dir, 'deploy.sh'), '--yes', '--region', 'us-east-1', '--skip-bootstrap', ...(opts.args ?? [])], {
+  fs.rmSync(`${log}.env`, { force: true });
+  const flags = [
+    ...(opts.typed ? [] : ['--yes']),
+    '--region', 'us-east-1',
+    ...({ skip: ['--skip-bootstrap'], check: [], force: ['--bootstrap'] }[opts.bootstrap ?? 'skip']),
+    ...(opts.profile ? ['--profile', opts.profile] : []),
+  ];
+  const r = spawnSync('bash', [path.join(dir, 'deploy.sh'), ...flags, ...(opts.args ?? [])], {
     encoding: 'utf-8',
+    // A run with --yes reads nothing: its input is empty, so a question asked by mistake stops it.
+    input: opts.typed ? opts.typed.map((l) => `${l}\n`).join('') : '',
+    // The run's own directory: a command that ran from an answer would leave its file here.
+    cwd: dir,
     env: {
       PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`,
       HOME: dir,
-      USE_AMBIENT_CREDS: '1',
+      ...(opts.profile ? {} : { USE_AMBIENT_CREDS: '1' }),
+      STUB_CREDS: opts.creds ?? '',
+      STUB_BOOTSTRAP: opts.accountBootstrap ?? 'missing',
+      STUB_CLI_BOOTSTRAP: opts.cliBootstrap ?? '34',
+      STUB_REAL_TEMPLATE: REAL_TEMPLATE,
+      STUB_NPM_RC: String(opts.npmRc ?? 0),
+      ...(opts.extraEnv ?? {}),
       STUB_LOG: log,
       STUB_COMPUTE: opts.compute ?? 'missing',
       STUB_OUTPUTS: opts.stubOutputs ?? outputs('OpenWebUI-'),
@@ -151,9 +210,14 @@ function run(opts: {
     calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf-8').split('\n').filter(Boolean) : [],
     config,
     dir,
+    cdkEnv: Object.fromEntries(
+      (fs.existsSync(`${log}.env`) ? fs.readFileSync(`${log}.env`, 'utf-8') : '').split('\n').filter(Boolean)
+        .map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]),
+    ),
   };
 }
 
+const REAL_TEMPLATE = path.join(REPO, 'infra', 'node_modules', 'aws-cdk', 'lib', 'api', 'bootstrap', 'bootstrap-template.yaml');
 const deploys = (r: Run) => r.calls.filter((c) => c.startsWith('npx cdk deploy'));
 
 describe('deploy.sh ends at cdk deploy', () => {
@@ -252,6 +316,102 @@ describe('deploy.sh ends at cdk deploy', () => {
     const wrong = run({ ...base, env: 'WAF=yes\n' });
     expect(wrong.status).not.toBe(0);
     expect(wrong.out).toContain("WAF must be 'on' or 'off' (got 'yes')");
+    expect(deploys(wrong)).toHaveLength(0);
+  });
+
+  test('the service runs unless --stopped or SERVICE_STOPPED=on stops it for that run, and every deploy says which', () => {
+    const base = { config: { appHost: HOST, openWebuiImage: DIGEST } };
+    const off = run(base);
+    expect(off.status).toBe(0);
+    expect(deploys(off)).toHaveLength(1);
+    expect(deploys(off)[0]).toContain('-c serviceStopped=off');
+    expect(off.out).not.toMatch(/stopped/i);
+
+    const flag = run({ ...base, args: ['--stopped'] });
+    expect(flag.status).toBe(0);
+    expect(deploys(flag)[0]).toContain('-c serviceStopped=on');
+    expect(deploys(flag)[0]).not.toContain('serviceStopped=off');
+    // The stop keeps the pinned image.
+    expect(deploys(flag)[0]).toContain(`-c openWebuiImage=${DIGEST}`);
+    expect(flag.config.openWebuiImage).toBe(DIGEST);
+    expect(flag.out).toContain('stopped: deployed with no task (desired count 0)');
+    expect(flag.out).toContain('The service is deployed stopped (desired count 0)');
+    // It is for one run: not kept in the config file, and in no command the script prints.
+    expect(JSON.stringify(flag.config)).not.toMatch(/stopped/i);
+    expect(flag.out).not.toMatch(/Redeploy.*--stopped/);
+    // The next plain deploy in the same directory starts the service again.
+    const next = run({ dir: flag.dir });
+    expect(next.status).toBe(0);
+    expect(deploys(next).at(-1)).toContain('-c serviceStopped=off');
+
+    const env = run({ ...base, env: 'SERVICE_STOPPED=on\n' });
+    expect(env.status).toBe(0);
+    expect(deploys(env)[0]).toContain('-c serviceStopped=on');
+    // A deploy input: not an application setting, and not reported as one left out.
+    expect(env.config.appEnv ?? {}).not.toHaveProperty('SERVICE_STOPPED');
+    expect(env.out).not.toMatch(/not passed to the application:.*SERVICE_STOPPED/);
+
+    const wrong = run({ ...base, env: 'SERVICE_STOPPED=yes\n' });
+    expect(wrong.status).not.toBe(0);
+    expect(wrong.out).toContain("SERVICE_STOPPED must be 'on' or 'off' (got 'yes')");
+    expect(deploys(wrong)).toHaveLength(0);
+  });
+
+  // The stop is the step before the new image: a failed upgrade rolls back to it.
+  test.each([
+    ['--image', { args: ['--stopped', '--image', OTHER_DIGEST] }],
+    ['--image-latest', { args: ['--stopped', '--image-latest'], resolver: RESOLVER_STUB }],
+    ['OPEN_WEBUI_IMAGE in .env', { args: ['--stopped'], env: `OPEN_WEBUI_IMAGE=${OTHER_DIGEST}\n` }],
+  ])('--stopped beside another image (%s) is refused, and the pin stays', (_what, opts) => {
+    const r = run({ ...opts, config: { appHost: HOST, openWebuiImage: DIGEST } });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('keeps the pinned image, and this run names another');
+    expect(deploys(r)).toEqual([]);
+    expect(r.config.openWebuiImage).toBe(DIGEST);
+  });
+
+  test('--stopped with the pinned image named again is the stop', () => {
+    const r = run({ args: ['--stopped', '--image', DIGEST], config: { appHost: HOST, openWebuiImage: DIGEST } });
+    expect(r.status).toBe(0);
+    expect(deploys(r)[0]).toContain('-c serviceStopped=on');
+    expect(deploys(r)[0]).toContain(`-c openWebuiImage=${DIGEST}`);
+  });
+
+  test('the gateway\'s group check is named only by a run that sets it: --no-gateway-group-check or GATEWAY_GROUP_CHECK', () => {
+    const base = { config: { appHost: HOST, openWebuiImage: DIGEST } };
+    // Not named: the stacks' default (on), or what infra/deploy.config.json says.
+    const unset = run(base);
+    expect(unset.status).toBe(0);
+    expect(deploys(unset)).toHaveLength(1);
+    expect(deploys(unset)[0]).not.toContain('gatewayGroupCheck');
+    expect(unset.out).not.toMatch(/Redeploy.*--no-gateway-group-check/);
+
+    const flag = run({ ...base, args: ['--no-gateway-group-check'] });
+    expect(flag.status).toBe(0);
+    expect(deploys(flag)[0]).toContain('-c gatewayGroupCheck=off');
+    // The redeploy command it prints keeps the check off.
+    expect(flag.out).toMatch(/Redeploy.*--no-gateway-group-check/);
+
+    const env = run({ ...base, env: 'GATEWAY_GROUP_CHECK=off\n' });
+    expect(env.status).toBe(0);
+    expect(deploys(env)[0]).toContain('-c gatewayGroupCheck=off');
+    // A deploy input: not an application setting, and not reported as one left out.
+    expect(env.config.appEnv ?? {}).not.toHaveProperty('GATEWAY_GROUP_CHECK');
+    expect(env.out).not.toMatch(/not passed to the application:.*GATEWAY_GROUP_CHECK/);
+
+    const on = run({ ...base, env: 'GATEWAY_GROUP_CHECK=on\n' });
+    expect(on.status).toBe(0);
+    expect(deploys(on)[0]).toContain('-c gatewayGroupCheck=on');
+
+    // The flag wins over the file.
+    const both = run({ ...base, args: ['--no-gateway-group-check'], env: 'GATEWAY_GROUP_CHECK=on\n' });
+    expect(both.status).toBe(0);
+    expect(deploys(both)[0]).toContain('-c gatewayGroupCheck=off');
+    expect(deploys(both)[0]).not.toContain('gatewayGroupCheck=on');
+
+    const wrong = run({ ...base, env: 'GATEWAY_GROUP_CHECK=no\n' });
+    expect(wrong.status).not.toBe(0);
+    expect(wrong.out).toContain("GATEWAY_GROUP_CHECK must be 'on' or 'off' (got 'no')");
     expect(deploys(wrong)).toHaveLength(0);
   });
 
@@ -494,28 +654,41 @@ describe('deploy.sh ends at cdk deploy', () => {
   );
 });
 
-describe('deploy.sh vendors the gateway functions\' packages from their lock files', () => {
+// deploy.sh holds none of this itself: it runs scripts/vendor-gateway-packages.sh, the
+// one command that does (test/gateway-packages.test.ts runs it alone). These tests keep
+// to what a deployment sees of it.
+describe('deploy.sh vendors the model refresher\'s packages from its lock file', () => {
   const saved = { openWebuiImage: DIGEST, appHost: HOST };
-  const PROVISIONER = 'gateway/provisioner';
   const REFRESHER = 'gateway/refresher';
+  /** The refresher on, as an operator turns it on: the line in .env. */
+  const ON = 'ENABLE_MODEL_REFRESH=true\n';
   const installs = (r: Run) => r.calls.filter((c) => c.startsWith('pip3 install'));
   const WHEELS = '--platform manylinux2014_x86_64 --implementation cp --python-version 3.12';
   /** The first line of .vendored: the lock file's SHA-256 and the platform asked for. */
   const key = (file: string) => `${createHash('sha256').update(fs.readFileSync(file)).digest('hex')} ${WHEELS}`;
   const target = (call: string) => /--target (\S+)/.exec(call)![1];
-  const version = (r: Run, d = PROVISIONER) => fs.readFileSync(path.join(r.dir, d, 'boto3', 'version'), 'utf-8').trim();
-  const stamp = (r: Run, d = PROVISIONER) => fs.readFileSync(path.join(r.dir, d, '.vendored'), 'utf-8').split('\n').filter(Boolean);
+  const version = (r: Run, d = REFRESHER) => fs.readFileSync(path.join(r.dir, d, 'boto3', 'version'), 'utf-8').trim();
+  const stamp = (r: Run, d = REFRESHER) => fs.readFileSync(path.join(r.dir, d, '.vendored'), 'utf-8').split('\n').filter(Boolean);
   const has = (r: Run, ...p: string[]) => fs.existsSync(path.join(r.dir, ...p));
-  const lock = (r: Run, text: string, d = PROVISIONER) => fs.writeFileSync(path.join(r.dir, d, 'requirements.txt'), text);
+  const lock = (r: Run, text: string, d = REFRESHER) => fs.writeFileSync(path.join(r.dir, d, 'requirements.txt'), text);
 
-  test('a first deploy installs the provisioner\'s lock file, hashes required, as the function\'s platform', () => {
+  test('with the refresher off, a deploy installs nothing and leaves its directory as it was', () => {
     const r = run({ config: saved });
+    expect(r.status).toBe(0);
+    expect(installs(r)).toEqual([]);
+    expect(r.out).toContain('nothing to vendor');
+    expect(fs.readdirSync(path.join(r.dir, REFRESHER))).toEqual(['requirements.txt']);
+    expect(deploys(r)).toHaveLength(1);
+  });
+
+  test('a first deploy with the refresher on installs its lock file, hashes required, as the function\'s platform', () => {
+    const r = run({ config: saved, env: ON });
     expect(r.status).toBe(0);
     expect(installs(r)).toHaveLength(1);
     const call = installs(r)[0];
     for (const flag of [
       '--require-hashes', '--only-binary=:all:', '--no-compile', WHEELS,
-      `-r ${path.join(r.dir, PROVISIONER, 'requirements.txt')}`,
+      `-r ${path.join(r.dir, REFRESHER, 'requirements.txt')}`,
     ]) {
       expect(call).toContain(flag);
     }
@@ -523,19 +696,18 @@ describe('deploy.sh vendors the gateway functions\' packages from their lock fil
     // result beside the handler and removes the directory.
     expect(path.resolve(target(call)).startsWith(path.resolve(r.dir) + path.sep)).toBe(false);
     expect(fs.existsSync(target(call))).toBe(false);
-    expect(has(r, PROVISIONER, 'boto3', 'version')).toBe(true);
+    expect(has(r, REFRESHER, 'boto3', 'version')).toBe(true);
     const [hash, ...names] = stamp(r);
-    expect(hash).toBe(key(path.join(r.dir, PROVISIONER, 'requirements.txt')));
-    expect(names).toContain('boto3');
-    expect(names.every((n) => has(r, PROVISIONER, n))).toBe(true);
-    // The refresher is off: nothing of it is installed.
-    expect(has(r, REFRESHER, '.vendored')).toBe(false);
+    expect(hash).toBe(key(path.join(r.dir, REFRESHER, 'requirements.txt')));
+    expect(names).toEqual(expect.arrayContaining(['boto3', 'requests']));
+    expect(names.every((n) => has(r, REFRESHER, n))).toBe(true);
+    expect(has(r, REFRESHER, 'requests', 'version')).toBe(true);
     expect(deploys(r)).toHaveLength(1);
   });
 
   test('an unchanged lock file does not install again', () => {
-    const first = run({ config: saved });
-    const again = run({ config: saved, dir: first.dir });
+    const first = run({ config: saved, env: ON });
+    const again = run({ config: saved, env: ON, dir: first.dir });
     expect(again.status).toBe(0);
     expect(installs(again)).toEqual([]);
     expect(again.out).toContain('already vendored');
@@ -543,76 +715,76 @@ describe('deploy.sh vendors the gateway functions\' packages from their lock fil
   });
 
   test('a changed lock file installs again, and what the last one left is removed', () => {
-    const first = run({ config: saved });
+    const first = run({ config: saved, env: ON });
     lock(first, 'boto3==1.0.0 \\\n    --hash=sha256:00\nleft-behind==1.0.0 \\\n    --hash=sha256:00\n');
-    const one = run({ config: saved, dir: first.dir });
+    const one = run({ config: saved, env: ON, dir: first.dir });
     expect(installs(one)).toHaveLength(1);
-    expect(fs.readFileSync(path.join(one.dir, PROVISIONER, 'boto3', 'version'), 'utf-8').trim()).toBe('1.0.0');
-    expect(has(one, PROVISIONER, 'left-behind')).toBe(true);
-    fs.writeFileSync(path.join(one.dir, PROVISIONER, 'index.py'), '# the handler\n');
+    expect(fs.readFileSync(path.join(one.dir, REFRESHER, 'boto3', 'version'), 'utf-8').trim()).toBe('1.0.0');
+    expect(has(one, REFRESHER, 'left-behind')).toBe(true);
+    fs.writeFileSync(path.join(one.dir, REFRESHER, 'index.py'), '# the handler\n');
 
     lock(one, 'boto3==2.0.0 \\\n    --hash=sha256:00\n');
-    const two = run({ config: saved, dir: one.dir });
+    const two = run({ config: saved, env: ON, dir: one.dir });
     expect(two.status).toBe(0);
     expect(installs(two)).toHaveLength(1);
-    expect(fs.readFileSync(path.join(two.dir, PROVISIONER, 'boto3', 'version'), 'utf-8').trim()).toBe('2.0.0');
-    expect(has(two, PROVISIONER, 'boto3-2.0.0.dist-info')).toBe(true);
-    expect(has(two, PROVISIONER, 'boto3-1.0.0.dist-info')).toBe(false);
-    expect(has(two, PROVISIONER, 'left-behind')).toBe(false);
-    expect(has(two, PROVISIONER, 'left-behind-1.0.0.dist-info')).toBe(false);
-    expect(has(two, PROVISIONER, 'index.py')).toBe(true);
-    expect(stamp(two)).toEqual([key(path.join(two.dir, PROVISIONER, 'requirements.txt')), 'boto3', 'boto3-2.0.0.dist-info']);
+    expect(fs.readFileSync(path.join(two.dir, REFRESHER, 'boto3', 'version'), 'utf-8').trim()).toBe('2.0.0');
+    expect(has(two, REFRESHER, 'boto3-2.0.0.dist-info')).toBe(true);
+    expect(has(two, REFRESHER, 'boto3-1.0.0.dist-info')).toBe(false);
+    expect(has(two, REFRESHER, 'left-behind')).toBe(false);
+    expect(has(two, REFRESHER, 'left-behind-1.0.0.dist-info')).toBe(false);
+    expect(has(two, REFRESHER, 'index.py')).toBe(true);
+    expect(stamp(two)).toEqual([key(path.join(two.dir, REFRESHER, 'requirements.txt')), 'boto3', 'boto3-2.0.0.dist-info']);
   });
 
   test('a vendored package that is gone installs again', () => {
-    const first = run({ config: saved });
-    fs.rmSync(path.join(first.dir, PROVISIONER, 'boto3'), { recursive: true });
-    const again = run({ config: saved, dir: first.dir });
+    const first = run({ config: saved, env: ON });
+    fs.rmSync(path.join(first.dir, REFRESHER, 'boto3'), { recursive: true });
+    const again = run({ config: saved, env: ON, dir: first.dir });
     expect(installs(again)).toHaveLength(1);
-    expect(has(again, PROVISIONER, 'boto3', 'version')).toBe(true);
+    expect(has(again, REFRESHER, 'boto3', 'version')).toBe(true);
   });
 
   test('a tree vendored before the record existed is installed over, its older metadata removed', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-script-'));
-    for (const d of ['boto3', 'boto3-0.0.1.dist-info']) fs.mkdirSync(path.join(dir, PROVISIONER, d), { recursive: true });
-    fs.writeFileSync(path.join(dir, PROVISIONER, 'boto3', 'version'), '0.0.1\n');
-    fs.writeFileSync(path.join(dir, PROVISIONER, 'requirements.txt'), 'boto3==2.0.0 \\\n    --hash=sha256:00\n');
-    const r = run({ config: saved, dir });
+    for (const d of ['boto3', 'boto3-0.0.1.dist-info']) fs.mkdirSync(path.join(dir, REFRESHER, d), { recursive: true });
+    fs.writeFileSync(path.join(dir, REFRESHER, 'boto3', 'version'), '0.0.1\n');
+    fs.writeFileSync(path.join(dir, REFRESHER, 'requirements.txt'), 'boto3==2.0.0 \\\n    --hash=sha256:00\n');
+    const r = run({ config: saved, env: ON, dir });
     expect(r.status).toBe(0);
     expect(installs(r)).toHaveLength(1);
-    expect(fs.readFileSync(path.join(dir, PROVISIONER, 'boto3', 'version'), 'utf-8').trim()).toBe('2.0.0');
-    expect(has(r, PROVISIONER, 'boto3-0.0.1.dist-info')).toBe(false);
+    expect(fs.readFileSync(path.join(dir, REFRESHER, 'boto3', 'version'), 'utf-8').trim()).toBe('2.0.0');
+    expect(has(r, REFRESHER, 'boto3-0.0.1.dist-info')).toBe(false);
   });
 
   test('an install that fails stops before cdk deploy and leaves the last tree and its record as they were', () => {
-    const first = run({ config: saved });
+    const first = run({ config: saved, env: ON });
     const before = stamp(first);
     const installed = version(first);
     lock(first, 'boto3==2.0.0 \\\n    --hash=sha256:00\n');
-    const r = run({ config: saved, dir: first.dir, pipRc: 1 });
+    const r = run({ config: saved, env: ON, dir: first.dir, pipRc: 1 });
     expect(r.status).not.toBe(0);
-    expect(r.out).toContain('Failed to vendor the provisioner packages');
+    expect(r.out).toContain('Failed to vendor the refresher packages');
     expect(deploys(r)).toEqual([]);
     expect(stamp(r)).toEqual(before);
     expect(version(r)).toBe(installed);
     expect(fs.existsSync(target(installs(r)[0]))).toBe(false);
     // The next run, with pip working, installs: the record still names the old lock file.
-    expect(installs(run({ config: saved, dir: first.dir }))).toHaveLength(1);
+    expect(installs(run({ config: saved, env: ON, dir: first.dir }))).toHaveLength(1);
   });
 
   test('an install that leaves nothing stops before cdk deploy and keeps the last tree and its record', () => {
-    const first = run({ config: saved });
+    const first = run({ config: saved, env: ON });
     const before = stamp(first);
     lock(first, '# no requirement\n');
-    const r = run({ config: saved, dir: first.dir });
+    const r = run({ config: saved, env: ON, dir: first.dir });
     expect(r.status).not.toBe(0);
-    expect(r.out).toContain('pip installed nothing for the provisioner');
+    expect(r.out).toContain('pip installed nothing for the refresher');
     expect(deploys(r)).toEqual([]);
     expect(stamp(r)).toEqual(before);
     expect(fs.existsSync(target(installs(r)[0]))).toBe(false);
-    fs.copyFileSync(path.join(REPO, PROVISIONER, 'requirements.txt'), path.join(r.dir, PROVISIONER, 'requirements.txt'));
+    fs.copyFileSync(path.join(REPO, REFRESHER, 'requirements.txt'), path.join(r.dir, REFRESHER, 'requirements.txt'));
     // The lock file put back: the tree that was kept is still the one it installs.
-    const back = run({ config: saved, dir: first.dir });
+    const back = run({ config: saved, env: ON, dir: first.dir });
     expect(back.status).toBe(0);
     expect(installs(back)).toEqual([]);
   });
@@ -622,33 +794,16 @@ describe('deploy.sh vendors the gateway functions\' packages from their lock fil
     ['a last name that is gone, on a line with no newline', (k: string) => `${k}\nboto3\ngone`],
     ['the key of another platform', (k: string) => `${k.replace('x86_64', 'aarch64')}\nboto3\n`],
   ])('a record holding %s is not "already vendored"', (_what, text) => {
-    const first = run({ config: saved });
+    const first = run({ config: saved, env: ON });
     const [k] = stamp(first);
-    fs.writeFileSync(path.join(first.dir, PROVISIONER, '.vendored'), text(k));
-    const again = run({ config: saved, dir: first.dir });
+    fs.writeFileSync(path.join(first.dir, REFRESHER, '.vendored'), text(k));
+    const again = run({ config: saved, env: ON, dir: first.dir });
     expect(again.status).toBe(0);
     expect(installs(again)).toHaveLength(1);
     expect(stamp(again)[0]).toBe(k);
   });
 
-  test('with the refresher on, its lock file is installed too, and again only when it changed', () => {
-    const r = run({ config: saved, env: 'ENABLE_MODEL_REFRESH=true\n' });
-    expect(r.status).toBe(0);
-    expect(installs(r)).toHaveLength(2);
-    expect(installs(r)[1]).toContain(`-r ${path.join(r.dir, REFRESHER, 'requirements.txt')}`);
-    expect(installs(r)[1]).toContain('--require-hashes');
-    expect(stamp(r, REFRESHER)[0]).toBe(key(path.join(r.dir, REFRESHER, 'requirements.txt')));
-    expect(has(r, REFRESHER, 'requests', 'version')).toBe(true);
-
-    const again = run({ config: saved, env: 'ENABLE_MODEL_REFRESH=true\n', dir: r.dir });
-    expect(installs(again)).toEqual([]);
-    lock(again, 'requests==9.0.0 \\\n    --hash=sha256:00\n', REFRESHER);
-    const changed = run({ config: saved, env: 'ENABLE_MODEL_REFRESH=true\n', dir: r.dir });
-    expect(installs(changed)).toHaveLength(1);
-    expect(installs(changed)[0]).toContain(REFRESHER);
-  });
-
-  test.each([PROVISIONER, REFRESHER])('%s/requirements.txt is a lock file: every requirement exact, with a hash, compiled from requirements.in', (d) => {
+  test.each([REFRESHER])('%s/requirements.txt is a lock file: every requirement exact, with a hash, compiled from requirements.in', (d) => {
     const text = fs.readFileSync(path.join(REPO, d, 'requirements.txt'), 'utf-8');
     expect(text).toContain(`uv pip compile --python-version 3.12 --generate-hashes ${d}/requirements.in -o ${d}/requirements.txt`);
     // A requirement starts in the first column; its hashes and "via" comments are indented.
@@ -671,16 +826,356 @@ describe('deploy.sh vendors the gateway functions\' packages from their lock fil
   });
 
   test('the wheels asked for are those of the functions as the stack declares them', () => {
-    // --platform and --python-version in deploy.sh name x86_64 and Python 3.12. A function
-    // moved to another runtime or to arm64 needs the install command moved with it.
+    // The command asks pip for x86_64 and Python 3.12 (test/gateway-packages.test.ts holds
+    // its flags to the stack's). A function moved to another runtime or to arm64 needs the
+    // install moved with it.
     const stack = fs.readFileSync(path.join(REPO, 'infra', 'lib', 'gateway-stack.ts'), 'utf-8');
-    for (const d of ['provisioner', 'refresher']) {
-      const at = stack.indexOf(`'gateway', '${d}'`);
+    for (const [id, d] of [['ModelRefresher', 'refresher']]) {
+      const at = stack.indexOf(`new lambda.Function(this, '${id}'`);
       expect(at).toBeGreaterThan(0);
-      const props = stack.slice(stack.lastIndexOf('new lambda.Function', at), stack.indexOf('});', at));
+      // The function's properties: up to the first line that is only the closing of the call.
+      const props = stack.slice(at, at + stack.slice(at).search(/^\s*\}\);$/m));
       expect(props).toContain('lambda.Runtime.PYTHON_3_12');
       expect(props).not.toMatch(/architecture\s*:/);
+      // The directory is packaged in one place, and through the check.
+      const sites = stack.split(`'gateway', '${d}'`);
+      expect(sites).toHaveLength(2);
+      expect(sites[0].slice(-90)).toContain('vendoredPackagesDir(');
     }
+  });
+});
+
+describe('deploy.sh runs nothing of what it is told: answers, .env values and exported credentials are text', () => {
+  const saved = { openWebuiImage: DIGEST, appHost: HOST };
+  // Each would leave a file in the run's directory if any part of it ran.
+  const HOSTILE = [
+    ['a command substitution', 'x$(touch RAN-1)y'],
+    ['backticks', 'x`touch RAN-2`y'],
+    ['a double quote that ends the assignment', 'x"; touch RAN-3; echo "y'],
+    // Under the old eval this one ran nothing either; it lost its backslash, which the stored value shows.
+    ['a single quote and a backslash', "x'; touch RAN-4; \\$(touch RAN-5) 'y"],
+  ];
+  // The script works in the run's directory and, from the bootstrap on, in infra.
+  const ran = (r: Run) => [r.dir, path.join(r.dir, 'infra')]
+    .flatMap((d) => fs.readdirSync(d)).filter((f) => f.startsWith('RAN'));
+
+  test('the script has no eval left', () => {
+    const script = fs.readFileSync(path.join(REPO, 'deploy.sh'), 'utf-8');
+    expect(script.split('\n').filter((l) => !l.trimStart().startsWith('#')).join('\n')).not.toMatch(/\beval\b/);
+  });
+
+  test.each(HOSTILE)('%s typed at a prompt is stored as typed', (_what, text) => {
+    // The questions, in order: region (a number), domain, certificate, CPU, memory, proceed.
+    // Domain and certificate have no value yet; CPU has one, and takes the other path of the helper.
+    const r = run({ config: saved, typed: ['1', text, `cert ${text}`, text, '', 'y'] });
+    expect(ran(r)).toEqual([]);
+    expect(r.status).toBe(0);
+    expect(deploys(r)).toHaveLength(1);
+    expect(deploys(r)[0]).toContain(`-c fargateCpu=${text} -c fargateMemory=2048`);
+    expect(r.config.domainName).toBe(text);
+    expect(r.config.certificateArn).toBe(`cert ${text}`);
+  });
+
+  test.each(HOSTILE)('%s as a value of .env is kept as written when --yes answers for it', (_what, text) => {
+    const r = run({ config: saved, env: `APP_DOMAIN=${text}\nCERTIFICATE_ARN=${CERTIFICATE}\n` });
+    expect(ran(r)).toEqual([]);
+    expect(r.status).toBe(0);
+    expect(r.config.domainName).toBe(text);
+  });
+
+  test.each([
+    ['a command substitution', 'a[$(touch RAN-6)]'],
+    ['text', 'us-east-1'],
+    ['a number past the last choice', '8'],
+    ['a number past the last choice that is no octal number', '08'],
+    ['zero', '0'],
+  ])('a choice from a list takes a number of the list: %s stops and runs nothing', (_what, choice) => {
+    const r = run({ config: saved, typed: [choice, '', '', '', 'y'] });
+    expect(ran(r)).toEqual([]);
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('Not one of the choices 1 to 7');
+    expect(deploys(r)).toEqual([]);
+  });
+
+  test('a choice from a list is the option of that number', () => {
+    const picked = run({ config: saved, typed: ['04', '', '', '', 'y'] });
+    expect(picked.status).toBe(0);
+    expect(picked.out).toMatch(/AWS Region:\s+\S*us-west-2/);
+  });
+
+  test('exported credentials are read as lines, not run: the three values reach cdk as written', () => {
+    const creds = [
+      'export AWS_ACCESS_KEY_ID=stand-in-key-id',
+      'export AWS_SECRET_ACCESS_KEY=secret$(touch RAN-7)`touch RAN-8`"; touch RAN-9; "',
+      'export AWS_SESSION_TOKEN=token=with=equals\r',
+      'touch RAN-10',
+      'export PATH=/nowhere',
+      'export AWS_REGION=$(touch RAN-11)',
+      '',
+    ].join('\n');
+    const r = run({ config: saved, profile: 'work', creds });
+    expect(ran(r)).toEqual([]);
+    expect(r.status).toBe(0);
+    expect(deploys(r)).toHaveLength(1);
+    expect(r.cdkEnv).toMatchObject({
+      AWS_ACCESS_KEY_ID: 'stand-in-key-id',
+      AWS_SECRET_ACCESS_KEY: 'secret$(touch RAN-7)`touch RAN-8`"; touch RAN-9; "',
+      AWS_SESSION_TOKEN: 'token=with=equals',
+      AWS_PROFILE: 'work',
+    });
+    // A name that is not a credential is not taken from that text.
+    expect(r.cdkEnv.AWS_REGION).toBeUndefined();
+  });
+
+  test('credentials the shell already held do not outlive the profile\'s: a token it did not export is gone', () => {
+    const r = run({
+      config: saved, profile: 'work',
+      creds: 'export AWS_ACCESS_KEY_ID=stand-in-key-id\nexport AWS_SECRET_ACCESS_KEY=stand-in-secret\n',
+      extraEnv: { AWS_SESSION_TOKEN: 'of-another-session', AWS_ACCESS_KEY_ID: 'of-another-session' },
+    });
+    expect(r.status).toBe(0);
+    expect(r.cdkEnv.AWS_ACCESS_KEY_ID).toBe('stand-in-key-id');
+    expect(r.cdkEnv.AWS_SESSION_TOKEN).toBeUndefined();
+  });
+
+  test('exported credentials with no access key stop the deploy', () => {
+    const r = run({ config: saved, profile: 'work', creds: 'export AWS_SESSION_TOKEN=only\n' });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('hold no access key');
+    expect(deploys(r)).toEqual([]);
+  });
+});
+
+describe('deploy.sh installs the lock file and bootstraps only when the account needs it', () => {
+  const saved = { openWebuiImage: DIGEST, appHost: HOST };
+  const bootstraps = (r: Run) => r.calls.filter((c) => c.startsWith('npx cdk bootstrap aws://'));
+  const reads = (r: Run) => r.calls.filter((c) => c.includes('ssm get-parameter'));
+  const before = (r: Run, a: string, b: string) => {
+    const [ia, ib] = [a, b].map((p) => r.calls.findIndex((c) => c.startsWith(p)));
+    return ia >= 0 && ib >= 0 && ia < ib;
+  };
+  const script = fs.readFileSync(path.join(REPO, 'deploy.sh'), 'utf-8');
+
+  test('the infra dependencies come from the lock file, once, before cdk bootstrap and cdk deploy', () => {
+    const r = run({ config: saved, bootstrap: 'check' });
+    expect(r.status).toBe(0);
+    expect(r.calls.filter((c) => c.startsWith('npm '))).toEqual(['npm ci --loglevel=error']);
+    expect(before(r, 'npm ci', 'npx cdk bootstrap')).toBe(true);
+    expect(before(r, 'npm ci', 'npx cdk deploy')).toBe(true);
+    // Nowhere in the script, the console's build included.
+    expect(script.split('\n').filter((l) => !l.trimStart().startsWith('#')).join('\n')).not.toMatch(/\bnpm (install|i)\b/);
+  });
+
+  test('npm ci failing stops before any bootstrap or deploy', () => {
+    const r = run({ config: saved, bootstrap: 'check', npmRc: 1 });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('npm ci failed');
+    expect(r.calls.filter((c) => c.startsWith('npx cdk bootstrap') || c.startsWith('npx cdk deploy'))).toEqual([]);
+  });
+
+  test('the version is read from the template of the CLI the lock file installs', () => {
+    const real = /\n  CdkBootstrapVersion:\n(?: {4}.*\n)*? {6}Value: ['"](\d+)['"]/.exec(fs.readFileSync(REAL_TEMPLATE, 'utf-8'));
+    expect(real).not.toBeNull();
+    const r = run({ config: saved, bootstrap: 'check', cliBootstrap: 'real', accountBootstrap: '1' });
+    expect(r.status).toBe(0);
+    expect(r.out).toContain(`is at version 1; the pinned CLI brings ${real![1]}.`);
+  });
+
+  test.each([
+    ['infra/cdk.json', 'infra/cdk.json', { context: { '@aws-cdk/core:bootstrapQualifier': 'team1' } }],
+    ['infra/cdk.context.json', 'infra/cdk.context.json', { '@aws-cdk/core:bootstrapQualifier': 'team1' }],
+    ['~/.cdk.json', '.cdk.json', { context: { '@aws-cdk/core:bootstrapQualifier': 'team1' } }],
+  ])('a qualifier set in %s is the one whose version is read', (_what, file, content) => {
+    const r = run({ files: { [file]: JSON.stringify(content) }, config: saved, bootstrap: 'check', accountBootstrap: '34' });
+    expect(r.status).toBe(0);
+    expect(reads(r)).toHaveLength(1);
+    expect(reads(r)[0]).toContain('--name /cdk-bootstrap/team1/version ');
+    expect(bootstraps(r)).toEqual([]);
+  });
+
+  test.each([
+    ['two files that name different qualifiers', { 'infra/cdk.json': '{"context": {"@aws-cdk/core:bootstrapQualifier": "team1"}}', '.cdk.json': '{"context": {"@aws-cdk/core:bootstrapQualifier": "team2"}}' }],
+    ['a context file that is not JSON', { 'infra/cdk.context.json': '{' }],
+    ['a qualifier that is not one', { 'infra/cdk.json': '{"context": {"@aws-cdk/core:bootstrapQualifier": "a/../b"}}' }],
+  ])('%s: no read, and the account is bootstrapped as before', (_what, files: Record<string, string>) => {
+    const r = run({ files, config: saved, bootstrap: 'check', accountBootstrap: '34' });
+    expect(r.status).toBe(0);
+    expect(reads(r)).toEqual([]);
+    expect(bootstraps(r)).toHaveLength(1);
+  });
+
+  test('FORCE_CDK_BOOTSTRAP in .env is not the flag', () => {
+    const r = run({ config: saved, bootstrap: 'check', accountBootstrap: '34', env: 'FORCE_CDK_BOOTSTRAP=true\n' });
+    expect(r.status).toBe(0);
+    expect(bootstraps(r)).toEqual([]);
+  });
+
+  test.each([['at the version the pinned CLI brings', '34'], ['above it', '100']])(
+    'an account %s is not bootstrapped: one read, then the deploy',
+    (_what, accountBootstrap) => {
+      const r = run({ config: saved, bootstrap: 'check', accountBootstrap });
+      expect(r.status).toBe(0);
+      expect(reads(r)).toEqual(['aws --region us-east-1 ssm get-parameter --name /cdk-bootstrap/hnb659fds/version --query Parameter.Value --output text']);
+      expect(bootstraps(r)).toEqual([]);
+      expect(r.out).toContain(`is at version ${accountBootstrap} (the pinned CLI brings 34): not run`);
+      expect(deploys(r)).toHaveLength(1);
+    },
+  );
+
+  test.each([
+    ['below the version the pinned CLI brings', '33', '34'],
+    ['below it by digits, not by text', '9', '34'],
+    ['with no bootstrap version', 'missing', '34'],
+    ['whose version cannot be read', 'denied', '34'],
+    ['whose version is not a number', 'None', '34'],
+    ['whose version is a number and more', '34 $(touch RAN-12)', '34'],
+    ['read by a CLI that names no version', '34', 'none'],
+    ['read by a CLI whose version is not a number', '34', 'x'],
+  ])('an account %s is bootstrapped before the deploy', (_what, accountBootstrap, cliBootstrap) => {
+    const r = run({ config: saved, bootstrap: 'check', accountBootstrap, cliBootstrap });
+    expect(r.status).toBe(0);
+    expect(bootstraps(r)).toEqual(['npx cdk bootstrap aws://111111111111/us-east-1']);
+    expect(before(r, 'npx cdk bootstrap aws://', 'npx cdk deploy')).toBe(true);
+    expect(deploys(r)).toHaveLength(1);
+  });
+
+  test('--bootstrap runs it on an account that is up to date, without the read', () => {
+    const r = run({ config: saved, bootstrap: 'force', accountBootstrap: '34' });
+    expect(r.status).toBe(0);
+    expect(reads(r)).toEqual([]);
+    expect(bootstraps(r)).toHaveLength(1);
+    expect(deploys(r)).toHaveLength(1);
+  });
+
+  test('--skip-bootstrap neither reads nor runs it, on an account that has none', () => {
+    const r = run({ config: saved, accountBootstrap: 'missing' });
+    expect(r.status).toBe(0);
+    expect(reads(r)).toEqual([]);
+    expect(r.calls.filter((c) => c.includes('cdk bootstrap'))).toEqual([]);
+    expect(deploys(r)).toHaveLength(1);
+  });
+
+  test('the commands printed at the end name --skip-bootstrap only when this run had it', () => {
+    const line = (r: Run) => r.out.split('\n').find((l) => l.includes('Redeploy (settings')) ?? '';
+    expect(line(run({ config: saved, bootstrap: 'check', accountBootstrap: '34' }))).toMatch(/\.\/deploy\.sh --region us-east-1 /);
+    expect(line(run({ config: saved }))).toMatch(/\.\/deploy\.sh --skip-bootstrap --region us-east-1 /);
+  });
+
+  test('--bootstrap and --skip-bootstrap exclude each other', () => {
+    const r = run({ config: saved, args: ['--bootstrap'] });
+    expect(r.status).not.toBe(0);
+    expect(r.out).toContain('exclude each other');
+    expect(r.calls).toEqual([]);
+  });
+
+  test('the guide and the help name what the script reads and both flags', () => {
+    const guide = fs.readFileSync(path.join(REPO, 'docs', 'AWS_DEPLOYMENT_GUIDE.md'), 'utf-8');
+    // The default qualifier and the context key are the script's own words.
+    const qualifier = /print\("([a-z0-9]+)"\)/.exec(script)![1];
+    expect(script).toContain('"/cdk-bootstrap/$1/version"');
+    expect(guide).toContain(`/cdk-bootstrap/${qualifier}/version`);
+    const key = /KEY = "([^"]+)"/.exec(script)![1];
+    expect(guide).toContain(key);
+    const help = run({ args: ['--help'] }).out;
+    for (const flag of ['--bootstrap', '--skip-bootstrap']) {
+      expect(guide).toContain(`\`${flag}\``);
+      expect(help).toMatch(new RegExp(`^  ${flag} `, 'm'));
+    }
+    expect(guide).not.toContain('bootstraps the target account/region unless skipped');
+  });
+});
+
+describe('scripts/set-quota.sh shows what the admin API answered', () => {
+  // The real curl, kept to this machine: no proxy, and no ~/.curlrc of the person running the tests.
+  const CURL_ENV = {
+    ...process.env, NO_PROXY: '127.0.0.1', no_proxy: '127.0.0.1',
+    HOME: fs.mkdtempSync(path.join(os.tmpdir(), 'set-quota-')),
+  };
+  // Stands for the admin API: answers every request with the status and body given.
+  async function quota(status: number, body: string, args: string[]) {
+    const seen: { method?: string; url?: string; auth?: string; sent: string }[] = [];
+    const server = http.createServer((req, res) => {
+      let sent = '';
+      req.on('data', (d) => { sent += d; });
+      req.on('end', () => {
+        seen.push({ method: req.method, url: req.url, auth: req.headers.authorization, sent });
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        res.end(body);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as { port: number };
+    try {
+      return await new Promise<{ code: number | null; stdout: string; stderr: string; seen: typeof seen }>((resolve) => {
+        const child = spawn('bash', [path.join(REPO, 'scripts', 'set-quota.sh'), ...args,
+          '--api', `http://127.0.0.1:${port}`, '--token', 'stand-in-token'], { env: CURL_ENV });
+        let stdout = ''; let stderr = '';
+        child.stdout.on('data', (d) => { stdout += d; });
+        child.stderr.on('data', (d) => { stderr += d; });
+        child.on('close', (code) => resolve({ code, stdout, stderr, seen }));
+      });
+    } finally {
+      server.close();
+    }
+  }
+  const CALLS: [string, string[], string, string, string][] = [
+    ['policy (write)', ['policy', 'GROUP#power-users', '--hard', '25'], 'PUT', '/policy/GROUP%23power-users', '{"hard_limit_usd": 25}'],
+    ['policy (read)', ['policy', 'DEFAULT'], 'GET', '/policy/DEFAULT', ''],
+    ['usage', ['usage', 'sub-1', '--window', '2026-01'], 'GET', '/usage/sub-1?window=2026-01', ''],
+    ['override', ['override', 'sub-1', '--hard', '20'], 'POST', '/override', '{"sub": "sub-1", "hard_limit_usd": 20}'],
+    ['reset', ['reset', 'sub-1'], 'POST', '/counter-reset', '{"sub": "sub-1"}'],
+  ];
+
+  test.each(CALLS)('%s: a 400 that names the field is printed on stderr, and the exit is not 0', async (_n, args, method, url, sent) => {
+    const body = '{"error": "hard_limit_usd must be a number"}';
+    const r = await quota(400, body, args);
+    // The request is the one the script always sent.
+    expect(r.seen).toEqual([{ method, url, auth: 'Bearer stand-in-token', sent }]);
+    expect(r.code).toBe(22);
+    expect(r.stderr).toContain('HTTP 400');
+    expect(r.stderr).toContain(body);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).not.toContain('stand-in-token');
+  });
+
+  test.each(CALLS)('%s: a 409 from a busy counter is printed with its estimates_closed', async (_n, args) => {
+    const body = '{"error": "counter busy", "estimates_closed": 3}';
+    const r = await quota(409, body, args);
+    expect(r.code).toBe(22);
+    expect(r.stderr).toContain('HTTP 409');
+    expect(r.stderr).toContain(body);
+    expect(r.stdout).toBe('');
+  });
+
+  test.each(CALLS)('%s: a 200 prints the answer on stdout as before, and nothing on stderr', async (_n, args) => {
+    const body = '{"ok": true}';
+    const r = await quota(200, body, args);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toBe(`${body}\n`);
+    expect(r.stderr).toBe('');
+  });
+
+  test('a 500 is printed the same way', async () => {
+    const r = await quota(500, '{"message": "Internal Server Error"}', ['usage', 'sub-1']);
+    expect(r.code).toBe(22);
+    expect(r.stderr).toContain('HTTP 500\n{"message": "Internal Server Error"}');
+  });
+
+  test('no answer at all: curl\'s own message and status', async () => {
+    // A port that was just open and is closed again.
+    const closed = http.createServer();
+    await new Promise<void>((resolve) => closed.listen(0, '127.0.0.1', resolve));
+    const { port } = closed.address() as { port: number };
+    await new Promise((resolve) => closed.close(resolve));
+    const r = await new Promise<{ code: number | null; stderr: string }>((resolve) => {
+      const child = spawn('bash', [path.join(REPO, 'scripts', 'set-quota.sh'), 'usage', 'sub-1',
+        '--api', `http://127.0.0.1:${port}`, '--token', 'stand-in-token'], { env: CURL_ENV });
+      let stderr = '';
+      child.stderr.on('data', (d) => { stderr += d; });
+      child.on('close', (code) => resolve({ code, stderr }));
+    });
+    expect(r.code).toBe(7);
+    expect(r.stderr).toContain('curl');
   });
 });
 
@@ -731,6 +1226,17 @@ describe('scripts/deploy-settings.py: which .env lines the task carries', () => 
       expect(r.stderr).toContain('STOP WEBUI_AUTH');
     }
     expect(settings('WEBUI_NAME=A\nWEBUI_AUTH=true\n')).toMatchObject({ status: 0, stdout: '{"WEBUI_NAME": "A"}' });
+  });
+
+  test('orjson cannot be switched on: ENABLE_ORJSON is the stack\'s, and another value stops', () => {
+    // On, the orjson library parses every request body (PYSEC-2026-4403 to 4406).
+    for (const value of ['True', 'true', '1']) {
+      const r = settings(`WEBUI_NAME=A\nENABLE_ORJSON=${value}\n`);
+      expect(r.status).toBe(2);
+      expect(r.stdout).toBe('');
+      expect(r.stderr).toContain('STOP ENABLE_ORJSON');
+    }
+    expect(settings('WEBUI_NAME=A\nENABLE_ORJSON=false\n')).toMatchObject({ status: 0, stdout: '{"WEBUI_NAME": "A"}' });
   });
 
   test.each([

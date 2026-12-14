@@ -1302,3 +1302,23 @@ def test_the_package_in_the_source_tree_finds_the_repository_file(monkeypatch):
     mod = _load("model_refresher_index", "index.py")
     config = json.loads((REFRESHER.parents[1] / "config" / "model-capabilities.json").read_text())
     assert mod.BUNDLED_CAPS == config and config[CC]
+
+
+@pytest.mark.parametrize("summary, sent", [
+    # the stack's own target (AWS::BedrockAgentCore::GatewayTarget)
+    ({"description": "Inference target of Gateway"}, {"description": "Inference target of Gateway"}),
+    ({}, {}),  # a target with no description: none is invented
+    ({"description": ""}, {}),
+])
+def test_the_update_sends_the_target_s_description_back(monkeypatch, summary, sent):
+    """The refresher sends the target's whole configuration again; the
+    description must be in it as it was read: it is a property of the stack's
+    target, and an update without it could clear it."""
+    run = Run(monkeypatch, SERVED)
+    run.gateway.targets = [{"targetId": "T001", "name": "bedrock", **summary}]
+
+    assert run.mod._resnapshot_connector() == "connector-resnapshotted"
+
+    (update,) = run.gateway.updates
+    assert {k: v for k, v in update.items() if k == "description"} == sent
+    assert update["targetId"] == "T001" and update["name"] == "bedrock"

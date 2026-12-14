@@ -14,15 +14,31 @@ per request (docs/METERING.md, "Enforcement contract"):
                             2. read the user's counter and policy (one
                                consistent BatchGetItem)
                             3. admit and reserve in one transaction: the
-                               estimate row, the counter (only while it is
-                               under the hard limit) and the RPM bucket (only
-                               while it is under the rate) are written
-                               together or not at all
+                               request's own estimate row, the counter (only
+                               while it is under the hard limit) and the RPM
+                               bucket (only while it is under the rate) are
+                               written together or not at all; no request is
+                               forwarded on another request's estimate
                             4. not admitted → 429 short-circuit
                             5. else: clamp per-lane max tokens, force
                                stream_options.include_usage (chat lane), inject
                                the per-team attribution header, forward
   anything else           → refused (ENFORCE), forwarded and counted (OBSERVE)
+  an MCP request          → the same, answered in the gateway's MCP shape
+
+The sample adds no MCP target to the gateway. The gateway hands a request for
+one (POST /mcp) to this function under `mcp` instead of `http`, and takes the
+answer only under the same key, with a JSON-RPC object as the body. Such a
+request is on no metered lane, so it is decided as `path`: OBSERVE passes it
+on unchanged; ENFORCE answers it with a JSON-RPC error that carries the
+request's `id`. A deployment that wants MCP tools with ENFORCE puts them on a
+gateway of their own (docs/METERING.md, "A path outside the metered lanes").
+
+A request on a lane goes on asking for the standard service tier, the one it
+is counted at, in both modes and on each way out that forwards it: a
+`service_tier` in a body this function can read that names anything else is
+taken out before step 1 (_hold_tier), logged and counted
+(Metering/TierRewrites). For the tier, a request is rewritten, never refused.
 
 The lane (chat completions, responses, messages) is read from the path once,
 by _lane; every later choice uses that lane, never the path.
@@ -41,9 +57,10 @@ Failure posture, by mode (docs/METERING.md, "Assurance and failure posture"):
             or on the admission write: the request is forwarded within a
             bounded grace budget (GRACE_REQUESTS per subject, per container,
             per 5 minutes) and refused after it. Anything unhandled
-            is refused with one fixed opaque body: the platform's own answer
-            to an exception carries a stack trace (spike S7), so nothing is
-            allowed to reach it.
+            is refused with one fixed opaque body (for an MCP request: the
+            same text as a JSON-RPC error with the request's `id`): the
+            platform's own answer to an exception carries a stack trace
+            (spike S7), so nothing is allowed to reach it.
   OBSERVE   Never refuses. Every decision ENFORCE would have taken is logged
             and counted with Mode=OBSERVE, and the request is forwarded (the
             runbook's G2 ramp).
@@ -57,6 +74,7 @@ import decimal
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import string
@@ -147,6 +165,17 @@ PRICING_CACHE_TTL = int(os.environ.get("PRICING_CACHE_TTL", str(_SHARED_PRICING_
 
 # The three metered lanes, as the EST row's `lane` names them.
 LANES = ("chat/completions", "responses", "messages")
+# The body field that asks for a service tier, the same name on the three
+# lanes, and per lane the values of it that ask for the standard tier. A
+# request without the field is served at standard, so any other value is
+# answered by taking the field out (_hold_tier): that is the one form of
+# "standard" every model on a lane accepts.
+TIER_FIELD = "service_tier"
+STANDARD_TIER = {
+    "chat/completions": ("default",),
+    "responses": ("default",),
+    "messages": ("standard_only",),
+}
 # Tries of the admission transaction for one request: the first, and one more
 # each time another write to the same counter got in between. Before a try
 # that follows a transaction conflict it waits a random time up to
@@ -342,9 +371,95 @@ def _refusal_response(reason: str):
     return _short_circuit(status, {"error": {"message": message, "type": etype, "code": code}}, headers)
 
 
+# ── an MCP event: read and answered under `mcp` ─────────────────────────────
+# The gateway takes the answer to an MCP event only under `mcp`, and its body
+# as a JSON object (under `http` it is base64 text). A refusal is a JSON-RPC
+# error response: MCP_REFUSAL_STATUS as the HTTP status, since that is how a
+# JSON-RPC error is delivered and an MCP client reads 404 as a session that
+# ended; the error code is JSON-RPC's own for the refusal's type, and `data`
+# carries the type and code the `http` answer has.
+MCP_REFUSAL_STATUS = 200
+_RPC_CODES = {"invalid_request_error": -32600, "internal_error": -32603}
+
+
+def _mcp_part(event) -> dict | None:
+    """The event's `mcp` part when it is an MCP event: it has one, and its
+    `http` part is absent or empty. Reads only types, so it cannot fail on
+    any event."""
+    if not isinstance(event, dict) or not isinstance(event.get("mcp"), dict):
+        return None
+    http = event.get("http")
+    if isinstance(http, dict) and http:
+        return None
+    return event["mcp"]
+
+
+def _mcp_response(mcp: dict):
+    """The response an MCP event carries (response phase), or None. As under
+    `http`, an empty one is none."""
+    return mcp.get("gatewayResponse") or None
+
+
+def _mcp_request(mcp: dict) -> dict:
+    req = mcp.get("gatewayRequest")
+    return req if isinstance(req, dict) else {}
+
+
+def _mcp_passthrough(mcp: dict):
+    """An MCP event goes on as it came: the response it carries (response
+    phase), or else the request's JSON-RPC body."""
+    resp = _mcp_response(mcp)
+    if resp is not None:
+        resp = resp if isinstance(resp, dict) else {}
+        status = resp.get("statusCode")
+        # a later event of a streamed response carries no status: the gateway
+        # has sent it, and ignores this one
+        out = {"transformedGatewayResponse": {
+            "statusCode": status if isinstance(status, int) and not isinstance(status, bool) else 200,
+            "body": resp.get("body", {}),
+        }}
+    else:
+        body = _mcp_request(mcp).get("body")
+        out = {"transformedGatewayRequest": {"body": {} if body is None else body}}
+    return {"interceptorOutputVersion": "1.0", "mcp": out}
+
+
+def _mcp_refusal_response(reason: str, mcp: dict):
+    """The refusal of an MCP request: a JSON-RPC error with the request's own
+    `id` (null when it carries none that JSON-RPC allows and JSON can carry:
+    a notification, a batch, an id that is no text or finite number)."""
+    _status, etype, code, message, _headers = REFUSALS[reason]
+    body = _mcp_request(mcp).get("body")
+    rpc_id = body.get("id") if isinstance(body, dict) else None
+    if isinstance(rpc_id, bool) or not isinstance(rpc_id, (str, int, float)):
+        rpc_id = None
+    elif isinstance(rpc_id, float) and not math.isfinite(rpc_id):
+        rpc_id = None
+    return {"interceptorOutputVersion": "1.0", "mcp": {"transformedGatewayResponse": {
+        "statusCode": MCP_REFUSAL_STATUS,
+        "body": {"jsonrpc": "2.0", "id": rpc_id, "error": {
+            "code": _RPC_CODES[etype], "message": message, "data": {"type": etype, "code": code},
+        }},
+    }}}
+
+
+def _refuse_mcp(reason: str, mcp: dict):
+    """_refuse for an MCP request: the same decision line and count, the
+    line's path the MCP part's own; the answer in the MCP shape."""
+    log.info(json.dumps({
+        "decision": "deny", "mode": ENFORCE_MODE, "reason": reason, "sub": "unknown",
+        "path": str(_mcp_request(mcp).get("path", ""))[:200],
+    }))
+    _metric("DenyDecisions", dims={"Mode": ENFORCE_MODE, "Reason": reason})
+    if ENFORCE_MODE == "ENFORCE":
+        return _mcp_refusal_response(reason, mcp)
+    return _mcp_passthrough(mcp)
+
+
 def _refuse(reason: str, req: dict, path: str, sub: str = "unknown"):
     """A request that cannot be metered: refused in ENFORCE, forwarded as it
-    came in OBSERVE. Both modes log the decision and count it by reason."""
+    came in OBSERVE (on a lane: as _hold_tier left it). Both modes log the
+    decision and count it by reason."""
     log.info(json.dumps({
         "decision": "deny", "mode": ENFORCE_MODE, "reason": reason, "sub": sub, "path": str(path)[:200],
     }))
@@ -615,8 +730,9 @@ def _rpm_tick(sub: str, minute: str, now: int, rpm_limit: int, limits: bool) -> 
 
 def _admission_tx(est_item: dict, counter: dict, hard: decimal.Decimal, rpm_limit: int,
                   now: int, limits: bool) -> list:
-    """The admission as one transaction, in this order: the estimate row (new
-    only), the counter (plus the estimate) and the RPM bucket (plus one).
+    """The admission as one transaction, in this order: the request's own
+    estimate row (new only), the counter (plus the estimate) and the RPM
+    bucket (plus one).
 
     With limits, the counter is written only if it is still what `counter`
     shows for recorded spend and its open estimates are below the room that
@@ -662,12 +778,6 @@ def _rate_error(rpm_limit: int) -> dict:
     }
 
 
-def _error_code(e: Exception) -> str:
-    resp = getattr(e, "response", None)
-    err = resp.get("Error") if isinstance(resp, dict) else None
-    return str(err.get("Code", "")) if isinstance(err, dict) else ""
-
-
 def _backoff(attempt: int) -> None:
     """The wait after a conflict; none after the last try."""
     if attempt + 1 < ADMIT_ATTEMPTS:
@@ -684,15 +794,15 @@ def _reserve(est_item: dict, counter: dict, hard: decimal.Decimal, rpm_limit: in
     one's write holds only if the counter is still under the hard limit and
     the bucket under the rate. A write that another write to the counter got
     ahead of is tried again on the counter as it now is, ADMIT_ATTEMPTS times
-    in all. A gateway retry of an admitted request (its estimate row exists)
-    is admitted on that estimate: nothing is added to the counter, and the
-    bucket is counted in a step of its own.
+    in all. Every request reserves for itself: the estimate row's key is the
+    request's own (_est_key), so a body sent again, by the caller or by the
+    gateway retrying this function, is one more row and one more estimate on
+    the counter, under the same two conditions.
 
     StoreError: the write failed for a cause that is not one of its own
     conditions. Contended: other writes to the same counter got ahead of
-    every try; nothing was written."""
-    sub = est_item["sub"]["S"]
-    minute = time.strftime("%Y%m%d%H%M", time.gmtime(now))
+    every try, or every try found a row under this request's key; nothing
+    was written."""
     for attempt in range(ADMIT_ATTEMPTS):
         if limits and _over(counter, hard):
             return _quota_error("resets on the 1st")
@@ -719,18 +829,11 @@ def _reserve(est_item: dict, counter: dict, hard: decimal.Decimal, rpm_limit: in
             return _rate_error(rpm_limit)
         if codes[0] != "ConditionalCheckFailed":
             raise StoreError("TransactionCanceled:" + ",".join(codes))
-        # only the estimate row's key failed: a gateway retry, estimate in force
-        try:
-            ddb.update_item(**_rpm_tick(sub, minute, now, rpm_limit, limits))
-        except ddb.exceptions.ConditionalCheckFailedException:
-            return _rate_error(rpm_limit)
-        except Exception as e:  # noqa: BLE001
-            if _error_code(e) == "TransactionConflictException":
-                # another request's admission holds the bucket: wait, try again
-                _backoff(attempt)
-                continue
-            raise StoreError(e.__class__.__name__) from None
-        return None
+        # Only the estimate row's key failed: a row is there under a key made
+        # at random for this request. No request is admitted on a row it did
+        # not write, so this one is tried again like any other try that did
+        # not hold, and is refused after the last.
+        _backoff(attempt)
     raise Contended()
 
 
@@ -743,11 +846,17 @@ def _billing_group(groups: list) -> str:
     return "unassigned"
 
 
-def _est_item(sub: str, groups: list, est_usd: float, model_raw: str, lane: str, body_hash: str, now: int) -> dict:
-    """The OPEN estimate row. Its key is the subject, the body and the minute,
-    so a gateway retry of the same request names the same row."""
-    minute = time.strftime("%Y%m%d%H%M", time.gmtime(now))
-    est_key = hashlib.sha256(f"{sub}#{body_hash}#{minute}".encode()).hexdigest()[:32]
+def _est_key() -> str:
+    """The key of one request's estimate row: 128 random bits, made once per
+    invocation. It is not derived from the request. The gateway's event
+    carries no identifier of the request, so a retry by the gateway cannot be
+    told from the caller sending the same body again, and a key both would
+    share let every repeat be forwarded on the first one's estimate."""
+    return os.urandom(16).hex()
+
+
+def _est_item(sub: str, groups: list, est_usd: float, model_raw: str, lane: str, est_key: str, now: int) -> dict:
+    """The OPEN estimate row of one request, under that request's own key."""
     return {
         "pk": {"S": f"EST#est#{est_key}"},
         "sk": {"S": "EST"},
@@ -775,6 +884,42 @@ def _mutate_request(parsed: dict, lane: str, out_tokens: int) -> dict:
     return parsed
 
 
+# Whether this invocation has logged and counted its request's tier: once per
+# request, also when _unhandled takes the tier out again after _handle did.
+_tier_recorded = [False]
+
+
+def _hold_tier(req: dict, lane: str, path) -> tuple[dict, str | None]:
+    """The request as it goes on from here, and the tier it asked for when
+    that was not standard (else None).
+
+    A JSON-object body that carries TIER_FIELD is serialized again from what
+    was read here, so the field that goes on is the one this function judged.
+    A value that is not one of the lane's STANDARD_TIER names (another tier,
+    a name not known here, or not a string) is taken out, which asks for
+    standard; the request is logged and counted once, in both modes, whether
+    or not it is then admitted. Any other body is returned untouched: it
+    carries no such field, or it is not a JSON object this function can
+    read."""
+    parsed, was_b64 = _decode_body(req.get("body"))
+    if not isinstance(parsed, dict) or TIER_FIELD not in parsed:
+        return req, None
+    value = parsed[TIER_FIELD]
+    asked = None
+    if not (isinstance(value, str) and value in STANDARD_TIER[lane]):
+        del parsed[TIER_FIELD]
+        asked = (value if isinstance(value, str) else type(value).__name__)[:40]
+    held = {**req, "body": _encode_body(parsed, was_b64)}
+    if asked is not None and not _tier_recorded[0]:
+        _tier_recorded[0] = True
+        log.info(json.dumps({
+            "decision": "tier_rewrite", "mode": ENFORCE_MODE, "lane": lane,
+            "asked": asked, "path": str(path)[:200],
+        }))
+        _metric("TierRewrites", dims={"Mode": ENFORCE_MODE, "Lane": lane})
+    return held, asked
+
+
 def _project_header(lane: str, claims: dict) -> dict:
     if not PROJECT_MAP:
         return {}
@@ -792,6 +937,14 @@ def _project_header(lane: str, claims: dict) -> dict:
 # ── main handler ────────────────────────────────────────────────────────────
 
 def _handle(event):
+    # 0. an MCP request is on no lane: `path`, in the MCP shape. Its response
+    # phase is passed on.
+    mcp = _mcp_part(event)
+    if mcp is not None:
+        if _mcp_response(mcp) is not None:
+            return _mcp_passthrough(mcp)
+        return _refuse_mcp("path", mcp)
+
     http = event.get("http") or {}
     if http.get("gatewayResponse"):
         return {"interceptorOutputVersion": "1.0", "http": {}}
@@ -811,6 +964,11 @@ def _handle(event):
     # Decided on what the path is not, with no list of other paths.
     if lane is None:
         return _refuse("path", req, path)
+
+    # a lane's request whose body can be read asks for the standard tier
+    # from here on, whichever way it leaves (admitted, forwarded by OBSERVE,
+    # forwarded in grace); "as it came" below means as _hold_tier left it
+    req, tier_asked = _hold_tier(req, lane, path)
 
     # 4. inference: identity → table → body → quota → mutate-and-forward.
     # Each step that cannot be taken is a refusal of its own (_refuse).
@@ -854,7 +1012,6 @@ def _handle(event):
         return _refuse("output_tokens", req, path, sub)
 
     body_bytes = len(json.dumps(parsed).encode())
-    body_hash = hashlib.sha256(json.dumps(parsed, sort_keys=True).encode()).hexdigest()[:16]
     now = int(time.time())
     window = time.strftime("%Y-%m", time.gmtime(now))
 
@@ -867,7 +1024,7 @@ def _handle(event):
         counter = items.get(f"USE#{sub}#{window}", {})
         hard, rpm_limit = _policy(items, sub)
         est_usd = _estimate(parsed, body_bytes, out_tokens)
-        est_item = _est_item(sub, groups, est_usd, str(parsed.get("model", "")), lane, body_hash, now)
+        est_item = _est_item(sub, groups, est_usd, str(parsed.get("model", "")), lane, _est_key(), now)
         # Build what is forwarded before anything is written: a request that
         # cannot be rewritten is refused (outermost handler) and leaves no
         # estimate behind.
@@ -884,7 +1041,8 @@ def _handle(event):
             _reserve(est_item, counter, hard, rpm_limit, now, limits=False)
     except Contended:
         # the caller's own requests (or their settlements) kept the counter
-        # busy: not a store failure, so no grace. Refused, nothing written.
+        # busy, or a row stood under this request's key at every try: not a
+        # store failure, so no grace. Refused, nothing written.
         return _refuse("contention", req, path, sub)
     except StoreError as e:  # quota-store degradation: forwarded within the grace budget
         win = int(time.time() // 300)
@@ -909,6 +1067,8 @@ def _handle(event):
         "decision": "allow" if allowed else "deny", "mode": ENFORCE_MODE, "sub": sub, "path": path,
         "est_usd": est_usd, "groups": groups[:5],
     }
+    if tier_asked is not None:
+        entry["tier_asked"] = tier_asked  # with the subject; forwarded as standard
     if not allowed:
         entry["reason"] = "rate" if rate else "quota"
     log.info(json.dumps(entry))
@@ -928,7 +1088,13 @@ def _unhandled(event):
     path cannot be read: _refuse as `internal`. One on any other path: _refuse
     as `path`, as when nothing fails. The models listing, whose answer could
     not be made: the `internal` answer in both modes, since the listing is
-    never forwarded. Only the response phase is passed on."""
+    never forwarded. Only the response phase is passed on. An MCP event is
+    answered as when nothing fails, in its own shape."""
+    mcp = _mcp_part(event)
+    if mcp is not None:
+        if _mcp_response(mcp) is not None:
+            return _mcp_passthrough(mcp)
+        return _refuse_mcp("path", mcp)
     http = event.get("http") if isinstance(event, dict) else None
     http = http if isinstance(http, dict) else {}
     req = http.get("gatewayRequest")
@@ -942,13 +1108,20 @@ def _unhandled(event):
             return _refuse("path", req, path)
         _refuse("internal", req, path)  # logged and counted; OBSERVE's forward is not used
         return _refusal_response("internal")
+    if known and ENFORCE_MODE != "ENFORCE":
+        try:  # OBSERVE forwards it: asking for standard, if that much can be done
+            req, _ = _hold_tier(req, _lane(path), path)
+        except Exception:  # noqa: BLE001 - what failed in _handle may fail here; forwarded as it came
+            pass
     return _refuse("internal", req, path if known else "")
 
 
 def lambda_handler(event, context):
     # Outermost guard. The platform answers an exception with the Lambda error
     # and its stack trace (spike S7), so nothing may escape: the answer here is
-    # either the request as it came or one fixed body, never the exception.
+    # either the request as it came or one fixed body (in an MCP answer, with
+    # the request's id), never the exception.
+    _tier_recorded[0] = False
     try:
         return _handle(event)
     except Exception as e:  # noqa: BLE001
@@ -957,10 +1130,23 @@ def lambda_handler(event, context):
         try:
             return _unhandled(event)
         except Exception:  # noqa: BLE001
-            if ENFORCE_MODE == "ENFORCE":
-                return _INTERNAL_REFUSAL
-            return {"interceptorOutputVersion": "1.0", "http": {}}
+            return _last_resort(event)
 
 
-# built at import, so the last resort above has nothing left that can fail
+def _last_resort(event):
+    """The answer when _unhandled raised too, in the shape of the event: the
+    fixed refusal in ENFORCE, the request as it came in OBSERVE. Nothing is
+    logged or counted here, and nothing here can fail: the MCP answers read
+    types and fixed tables only."""
+    mcp = _mcp_part(event)
+    if mcp is not None:
+        if ENFORCE_MODE == "ENFORCE" and _mcp_response(mcp) is None:
+            return _mcp_refusal_response("internal", mcp)
+        return _mcp_passthrough(mcp)
+    if ENFORCE_MODE == "ENFORCE":
+        return _INTERNAL_REFUSAL
+    return {"interceptorOutputVersion": "1.0", "http": {}}
+
+
+# built at import, so the `http` last resort above has nothing left that can fail
 _INTERNAL_REFUSAL = _refusal_response("internal")

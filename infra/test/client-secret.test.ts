@@ -18,9 +18,9 @@
 //     custom resource: no Custom::* resource and no Lambda function there.
 //  4. The value is in no output and no export, and is referenced nowhere but
 //     in the secret.
-//  5. The execution role reads that secret and, for one release, the Compute
-//     stack's earlier one (a task-definition revision registered before this
-//     change still names it); the task role reads neither.
+//  5. The Compute stack holds no client secret of its own (its earlier
+//     `cognito-client-secret` is gone). The execution role reads the Auth
+//     secret and no other client secret; the task role reads neither.
 //
 // The synth needs no AWS credentials (see compute-stack-image.test.ts).
 
@@ -268,12 +268,18 @@ describe.each([
     expect(exportsOfSecret.map((o) => o.Value)).toEqual([{ Ref: secret.id }]);
   });
 
-  test('the execution role reads it and the earlier secret; the task role reads neither', () => {
-    const earlier = ofType(templates, 'Compute', 'AWS::SecretsManager::Secret').filter((s) =>
-      String(s.resource.Properties.Name).endsWith('cognito-client-secret'),
+  test('the Compute stack holds no client secret: its only secret is the signing key', () => {
+    const names = ofType(templates, 'Compute', 'AWS::SecretsManager::Secret').map((s) =>
+      String(s.resource.Properties.Name),
     );
-    expect(earlier).toHaveLength(1);
+    expect(names).toEqual([secretName.replace('app-client-secret', 'webui-secret-key')]);
+    // No resource, policy or output of the stack names the earlier secret.
+    const text = JSON.stringify(templates.Compute);
+    expect(text).not.toContain('CognitoClientSecret');
+    expect(text).not.toContain('cognito-client-secret');
+  });
 
+  test('the execution role reads the Auth secret and no other client secret; the task role reads neither', () => {
     // The roles' inline policies are every grant there is: no managed policy,
     // no policy attached from the role's side and no policy on a secret.
     for (const stack of ['Auth', 'Compute']) {
@@ -284,13 +290,18 @@ describe.each([
     }
 
     const executionReads = secretsReadBy(templates, 'Compute', taskDefinition.Properties.ExecutionRoleArn);
-    expect(executionReads).toContain(key(secret));
-    expect(executionReads).toContain(key(earlier[0]));
+    // Exactly three secrets: the app client's (Auth stack), the signing key
+    // and one of the Data stack (the database's). A fourth would be a read
+    // of a secret the task definition does not name.
     expect(executionReads).not.toContain('*');
+    expect(executionReads).toHaveLength(3);
+    expect(executionReads).toContain(key(secret));
+    const [signingKey] = ofType(templates, 'Compute', 'AWS::SecretsManager::Secret');
+    expect(executionReads).toContain(key(signingKey));
+    expect(executionReads.filter((k) => k.startsWith('Data/'))).toHaveLength(1);
 
     const taskReads = secretsReadBy(templates, 'Compute', taskDefinition.Properties.TaskRoleArn);
     expect(taskReads).not.toContain(key(secret));
-    expect(taskReads).not.toContain(key(earlier[0]));
     expect(taskReads).not.toContain('*');
     // What it does read: the one secret the application fetches itself.
     expect(taskReads).toHaveLength(1);

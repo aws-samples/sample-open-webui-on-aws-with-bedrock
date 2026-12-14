@@ -213,7 +213,9 @@ def classify_direction(core: str, token_type: str) -> str:
         return "cache_write_30m"
     if _has(h, "cachewrite"):
         return "cache_write"
-    if _has(h, "cacheread"):
+    # `cached_input_tokens` (marketplace, first seen 2026-12) is the cache-read
+    # rate, a tenth of the input rate; it is not a second input rate.
+    if _has(h, "cacheread", "cachedinput"):
         return "cache_read"
     if _has(h, "customizationtoken", "trainingtoken", "customizationtraining"):
         return "training"
@@ -228,12 +230,48 @@ def classify_direction(core: str, token_type: str) -> str:
     return ""
 
 
+# What may follow the token marker of a usage type without naming a tier:
+# routing, context, cache duration and custom-model words. Any other word
+# there is taken for a tier this script does not know (see token_tier).
+NON_TIER_QUALIFIERS = {
+    "cross", "region", "global", "geo",
+    "long", "ctx", "context",
+    "custom", "model",
+}  # fmt: skip
+CACHE_DURATION_RE = re.compile(r"\d+[mh]")
+UNRECOGNIZED_TIER_PREFIX = "unrecognized:"
+
+
+def unrecognized_qualifier(core: str) -> str:
+    """First word after the usage type's token marker that this script cannot
+    place, or "" when there is none (or no token marker at all).
+
+    input_tokens_long_ctx_global_standard  -> ""       (every word is known)
+    OutputTokenCount_Global                -> ""
+    Nova2.0Omni-input-image-token-count    -> ""       (nothing follows)
+    output_tokens_global_turbo             -> "turbo"
+    """
+    words = [w for w in re.split(r"[-_]", core.lower()) if w]
+    last = -1
+    for i, w in enumerate(words):
+        # input-tokens, InputTokenCount, token-count, MillionBatchInputTokens
+        if w == "count" or w.endswith(("tokens", "tokencount")):
+            last = i
+    if last < 0:
+        return ""
+    for w in words[last + 1 :]:
+        if w in NON_TIER_QUALIFIERS or CACHE_DURATION_RE.fullmatch(w):
+            continue
+        return w
+    return ""
+
+
 def classify_tier(core: str, batch_attr: str, inference_type: str) -> str:
-    """Explicit tier token, or "" when the usage type names none.
+    """Explicit tier token this script knows, or "" when it finds none.
 
     Note the legacy marketplace shapes (`InputTokenCount`, `OutputTokenCount_Global`)
     and the Nova sub-modality shapes carry no tier token at all; those are the
-    plain on-demand rate. build_rows() defaults them to "standard" for token
+    plain on-demand rate. token_tier() defaults them to "standard" for token
     dimensions so a per-tier lookup can't miss the on-demand price.
     """
     h = core.lower()
@@ -247,9 +285,26 @@ def classify_tier(core: str, batch_attr: str, inference_type: str) -> str:
         return "priority"
     if _has(h, "flex"):
         return "flex"
+    if _has(h, "ultrafast"):
+        return "ultrafast"
     if _has(h, "standard"):
         return "standard"
     return ""
+
+
+def token_tier(core: str, tier: str) -> str:
+    """Tier label of an on-demand token row, given classify_tier's answer.
+
+    "standard" is the default only for a usage type that names no tier at all.
+    `ultrafast` (marketplace, first seen 2026-12) once had no entry in
+    classify_tier and was exported as a second "standard" rate, 3 to 6 times
+    the real one. So a word after the token marker that is neither a known
+    tier nor a known qualifier is reported as "unrecognized:<word>".
+    """
+    if tier:
+        return tier
+    unknown = unrecognized_qualifier(core)
+    return f"{UNRECOGNIZED_TIER_PREFIX}{unknown}" if unknown else "standard"
 
 
 def classify_routing(core: str, cross_region: str) -> str:
@@ -267,7 +322,8 @@ def classify_routing(core: str, cross_region: str) -> str:
 
 def classify_context(core: str) -> str:
     h = core.lower()
-    if _has(h, "long-ctx", "longctx", "long_context", "long-context"):
+    # `long_ctx` is the marketplace snake shape (input_tokens_long_ctx_standard).
+    if _has(h, "long-ctx", "long_ctx", "longctx", "long_context", "long-context"):
         return "long"
     return ""
 
@@ -417,9 +473,10 @@ def build_rows(service_code: str, offer: dict) -> list[dict]:
                 tier = classify_tier(core, attrs.get("batch", ""), attrs.get("inferenceType", ""))
                 commitment = classify_commitment(core)
                 # Token usage types with no explicit tier token are the plain
-                # on-demand rate (legacy `InputTokenCount`, Nova sub-modalities).
-                if not tier and dim_class == "token" and not commitment:
-                    tier = "standard"
+                # on-demand rate (legacy `InputTokenCount`, Nova sub-modalities);
+                # one with a tier word this script does not know says so.
+                if dim_class == "token" and not commitment:
+                    tier = token_tier(core, tier)
 
                 rows.append(
                     {

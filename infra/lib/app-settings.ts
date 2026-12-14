@@ -26,6 +26,12 @@ const URL_WITH_CREDENTIALS = /:\/\/[^\/@\s]*@|[?&][^=&\s]*(key|token|secret|pass
 export interface AppSettings {
   /** Names an operator may set (context `appEnv`). */
   operatorSettings: string[];
+  /**
+   * Operator settings the stack gives a value when `appEnv` does not: a
+   * control this sample does not leave to the application's own default.
+   * The operator's value wins.
+   */
+  operatorDefaults?: Record<string, string>;
   /** Names the stack sets to a fixed value. */
   setByStack: Record<string, string>;
   /** Names the stack sets from its own resources. */
@@ -74,4 +80,30 @@ export function checkedAppEnv(
     checked[name] = value;
   }
   return checked;
+}
+
+/**
+ * The defaults of the operator settings `appEnv` leaves out or leaves empty
+ * (`operatorDefaults`). Empty counts as left out, as an empty line of `.env`
+ * does (scripts/deploy-settings.py): Open WebUI would take an empty
+ * DEFAULT_USER_ROLE as the role, not as "use your default". A default is for
+ * an operator setting only: one for a name outside that list could not be
+ * overridden, so it is refused.
+ */
+export function operatorDefaultsFor(
+  operator: Record<string, string>,
+  settings: AppSettings = loadAppSettings(),
+): Record<string, string> {
+  const allowed = new Set(settings.operatorSettings);
+  const defaults: Record<string, string> = {};
+  for (const [name, value] of Object.entries(settings.operatorDefaults ?? {})) {
+    if (!allowed.has(name)) {
+      throw new Error(`config/app-settings.json: operatorDefaults.${name} is not under operatorSettings.`);
+    }
+    if (typeof value !== 'string') {
+      throw new Error(`config/app-settings.json: operatorDefaults.${name} must be a string.`);
+    }
+    if (!Object.prototype.hasOwnProperty.call(operator, name) || operator[name] === '') defaults[name] = value;
+  }
+  return defaults;
 }

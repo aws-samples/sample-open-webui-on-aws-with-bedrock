@@ -7,13 +7,16 @@
     "DEFAULT_USER_ROLE",
     "WEBUI_ADMIN_EMAIL",
     "WEBUI_ADMIN_NAME",
-    "ENABLE_RAG_WEB_SEARCH",
-    "RAG_WEB_SEARCH_ENGINE",
+    "ENABLE_WEB_SEARCH",
+    "WEB_SEARCH_ENGINE",
     "ENABLE_IMAGE_GENERATION",
     "IMAGE_GENERATION_ENGINE",
     "DEFAULT_MODELS",
     "HF_HUB_OFFLINE"
   ],
+  "operatorDefaults": {
+    "DEFAULT_USER_ROLE": "pending"
+  },
   "setByStack": {
     "PORT": "8080",
     "STORAGE_PROVIDER": "s3",
@@ -39,6 +42,7 @@
     "OAUTH_AUTO_REDIRECT": "true",
     "ENABLE_LOGIN_FORM": "false",
     "WEBUI_AUTH": "true",
+    "ENABLE_ORJSON": "false",
     "ENABLE_VALVE_ENCRYPTION": "true",
     "VECTOR_DB": "pgvector"
   },

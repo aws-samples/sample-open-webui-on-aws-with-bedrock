@@ -13,7 +13,8 @@ and ONE qualifier vocabulary, spelled once below. There is no longer a silent
 ``None`` drop — every dimension lands in the grid, on the named exclusion
 list (``excluded``), or in the loud unknown bucket (``unclassified``).
 
-Usage-type grammars the tokenizer subsumes (measured live us-east-1, 2026-07):
+Usage-type grammars the tokenizer subsumes (measured live us-east-1, 2026-07;
+the `ultrafast` and `cached_input` shapes 2026-12):
 
   AmazonBedrock ("mantle", unit `1K tokens`)
       USE1-openai.gpt-oss-120b-mantle-input-tokens-standard
@@ -24,6 +25,8 @@ Usage-type grammars the tokenizer subsumes (measured live us-east-1, 2026-07):
   AmazonBedrockFoundationModels (marketplace, unit `1M tokens`)
       USE1-MP:USE1_input_tokens_global_standard-Units          (snake)
       USE1-MP:USE1_CacheWrite1hInputTokenCount_Global-Units    (camel)
+      USE1-MP:USE1_cached_input_tokens_long_ctx_standard-Units (cache read)
+      USE1-MP:USE1_output_tokens_long_ctx_global_ultrafast-Units (tier)
   AmazonBedrockService (unit `1K tokens`)
       USE1-Claude4Sonnet-output-tokens-long-context-cross-region-global
 
@@ -57,7 +60,13 @@ _DURATION_RE = re.compile(r"^\d+[mh]$")                  # 5m, 1h, 30m
 # (axis, value) the classifier applies. Multi-token markers ("cross region",
 # "long context", "latency optimized") are collapsed to a single token by the
 # tokenizer before this table is consulted, so the vocabulary stays flat.
-_TIERS = frozenset({"standard", "batch", "flex", "priority"})
+# "ultrafast" is a service tier of its own in the marketplace offer file
+# (USE1-MP:USE1_input_tokens_long_ctx_global_ultrafast-Units, first seen in
+# AmazonBedrockFoundationModels 20261208131252 for three OpenAI products). It
+# is priced apart from standard, so it is a grid leaf: not an exclusion, and
+# not folded into the standard cell, where merge_rate would keep the higher
+# of the two rates and raise every standard call's price.
+_TIERS = frozenset({"standard", "batch", "flex", "priority", "ultrafast"})
 _QUALIFIERS: dict[str, tuple[str, str]] = {
     # routing axis
     "global": ("routing", "global"),
@@ -106,7 +115,7 @@ _TRAINING_RE = re.compile(r"-customization-training$")
 @dataclass(frozen=True)
 class Classified:
     direction: str  # input | output | cache_read | cache_write[_5m|_1h|_30m] | training
-    tier: str       # standard | batch | flex | priority | latency_optimized
+    tier: str       # standard | batch | flex | priority | ultrafast | latency_optimized
     routing: str    # in_region | global | geo
     context: str    # default | long
 
@@ -253,6 +262,12 @@ def _direction_from(tokens: list[str]) -> tuple[str | None, list[str]]:
             direction += f"_{duration}"
         return direction, lead_quals + rest
     if tok in ("input", "output"):
+        # MP:USE1_cached_input_tokens_standard is the cache-read rate (a tenth
+        # of the input rate), not a second input rate: left on the input leaf
+        # it conflicts with the real one on every refresh, and merge_rate
+        # keeps the higher, so the model has no cache-read rate at all.
+        if tok == "input" and anchor > 0 and tokens[anchor - 1] == "cached":
+            return "cache_read", lead_quals + tail[1:]
         return tok, lead_quals + tail[1:]
     return None, tokens
 

@@ -156,7 +156,8 @@ def test_ledger_sums_read_every_page_and_keep_unsettled_apart(load):
     ])
     sums = mod._ledger_sums("2026-01-10")
     assert sums == {"models": {"model-a": _tokens(input=11, output=6), "model-b": _tokens(input=4)},
-                    "unsettled_usd": 0.25}
+                    "unsettled_usd": 0.25,
+                    "synthetic": {"rows": 0, "tokens": 0}}
     assert mod.ddb.calls[0]["ExpressionAttributeValues"] == {":pk": {"S": "LEDGER#2026-01-10"}}
     assert "ExclusiveStartKey" not in mod.ddb.calls[0]
     assert mod.ddb.calls[1]["ExclusiveStartKey"] == {"pk": {"S": "k"}}

@@ -46,6 +46,15 @@ class _Idp:
     def __init__(self, exceptions):
         self.exceptions = exceptions
         self.users = {}
+        self.groups = {}
+        self.calls = []
+
+    def admin_add_user_to_group(self, UserPoolId, Username, GroupName):
+        # Cognito refuses a user that does not exist; a member added again stays one.
+        assert UserPoolId == "us-east-1_EXAMPLE"
+        assert Username in self.users, "the canary user is put in a group before it exists"
+        self.calls.append("admin_add_user_to_group")
+        self.groups.setdefault(Username, set()).add(GroupName)
 
     def admin_get_user(self, UserPoolId, Username):
         if Username not in self.users:
@@ -63,6 +72,7 @@ class _Idp:
         self.users[Username] = Password
 
     def admin_initiate_auth(self, **kwargs):
+        self.calls.append("admin_initiate_auth")
         return {"AuthenticationResult": {"AccessToken": _access_token(SUB)}}
 
 
@@ -309,6 +319,18 @@ def test_block_canary_still_reports_a_gateway_that_admits_on_its_second_run(monk
     assert metrics == ["BlockCanaryOK", "BlockCanaryFailure"]
 
 
+def test_a_block_canary_the_gateway_refuses_for_its_groups_reports_once_and_is_not_a_failed_run(monkeypatch):
+    """The gateway's group check answers 403: a verdict, so Lambda does not try the run again."""
+    canary, table, metrics = _load(monkeypatch, "block")
+    monkeypatch.setattr(
+        canary, "_chat", lambda token, url: (403, {"error": {"code": "insufficient_scope"}})
+    )
+
+    canary.handler({}, None)
+
+    assert metrics == ["BlockCanaryFailure"]
+
+
 def test_capture_canary_reports_ok_on_its_second_run(monkeypatch):
     canary, table, metrics = _load(monkeypatch, "capture")
     window = canary.time.strftime("%Y-%m", canary.time.gmtime())
@@ -327,6 +349,57 @@ def test_capture_canary_reports_ok_on_its_second_run(monkeypatch):
     assert table.updated_keys == [POLICY_KEY, POLICY_KEY]
     assert set(table.items[counter_key]) == {"pk", "sk", "req_count"}
     assert [e["EventBusName"] for e in bus.entries] == ["b", "b"]
+    # The policy row says that this user's usage is made up; the debit
+    # function reads it there (test_capture_canary_not_spend.py).
+    assert table.items[POLICY_KEY]["synthetic"] == {"BOOL": True}
+
+
+def test_capture_canary_marks_its_policy_row_before_it_sends_its_event(monkeypatch):
+    canary, table, metrics = _load(monkeypatch, "capture")
+    marked_at_send = []
+
+    class Bus(_Bus):
+        def put_events(self, Entries):
+            marked_at_send.append(table.items.get(POLICY_KEY, {}).get("synthetic"))
+            return super().put_events(Entries)
+
+    monkeypatch.setattr(canary, "events", Bus(table))
+    canary.handler({}, None)
+    # an edit through the admin API replaces the row, and the mark with it
+    _operator_edits_policy(table, 0.5)
+    assert "synthetic" not in table.items[POLICY_KEY]
+    canary.handler({}, None)
+
+    assert metrics == ["CaptureCanaryOK", "CaptureCanaryOK"]
+    assert marked_at_send == [{"BOOL": True}, {"BOOL": True}]
+
+
+def test_only_the_capture_canary_marks_its_user(monkeypatch):
+    """The block canary's call is refused and the served canary's calls are
+    real: neither user's usage is marked as made up."""
+    canary, table, metrics = _load(monkeypatch, "block")
+    monkeypatch.setattr(canary, "_chat", _denied)
+    canary.handler({}, None)
+    assert metrics == ["BlockCanaryOK"] and "synthetic" not in table.items[POLICY_KEY]
+
+    canary, table, metrics = _load(monkeypatch, "served")
+    monkeypatch.setattr(canary, "events", _Bus(table))
+    monkeypatch.setattr(canary, "_post", lambda token, url, payload, timeout: (
+        200, {"choices": [{}], "object": "response", "status": "completed", "usage": {}}))
+    canary.handler({}, None)
+    assert metrics == ["ServedCanaryOK"] and "synthetic" not in table.items[POLICY_KEY]
+
+
+@pytest.mark.parametrize("mode", ["block", "served"])
+def test_a_canary_whose_requests_are_real_takes_the_mark_off_the_row_it_is_given(monkeypatch, mode):
+    """A user that was the capture canary's (a function given another mode,
+    or another function given that user) holds the mark; real calls must not
+    be settled as made up."""
+    canary, table, metrics = _load(monkeypatch, mode)
+    table.items[POLICY_KEY] = {"pk": {"S": POLICY_KEY[0]}, "sk": {"S": "POLICY"}, "synthetic": {"BOOL": True}}
+    canary._set_policy(SUB, "100")
+    assert "synthetic" not in table.items[POLICY_KEY]
+    assert table.items[POLICY_KEY]["hard_limit_usd"] == {"N": "100"}
 
 
 def test_capture_canary_sets_its_policy_again_and_leaves_its_counter(monkeypatch):
@@ -476,3 +549,70 @@ def test_a_counter_pin_refused_for_any_other_cause_is_not_tried_again(monkeypatc
 
     assert len(tries) == 1 and metrics == ["BlockCanaryFailure"]
 
+
+
+# ── The canaries' group (the gateway's group check) ─────────────────────────
+
+
+@pytest.mark.parametrize("mode", ["block", "capture"])
+def test_a_canary_user_that_exists_is_put_in_the_canaries_group_before_it_signs_in(monkeypatch, mode):
+    canary, table, metrics = _load(monkeypatch, mode)
+    username = f"metering-{mode}-canary@example.invalid"
+    # A deployment from before the group check: the user is there, in no group.
+    canary.idp.users[username] = "example-password"
+    if mode == "block":
+        monkeypatch.setattr(canary, "_chat", _gateway(table)[0])
+    else:
+        monkeypatch.setattr(canary, "events", _Bus(table))
+
+    canary.handler({}, None)
+
+    assert canary.idp.groups == {username: {"metering-canary"}}
+    # Before the sign-in: the token carries the groups the user is in when it is issued.
+    assert canary.idp.calls == ["admin_add_user_to_group", "admin_initiate_auth"]
+    assert metrics == [f"{mode.capitalize()}CanaryOK"]
+
+
+@pytest.mark.parametrize("mode", ["block", "capture"])
+def test_a_new_canary_user_is_put_in_the_group_and_every_later_run_does_it_again(monkeypatch, mode):
+    canary, table, metrics = _load(monkeypatch, mode)
+    username = f"metering-{mode}-canary@example.invalid"
+    if mode == "block":
+        monkeypatch.setattr(canary, "_chat", _gateway(table)[0])
+    else:
+        monkeypatch.setattr(canary, "events", _Bus(table))
+
+    canary.handler({}, None)
+    # Someone takes the user out of the group; the next run puts it back.
+    canary.idp.groups.clear()
+    canary.handler({}, None)
+
+    assert canary.idp.groups == {username: {"metering-canary"}}
+    assert canary.idp.calls == ["admin_add_user_to_group", "admin_initiate_auth"] * 2
+
+
+def test_the_group_is_the_one_the_stack_names(monkeypatch):
+    monkeypatch.setenv("CANARY_GROUP", "another-group")
+    canary, table, metrics = _load(monkeypatch, "block")
+    monkeypatch.setattr(canary, "_chat", _gateway(table)[0])
+
+    canary.handler({}, None)
+
+    assert canary.idp.groups == {"metering-block-canary@example.invalid": {"another-group"}}
+
+
+@pytest.mark.parametrize("mode, metric", [("block", "BlockCanaryFailure"), ("capture", "CaptureCanaryFailure")])
+def test_a_run_that_cannot_join_the_group_reports_failure_and_does_not_sign_in(monkeypatch, mode, metric):
+    canary, table, metrics = _load(monkeypatch, mode)
+
+    def refused(**kwargs):
+        raise botocore.exceptions.ClientError(
+            {"Error": {"Code": "ResourceNotFoundException", "Message": "Group not found."}}, "AdminAddUserToGroup"
+        )
+
+    monkeypatch.setattr(canary.idp, "admin_add_user_to_group", refused)
+
+    with pytest.raises(botocore.exceptions.ClientError):
+        canary.handler({}, None)
+    assert metrics == [metric]
+    assert canary.idp.calls == []

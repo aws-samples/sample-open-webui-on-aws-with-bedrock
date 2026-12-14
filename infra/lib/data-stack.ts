@@ -6,11 +6,12 @@ import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as rds from 'aws-cdk-lib/aws-rds';
 import * as elasticache from 'aws-cdk-lib/aws-elasticache';
 import * as s3 from 'aws-cdk-lib/aws-s3';
+import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
 import { Construct } from 'constructs';
 import { alarmNamePrefix, alarmTopicName } from './alarm-notification';
-import { DATA_SETTING_DEFAULTS } from './data-settings';
+import { DATA_SETTING_DEFAULTS, REDIS_APPLICATION_USER, RedisAccessControl } from './data-settings';
 
 export interface DataStackProps extends cdk.StackProps {
   vpc: ec2.Vpc;
@@ -20,10 +21,19 @@ export interface DataStackProps extends cdk.StackProps {
   auroraDeletionProtection?: boolean;
   /** Context `auroraBackupRetentionDays` (lib/data-settings.ts): 1 to 35. Default 7. */
   auroraBackupRetentionDays?: number;
-  /** Context `redisSnapshotRetentionDays`: 0 (no snapshot) to 35. Default 1. */
+  /** Context `redisSnapshotRetentionDays`: 0 (no snapshot) to 35. Default 0. */
   redisSnapshotRetentionDays?: number;
+  /**
+   * Context `redisSnapshotNode`: the node the snapshot is taken from, for an
+   * existing group that takes none yet. Default: not named.
+   */
+  redisSnapshotNode?: string;
   /** Context `redisFailover`: a second node and automatic failover. Default off. */
   redisFailover?: boolean;
+  /** Context `redisAccessControl` (lib/data-settings.ts). Default off. */
+  redisAccessControl?: RedisAccessControl;
+  /** Context `redisPasswordSerial`: which generated password the Redis user has. Default 1. */
+  redisPasswordSerial?: number;
   /** Environment name the alarms' and the topic's names start with ("dev", "prod"). */
   environmentPrefix?: string;
   /**
@@ -41,6 +51,11 @@ export class DataStack extends cdk.Stack {
   public readonly dbSecurityGroup: ec2.SecurityGroup;
   public readonly redisSecurityGroup: ec2.SecurityGroup;
   public readonly redisEndpoint: string;
+  /**
+   * The password of the application's Redis user, when `redisAccessControl`
+   * is not `off`: the task's REDIS_PASSWORD reads it from `optional` on.
+   */
+  public readonly redisPassword?: secretsmanager.ISecret;
 
   constructor(scope: Construct, id: string, props: DataStackProps) {
     super(scope, id, props);
@@ -54,6 +69,9 @@ export class DataStack extends cdk.Stack {
     const auroraMaxCapacity = props.auroraMaxCapacity ?? 8;
     const auroraMinCapacity = props.auroraMinCapacity ?? 0.5;
     const alarmPrefix = alarmNamePrefix(props.environmentPrefix);
+    const redisAccessControl = props.redisAccessControl ?? DATA_SETTING_DEFAULTS.redisAccessControl;
+    const redisPasswordSerial = props.redisPasswordSerial ?? DATA_SETTING_DEFAULTS.redisPasswordSerial;
+    const envPrefix = props.environmentPrefix ? `${props.environmentPrefix}-` : '';
 
     // =====================
     // Aurora PostgreSQL Serverless v2
@@ -159,9 +177,80 @@ export class DataStack extends cdk.Stack {
       // A daily snapshot, kept this many days; 0 takes none. Written out
       // even when 0, so that an update turns snapshots off.
       snapshotRetentionLimit: redisSnapshotRetentionDays,
+      // The node the snapshot is taken from, only when the deployment names
+      // it. A new group takes the days alone. A group that exists and takes
+      // no snapshot is refused the days alone, and this stack cannot name
+      // the node for it (lib/data-settings.ts).
+      ...(props.redisSnapshotNode ? { snapshottingClusterId: props.redisSnapshotNode } : {}),
     });
 
     this.redisEndpoint = this.redisReplicationGroup.attrPrimaryEndPointAddress;
+
+    // Access control (`redisAccessControl`, lib/data-settings.ts): a user
+    // group on the replication group. Off, none of this exists and the
+    // group is what it was.
+    if (redisAccessControl !== 'off') {
+      // User and user group ids are names of the account and Region, not of
+      // this stack: they start with the environment, as the sample's other
+      // names do. ElastiCache takes 40 characters.
+      const redisId = (name: string): string => `${envPrefix}open-webui-${name}`;
+
+      // One generated password for each serial: this one and, from 2 on,
+      // the one before it. ElastiCache keeps two passwords on a user, so the
+      // tasks that still hold the earlier one stay signed in until the
+      // Compute stack has replaced them. Letters and digits only: ElastiCache
+      // refuses , " / @ in a password, and the task writes it into a URL.
+      const passwordOf = (serial: number): secretsmanager.Secret => {
+        const secret = new secretsmanager.Secret(this, `RedisPassword${serial}`, {
+          secretName: `open-webui/${envPrefix}redis-password-${serial}`,
+          description: `Password ${serial} of the Redis user of Open WebUI (generated)`,
+          generateSecretString: { passwordLength: 32, excludePunctuation: true, includeSpace: false },
+        });
+        // Exported whether or not the Compute stack reads it yet: Data is
+        // the same template at `attached` and at `optional`, and the earlier
+        // serial's export stays while tasks that import it may still run.
+        this.exportValue(secret.secretArn);
+        return secret;
+      };
+      const earlier = redisPasswordSerial > 1 ? [passwordOf(redisPasswordSerial - 1)] : [];
+      const current = passwordOf(redisPasswordSerial);
+      this.redisPassword = current;
+
+      // The application's user: every key, every channel (Socket.IO shares
+      // its rooms over pub/sub), every command. Its passwords reach the
+      // user as dynamic references, which CloudFormation resolves when it
+      // makes the call: no value is in the template.
+      const applicationUser = new elasticache.CfnUser(this, 'RedisApplicationUser', {
+        engine: 'redis',
+        userId: redisId('app'),
+        userName: REDIS_APPLICATION_USER,
+        accessString: 'on ~* &* +@all',
+        passwords: [...earlier, current].map((secret) => secret.secretValue.unsafeUnwrap()),
+      });
+
+      // A user group for Redis OSS must hold a user named `default`, the
+      // one a client is when it sends no user name. Until `required` that
+      // is ElastiCache's own: no password, every command, so the tasks
+      // that send none still work. At `required` a user of the same name
+      // that is switched off takes its place, and a client with no password
+      // is refused.
+      const defaultUserId = redisAccessControl === 'required'
+        ? new elasticache.CfnUser(this, 'RedisClosedDefaultUser', {
+          engine: 'redis',
+          userId: redisId('default'),
+          userName: 'default',
+          accessString: 'off -@all',
+          noPasswordRequired: true,
+        }).ref
+        : 'default';
+
+      const userGroup = new elasticache.CfnUserGroup(this, 'RedisUserGroup', {
+        engine: 'redis',
+        userGroupId: redisId('redis'),
+        userIds: [defaultUserId, applicationUser.ref],
+      });
+      this.redisReplicationGroup.userGroupIds = [userGroup.ref];
+    }
 
     // =====================
     // Alarms: the database and the cache
@@ -270,7 +359,8 @@ export class DataStack extends cdk.Stack {
       // or fewer, as cache.t3.micro is, the ElastiCache guide says to watch
       // CPUUtilization, and to set the threshold at 90 % of ONE core because
       // Redis runs its commands on one thread: 90 / 2 = 45 %. Fifteen
-      // minutes, so that the daily snapshot's copy does not notify. A node
+      // minutes, so that a daily snapshot's copy, where one is taken, does
+      // not notify. A node
       // type with more vCPUs wants EngineCPUUtilization at 90 instead.
       new cloudwatch.Alarm(this, `CacheCpuAlarm${node}`, {
         alarmName: `${alarmPrefix}-cache-cpu${suffix}`,
@@ -309,12 +399,19 @@ export class DataStack extends cdk.Stack {
     this.uploadBucket = new s3.Bucket(this, 'UploadBucket', {
       encryption: s3.BucketEncryption.S3_MANAGED,
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
+      // A bucket policy that refuses every request not made over TLS. A
+      // bucket has one policy and this stack creates it: CloudFormation
+      // refuses to create it on a bucket that already has one, the update
+      // rolls back and that policy stays. The policy is not retained as the
+      // bucket is: one left on the bucket by an update that rolled back would
+      // refuse every later deploy the same way.
+      enforceSSL: true,
       removalPolicy: cdk.RemovalPolicy.RETAIN,
       versioned: true,
       lifecycleRules: [
         {
           id: 'CleanupOldVersions',
-          noncurrentVersionExpiration: cdk.Duration.days(30),
+          noncurrentVersionExpiration: cdk.Duration.days(35),
         },
         {
           id: 'TransitionToIA',

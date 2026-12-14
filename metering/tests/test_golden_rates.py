@@ -46,7 +46,7 @@ _FILE_ORDER = [
 # candidate-chain refactor could silently drift.
 _DIRECTIONS = ["input", "output", "cache_read", "cache_write",
                "cache_write_5m", "cache_write_1h", "cache_write_30m"]
-_TIERS = ["standard", "batch", "flex", "priority", "latency_optimized"]
+_TIERS = ["standard", "batch", "flex", "priority", "latency_optimized", "ultrafast"]
 _ROUTINGS = ["in_region", "global", "geo"]
 _CONTEXTS = ["default", "long"]
 

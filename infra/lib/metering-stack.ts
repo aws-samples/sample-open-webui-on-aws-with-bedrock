@@ -19,10 +19,14 @@ import * as ssm from 'aws-cdk-lib/aws-ssm';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import { Construct } from 'constructs';
+import { ADMIN_API_SETTING_DEFAULTS } from './admin-api-settings';
+import { CANARY_PASSWORD_LENGTH } from './auth-settings';
 import { MeteringConsole } from './metering-console';
+import { METERING_CANARY_GROUP } from './gateway-settings';
+import { ServedCanaryLanes } from './served-canary-settings';
+import { TemporaryDirectoryCode } from './temporary-asset';
 
 /**
  * The `Reason` values with which the interceptor, in ENFORCE, answers 503 or
@@ -51,7 +55,23 @@ export interface MeteringStackProps extends cdk.StackProps {
   userPoolDomainName: string;
   /** Resource-name prefix (e.g. "dev", "prod"). Empty for the default single-env deploy. */
   environmentPrefix?: string;
+  /** The served canary's lanes, each with the model it asks (lib/served-canary-settings.ts). */
+  servedCanaryLanes: ServedCanaryLanes;
+  /**
+   * Requests a second the admin API's two stages take, as the default of
+   * their routes: the setting `adminApiRateLimit`
+   * (lib/admin-api-settings.ts). Not given: 50.
+   */
+  adminApiRateLimit?: number;
+  /**
+   * The burst of requests the admin API's two stages take above the rate,
+   * the setting `adminApiBurstLimit` (lib/admin-api-settings.ts). Not
+   * given: 100.
+   */
+  adminApiBurstLimit?: number;
 }
+
+type CanaryMode = 'block' | 'capture' | 'served';
 
 /**
  * Opt-in metering / consumption-tracking / quota-enforcement module.
@@ -91,17 +111,21 @@ export class MeteringStack extends cdk.Stack {
     // (Requirement 8.2). Unpriced models debit tokens at $0 and raise the
     // UnpricedModel alarm — never a silent guess (design M3/D4).
     const pricingSrcDir = path.join(__dirname, '..', '..', 'metering', 'pricing');
-    const stageWithPricing = (prefix: string, handlerDir: string): string => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    // Each package is put together in a directory that is gone once CDK has
+    // copied it into the output directory (lib/temporary-asset.ts): a
+    // synthesis leaves no copy of it in the system's temporary directory.
+    // `add` writes what one function needs beside its handler and the
+    // pricing package.
+    const stageWithPricing = (
+      prefix: string, handlerDir: string, add?: (dir: string) => void,
+    ): lambda.Code => new TemporaryDirectoryCode(prefix, (dir) => {
       fs.copyFileSync(path.join(handlerDir, 'index.py'), path.join(dir, 'index.py'));
       fs.mkdirSync(path.join(dir, 'pricing'));
       for (const f of fs.readdirSync(pricingSrcDir).filter((n) => n.endsWith('.py'))) {
         fs.copyFileSync(path.join(pricingSrcDir, f), path.join(dir, 'pricing', f));
       }
-      return dir;
-    };
-    const debitStagingDir = stageWithPricing(
-      'metering-debit-', path.join(__dirname, '..', '..', 'metering', 'debit'));
+      add?.(dir);
+    });
 
     // ── The single metering table ──────────────────────────────────────────
     this.table = new dynamodb.Table(this, 'MeteringTable', {
@@ -114,13 +138,17 @@ export class MeteringStack extends cdk.Stack {
       // The table is the ledger, the quota policies, the audit trail and the
       // price overrides: it outlives the stack. Deleting the stack, or an
       // update that would replace the table, leaves it in the account with
-      // its data and its point-in-time recovery. Only the rollback of a
-      // failed first creation removes it (it is empty then), so that a retry
-      // does not meet its own leftover. A stack created later under the same
-      // table name does not adopt the table: see docs/METERING.md,
-      // "The table outlives the stack".
-      removalPolicy: cdk.RemovalPolicy.RETAIN_ON_UPDATE_OR_DELETE,
-      pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+      // its data and its point-in-time recovery, and the table refuses a
+      // delete call until its deletion protection is turned off. That holds
+      // for the rollback of a failed first creation too: the empty table
+      // stays, and is deleted by hand before the retry. A stack created
+      // later under the same table name does not adopt the table: see
+      // docs/METERING.md, "The table outlives the stack".
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
+      deletionProtection: true,
+      // A restore can reach back 35 days, the longest window the service
+      // keeps.
+      pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true, recoveryPeriodInDays: 35 },
     });
     // Sweeper lookup: OPEN estimates older than the max stream duration.
     // (Also serves the console's policy list via state=POLICY rows — D4.)
@@ -171,12 +199,16 @@ export class MeteringStack extends cdk.Stack {
     const debitDlq = new sqs.Queue(this, 'DebitDlq', {
       queueName: `${envPrefix}open-webui-metering-debit-dlq`,
       retentionPeriod: cdk.Duration.days(14),
+      // Written out, so that the template says the queue's messages are
+      // encrypted at rest with the key Amazon SQS manages.
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
     });
     const debitFn = new lambda.Function(this, 'DebitFn', {
       functionName: `${envPrefix}open-webui-metering-debit`,
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: 'index.handler',
-      code: lambda.Code.fromAsset(debitStagingDir),
+      code: stageWithPricing(
+        'metering-debit-', path.join(__dirname, '..', '..', 'metering', 'debit')),
       timeout: cdk.Duration.seconds(30),
       memorySize: 256,
       environment: {
@@ -355,11 +387,13 @@ export class MeteringStack extends cdk.Stack {
 
     // ── Canaries: prove BOTH failure directions hourly (design §4.2/§4.8) ──
     // Block canary: over-quota synthetic user must get 429. Capture canary:
-    // a usage event must settle. They authenticate as real Cognito users so
-    // the whole JWT→interceptor→DDB path is exercised.
+    // a usage event must settle. Served canary: a request the gateway admits
+    // must be answered by a model, on each lane it is given. They
+    // authenticate as real Cognito users so the whole JWT→interceptor→DDB
+    // path is exercised; only the served canary's request goes on to Bedrock.
     const canaryPassword = new secretsmanager.Secret(this, 'CanaryPassword', {
       secretName: `open-webui/${envPrefix}metering-canary-password`,
-      generateSecretString: { excludePunctuation: false, passwordLength: 24 },
+      generateSecretString: { excludePunctuation: false, passwordLength: CANARY_PASSWORD_LENGTH },
     });
     const gatewayUrlParam = new ssm.StringParameter(this, 'GatewayUrlParam', {
       parameterName: `/${envPrefix || 'default-'}open-webui/metering/gateway-inference-url`,
@@ -372,8 +406,11 @@ export class MeteringStack extends cdk.Stack {
       CLIENT_ID: props.canaryClient.userPoolClientId,
       PASSWORD_SECRET_ARN: canaryPassword.secretArn,
       GATEWAY_URL_PARAM: gatewayUrlParam.parameterName,
+      CANARY_GROUP: METERING_CANARY_GROUP,
     };
-    const mkCanary = (mode: 'block' | 'capture') => {
+    const canaryMetric = (mode: CanaryMode, verdict: 'OK' | 'Failure') =>
+      `${mode[0].toUpperCase()}${mode.slice(1)}Canary${verdict}`;
+    const mkCanary = (mode: CanaryMode, environment: Record<string, string> = {}) => {
       const fn = new lambda.Function(this, `${mode}Canary`, {
         functionName: `${envPrefix}open-webui-metering-${mode}-canary`,
         runtime: lambda.Runtime.PYTHON_3_12,
@@ -381,7 +418,9 @@ export class MeteringStack extends cdk.Stack {
         code: lambda.Code.fromAsset(path.join(__dirname, '..', '..', 'metering', 'canary')),
         timeout: cdk.Duration.minutes(2),
         memorySize: 256,
-        environment: { ...canaryEnvCommon, MODE: mode, USERNAME: `metering-${mode}-canary@example.invalid` },
+        environment: {
+          ...canaryEnvCommon, ...environment, MODE: mode, USERNAME: `metering-${mode}-canary@example.invalid`,
+        },
         logRetention: logs.RetentionDays.ONE_MONTH,
       });
       this.table.grantReadWriteData(fn);
@@ -389,11 +428,23 @@ export class MeteringStack extends cdk.Stack {
       canaryPassword.grantRead(fn);
       gatewayUrlParam.grantRead(fn);
       fn.addToRolePolicy(new iam.PolicyStatement({
+        // AdminAddUserToGroup: the canary puts its own user in the canaries'
+        // group, which the gateway's group check lets through
+        // (lib/gateway-settings.ts). Cognito authorizes the action on the
+        // pool, not on a group, so the statement names no group: this role
+        // could put any user of the pool in any of its groups. It can already
+        // set any user's password (AdminSetUserPassword).
         actions: ['cognito-idp:AdminGetUser', 'cognito-idp:AdminCreateUser',
-                  'cognito-idp:AdminSetUserPassword', 'cognito-idp:AdminInitiateAuth'],
+                  'cognito-idp:AdminSetUserPassword', 'cognito-idp:AdminInitiateAuth',
+                  'cognito-idp:AdminAddUserToGroup'],
         resources: [props.userPool.userPoolArn],
       }));
       fn.addToRolePolicy(metricsPolicy);
+      if (mode === 'served') {
+        // A run that fails is not tried again: each try is a model call on
+        // every lane, and the next hour's run is the next reading.
+        fn.configureAsyncInvoke({ retryAttempts: 0 });
+      }
       new events.Rule(this, `${mode}CanarySchedule`, {
         schedule: events.Schedule.rate(cdk.Duration.hours(1)),
         targets: [new targets.LambdaFunction(fn)],
@@ -402,7 +453,7 @@ export class MeteringStack extends cdk.Stack {
         alarmName: `${envPrefix}open-webui-metering-${mode}-canary`,
         metric: new cloudwatch.Metric({
           namespace: 'Metering',
-          metricName: mode === 'block' ? 'BlockCanaryFailure' : 'CaptureCanaryFailure',
+          metricName: canaryMetric(mode, 'Failure'),
           statistic: 'Sum',
           period: cdk.Duration.hours(1),
         }),
@@ -433,8 +484,8 @@ export class MeteringStack extends cdk.Stack {
           label: `${mode} canary reports`,
           period: cdk.Duration.hours(1),
           usingMetrics: {
-            ok: reportCount(mode === 'block' ? 'BlockCanaryOK' : 'CaptureCanaryOK'),
-            failure: reportCount(mode === 'block' ? 'BlockCanaryFailure' : 'CaptureCanaryFailure'),
+            ok: reportCount(canaryMetric(mode, 'OK')),
+            failure: reportCount(canaryMetric(mode, 'Failure')),
           },
         }),
         comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
@@ -448,6 +499,10 @@ export class MeteringStack extends cdk.Stack {
     };
     mkCanary('block');
     mkCanary('capture');
+    // The served canary is the same function with a third mode, its own
+    // user, role, schedule and pair of alarms. Its lanes are a setting: a
+    // lane whose model the account cannot call reports Failure every hour.
+    mkCanary('served', { SERVED_LANES: JSON.stringify(props.servedCanaryLanes) });
 
     // ── Reconciler: nightly ledger-vs-invoice drift (design M3) ────────────
     const reconcilerFn = new lambda.Function(this, 'ReconcilerFn', {
@@ -456,8 +511,8 @@ export class MeteringStack extends cdk.Stack {
       handler: 'index.handler',
       // With the pricing package: the reconciler joins a ledger model id to
       // the bill's model name through pricing/identity.py.
-      code: lambda.Code.fromAsset(stageWithPricing(
-        'metering-reconciler-', path.join(__dirname, '..', '..', 'metering', 'reconciler'))),
+      code: stageWithPricing(
+        'metering-reconciler-', path.join(__dirname, '..', '..', 'metering', 'reconciler')),
       timeout: cdk.Duration.minutes(5),
       memorySize: 512,
       environment: {
@@ -497,21 +552,24 @@ export class MeteringStack extends cdk.Stack {
     //    the _UNMATCHED review queue. Operator overrides (PRICING#/OVERRIDE)
     //    are written by the admin API, win at settle time, and are never
     //    touched by a refresh.
-    const refresherStagingDir = stageWithPricing(
-      'metering-pricing-refresher-', path.join(__dirname, '..', '..', 'metering', 'pricing-refresher'));
     // The coverage join reads the capability list the gateway serves by the
     // rule the interceptor itself follows (gateway/served_caps.py, contract
     // §8): the model refresher's row of this table where that refresher is
     // deployed and the row holds a valid list, otherwise the packaged
     // capability matrix. Stage the rule and the matrix beside the handler so
     // both resolve in the Lambda task root.
-    fs.copyFileSync(
-      path.join(__dirname, '..', '..', 'config', 'model-capabilities.json'),
-      path.join(refresherStagingDir, 'model-capabilities.json'),
-    );
-    fs.copyFileSync(
-      path.join(__dirname, '..', '..', 'gateway', 'served_caps.py'),
-      path.join(refresherStagingDir, 'served_caps.py'),
+    const pricingRefresherCode = stageWithPricing(
+      'metering-pricing-refresher-', path.join(__dirname, '..', '..', 'metering', 'pricing-refresher'),
+      (dir) => {
+        fs.copyFileSync(
+          path.join(__dirname, '..', '..', 'config', 'model-capabilities.json'),
+          path.join(dir, 'model-capabilities.json'),
+        );
+        fs.copyFileSync(
+          path.join(__dirname, '..', '..', 'gateway', 'served_caps.py'),
+          path.join(dir, 'served_caps.py'),
+        );
+      },
     );
     // The same context flag, and so the same value, as the interceptor's
     // MODEL_CAPS_ROW in the gateway stack (infra/test/model-caps-row.test.ts).
@@ -522,7 +580,7 @@ export class MeteringStack extends cdk.Stack {
       functionName: `${envPrefix}open-webui-metering-pricing-refresher`,
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: 'index.handler',
-      code: lambda.Code.fromAsset(refresherStagingDir),
+      code: pricingRefresherCode,
       timeout: cdk.Duration.minutes(5),
       memorySize: 512,
       environment: {
@@ -547,12 +605,13 @@ export class MeteringStack extends cdk.Stack {
       resources: ['*'],
     }));
     // Coverage join (D1/D2): read the gateway's live bedrock-mantle catalog
-    // (SigV4 GET). bedrock-mantle is its own IAM service prefix — reuse the
-    // exact action the gateway refresher/execution role uses (bedrock-mantle:*;
-    // no read-only/resource-scoped action exists for the mantle HTTP API).
+    // (SigV4 GET). bedrock-mantle is its own IAM service prefix; the model
+    // list is its ListModels action, authorized on the project the request
+    // runs in (Service Authorization Reference, read 2026-12-11). The role
+    // lists and does nothing else there: no inference, no project call.
     pricingRefresherFn.addToRolePolicy(new iam.PolicyStatement({
-      actions: ['bedrock-mantle:*'],
-      resources: ['*'],
+      actions: ['bedrock-mantle:ListModels'],
+      resources: [`arn:${cdk.Aws.PARTITION}:bedrock-mantle:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:project/*`],
     }));
     // The admin API starts a refresh asynchronously (POST /pricing/refresh
     // answers 202), and the schedule below invokes the same way. Lambda would
@@ -654,8 +713,8 @@ export class MeteringStack extends cdk.Stack {
       functionName: `${envPrefix}open-webui-metering-admin`,
       runtime: lambda.Runtime.PYTHON_3_12,
       handler: 'index.handler',
-      code: lambda.Code.fromAsset(stageWithPricing(
-        'metering-admin-', path.join(__dirname, '..', '..', 'metering', 'admin-api'))),
+      code: stageWithPricing(
+        'metering-admin-', path.join(__dirname, '..', '..', 'metering', 'admin-api')),
       timeout: cdk.Duration.seconds(15),
       memorySize: 512,
       environment: {
@@ -690,7 +749,7 @@ export class MeteringStack extends cdk.Stack {
     }));
     adminFn.addToRolePolicy(new iam.PolicyStatement({
       actions: ['cloudwatch:DescribeAlarms'],
-      resources: [`arn:aws:cloudwatch:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:alarm:*`],
+      resources: [`arn:${cdk.Aws.PARTITION}:cloudwatch:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:alarm:*`],
     }));
     adminFn.addToRolePolicy(new iam.PolicyStatement({
       actions: ['sns:ListSubscriptionsByTopic', 'sns:Subscribe', 'sns:Unsubscribe'],
@@ -702,12 +761,56 @@ export class MeteringStack extends cdk.Stack {
       description: 'Metering operator API (quotas, usage, overrides) — Cognito-JWT-gated',
     });
 
+    // Both stages of the API (`$default` for scripts, `api`
+    // for the console) take the same request limit, as the default of their
+    // routes, and write one line for each request to the same log group.
+    // The line holds who asked (the token's subject), what and the answer;
+    // no header, query string or body. The service that delivers the lines
+    // keeps its own permission to write to the group, and for a group whose
+    // name starts with /aws/vendedlogs/ that permission does not grow with
+    // each group; this stack states none.
+    const adminApiThrottle: apigwv2.ThrottleSettings = {
+      rateLimit: props.adminApiRateLimit ?? ADMIN_API_SETTING_DEFAULTS.adminApiRateLimit,
+      burstLimit: props.adminApiBurstLimit ?? ADMIN_API_SETTING_DEFAULTS.adminApiBurstLimit,
+    };
+    const adminApiAccessLog = new logs.LogGroup(this, 'AdminApiAccessLog', {
+      logGroupName: `/aws/vendedlogs/apigateway/${envPrefix}open-webui-metering-admin`,
+      retention: logs.RetentionDays.ONE_MONTH,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+    const adminApiAccessLogSettings: apigwv2.CfnStage.AccessLogSettingsProperty = {
+      destinationArn: adminApiAccessLog.logGroupArn,
+      format: JSON.stringify({
+        requestId: '$context.requestId',
+        requestTime: '$context.requestTime',
+        stage: '$context.stage',
+        routeKey: '$context.routeKey',
+        status: '$context.status',
+        sourceIp: '$context.identity.sourceIp',
+        subject: '$context.authorizer.claims.sub',
+        authorizerError: '$context.authorizer.error',
+        integrationError: '$context.integrationErrorMessage',
+        responseLength: '$context.responseLength',
+        responseLatency: '$context.responseLatency',
+      }),
+    };
+    // The $default stage is the one the API makes for itself; its limit and
+    // its log are set on that resource, which keeps its logical id.
+    const defaultStage = httpApi.defaultStage!.node.defaultChild as apigwv2.CfnStage;
+    defaultStage.defaultRouteSettings = {
+      throttlingRateLimit: adminApiThrottle.rateLimit,
+      throttlingBurstLimit: adminApiThrottle.burstLimit,
+    };
+    defaultStage.accessLogSettings = adminApiAccessLogSettings;
+
     // ── Admin console: static SPA + PKCE client + same-origin /api/* (D1/D2) ─
     const console_ = new MeteringConsole(this, 'Console', {
       userPool: props.userPool,
       userPoolDomainName: props.userPoolDomainName,
       httpApi,
       environmentPrefix: props.environmentPrefix,
+      apiThrottle: adminApiThrottle,
+      apiAccessLogSettings: adminApiAccessLogSettings,
     });
 
     const authorizer = new apigwv2Authorizers.HttpJwtAuthorizer(
@@ -790,7 +893,7 @@ export class MeteringStack extends cdk.Stack {
           width: 8,
         }),
         new cloudwatch.GraphWidget({ title: 'Sweeper (orphaned estimates)', left: [m('SweptEstimates'), m('SweptEstimateUSD')], width: 8 }),
-        new cloudwatch.GraphWidget({ title: 'Canaries (failures)', left: [m('BlockCanaryFailure'), m('CaptureCanaryFailure')], width: 8 }),
+        new cloudwatch.GraphWidget({ title: 'Canaries (failures)', left: [m('BlockCanaryFailure'), m('CaptureCanaryFailure'), m('ServedCanaryFailure')], width: 8 }),
       ], [
         new cloudwatch.GraphWidget({ title: 'Reconciliation drift % (ALL)', left: [m('ReconciliationDriftPct', 'Maximum', { Model: 'ALL' })], width: 8 }),
       ]],

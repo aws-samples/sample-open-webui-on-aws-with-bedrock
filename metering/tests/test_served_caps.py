@@ -1,3 +1,6 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+
 """
 The capability list served with the metering module on: one rule
 (gateway/served_caps.py), and the three functions that follow it.

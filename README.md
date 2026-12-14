@@ -114,7 +114,7 @@ For a non-interactive test deployment:
 ./deploy.sh --image-latest --profile YOUR_PROFILE --region us-east-1 --yes
 ```
 
-After deployment, create the initial operator's Cognito account (self-registration is off unless you deploy with `--self-signup`), add it to `admin`, sign in, and validate one non-sensitive request in each non-empty lane. Follow the [deployment guide](docs/AWS_DEPLOYMENT_GUIDE.md) for prerequisites, model probing, custom domains, validation, troubleshooting, retained data, and account/region-bound cleanup.
+After deployment, create the initial operator's Cognito account (self-registration is off unless you deploy with `--self-signup`), add it to `admin` (the gateway gives models only to an account in one of the role groups, unless the deployment turns that check off), sign in, and validate one non-sensitive request in each non-empty lane. Follow the [deployment guide](docs/AWS_DEPLOYMENT_GUIDE.md) for prerequisites, model probing, custom domains, validation, troubleshooting, retained data, and account/region-bound cleanup.
 
 ## Stay upstream—do not own a fork
 

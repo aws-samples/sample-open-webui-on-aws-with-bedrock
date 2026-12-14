@@ -14,13 +14,17 @@ sequenceDiagram
 
   User->>OWUI: Send a model request
   OWUI->>GW: Cognito bearer access token + request payload
-  GW->>DB: Read user USD policy, counter, RPM bucket, and rates
+  GW->>DB: One strongly consistent read of the user counter and the user and default policies
+  GW->>GW: Estimate the request at current model rates and the clamped output limit
+  GW->>DB: One conditional write, all or none, the request's own OPEN estimate + counter plus estimate + RPM bucket plus one
 
-  alt Recorded spend is over limit or RPM is exhausted in ENFORCE mode
-    GW-->>OWUI: OpenAI-shaped HTTP 429, next request is blocked
+  alt ENFORCE, no room under the hard limit, the minute's bucket is full, or the counter stays contended
+    GW-->>OWUI: OpenAI-shaped HTTP 429 (quota, rate, or contention), nothing is written
     OWUI-->>User: Present the upstream error through the active lane
-  else Allowed, or OBSERVE mode
-    GW->>DB: Write OPEN estimate and RPM tick
+  else ENFORCE, the request cannot be metered, at whichever step (token, signing keys, body, table, store, or internal error)
+    GW-->>OWUI: Refused with 401, 400, 503, or 500, the store-degradation grace is the one exception
+    OWUI-->>User: Present the upstream error through the active lane
+  else Admitted (all three written), or OBSERVE mode, which never refuses
     GW->>BR: Invoke with gateway IAM role + project/workspace header
     BR-->>OWUI: Model response with provider usage when available
     OWUI->>EV: Seeded filter emits persisted normalized usage
@@ -29,7 +33,7 @@ sequenceDiagram
   end
 
   par Daily or on-demand pricing and coverage
-    OPS->>DB: Refresh AWS Price List rates and PRICING#_COVERAGE
+    OPS->>DB: Refresh AWS Price List rates and PRICING#35;_COVERAGE
   and Estimate recovery every five minutes
     OPS->>DB: Resolve OPEN estimates older than 15 minutes
     Note over OPS,DB: Refund is the default, settle-at-estimate is an operator configuration
@@ -39,4 +43,4 @@ sequenceDiagram
     OPS->>DB: Nightly D-2 token comparison uses account Cost Explorer data
   end
 
-  Note over GW,DB: Availability first: unpriced calls remain available at $0 recorded cost, store and capture failures normally preserve chat, concurrent calls can cross a limit before the next-request block.
+  Note over OWUI,OPS: The decision uses what is already recorded, and the decision and the reservation are one write. Requests that arrive together are decided one after another by the store. A request that fits is admitted whole, so the counter can pass the limit by at most one request's estimate. Every admitted request holds an estimate of its own, a repeated body and a gateway retry included. ENFORCE forwards only what it has metered, apart from the grace. Unpriced models remain available at $0 recorded cost.

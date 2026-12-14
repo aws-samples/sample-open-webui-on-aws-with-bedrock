@@ -46,9 +46,8 @@ Do **not** treat it as:
 - a monthly or daily token-quota engine;
 - enforced group/team quota policy;
 - a zero-overshoot hard limit (a request that fits is admitted whole, so the
-  counter can pass the limit by one request's estimate; a body repeated within
-  the minute is forwarded on its one estimate, so spend can pass it by up to
-  the request rate times a call's cost);
+  counter can pass the limit by one request's estimate, whether the requests
+  differ or one body is sent again and again);
 - mid-stream cutoff;
 - guaranteed capture for every model/API/upstream release;
 - durable billing for direct-to-gateway callers under the default refund mode;
@@ -61,9 +60,6 @@ Do **not** treat it as:
 ![Optional metering lifecycle showing real-time admission, asynchronous settlement, pricing coverage, estimate recovery, operator controls, and assurance signals.](images/metering-flow-dark.svg#gh-dark-mode-only)
 
 The editable source is [`diagrams/metering-flow.mmd`](diagrams/metering-flow.mmd).
-The picture draws the estimate and the RPM tick as a step after the decision.
-They are the decision: one conditional write, described under
-[What happens before a request](#what-happens-before-a-request).
 This is a mechanism sequence; the canonical system topology remains in the
 [gateway guide](GATEWAY_INTEGRATION_GUIDE.md#canonical-architecture).
 
@@ -85,7 +81,7 @@ Default interceptor values are:
 
 | Control | Default | Semantics |
 |---|---:|---|
-| Hard limit | USD 5 per user/month | A request is denied when previously recorded `used_usd + max(est_usd, 0)` is already at or above the limit. The check and the request's own estimate are one write, so of requests that arrive together only those that find room are admitted. For requests with distinct bodies the counter can pass the limit by at most one request's estimate. A body the same user repeats within a UTC minute is forwarded on the one estimate each time, so for that case settled spend can pass the limit by up to the request rate (30 a minute by default) times a call's cost; with the request rate disabled, nothing bounds it within the minute. |
+| Hard limit | USD 5 per user/month | A request is denied when previously recorded `used_usd + max(est_usd, 0)` is already at or above the limit. The check and the request's own estimate are one write, so of requests that arrive together only those that find room are admitted. Every admitted request holds an estimate of its own, a body the same user sends again included, so the counter can pass the limit by at most one request's estimate, with the request rate on or disabled. |
 | Soft limit | USD 4 | The seeded Open WebUI filter can show a throttled warning toast from the user's counter snapshot. |
 | Request rate | 30 requests/minute | Per-user UTC-minute bucket. The bucket is counted only while it is under the rate, in the same write as the estimate: requests that arrive together cannot pass it. |
 | Output clamp | 8,192 tokens | Applied to the lane's output-token field (`max_tokens`; `max_output_tokens` on Responses) before forwarding. An absent or `null` field is set to the clamp and a larger value is lowered to it. A whole number written as `256.0` is forwarded as `256`. A value that is not a positive integer is refused (`output_tokens` below). The estimate is priced at the value that is forwarded. |
@@ -110,8 +106,8 @@ interceptor:
    user and default policies;
 4. estimates input tokens from serialized request bytes and output tokens from
    the clamped request limit, at the current model rates from DynamoDB;
-5. admits and reserves in one DynamoDB transaction: the OPEN estimate (new
-   key only), the counter plus the estimate (only if recorded spend is what
+5. admits and reserves in one DynamoDB transaction: the request's own OPEN
+   estimate (new key only), the counter plus the estimate (only if recorded spend is what
    was read and the open estimates leave room under the hard limit) and the
    RPM bucket plus one (only while it is under the rate). All three are
    written, or none; and
@@ -122,9 +118,9 @@ The decision uses what is **already recorded**: a request that crosses the
 limit is admitted, and the next request sees the updated counter and is
 denied. Requests that arrive together are decided one after another by the
 store, so those that find no room, or no place in the minute's bucket, get the
-429. For requests with distinct bodies the overshoot is at most one request's
-estimate; for a body repeated within the minute it is given below. The
-estimate is conservative bookkeeping, not provider tokenization.
+429. The overshoot is at most one request's estimate, for distinct bodies and
+for one body sent again alike (below). The estimate is conservative
+bookkeeping, not provider tokenization.
 
 When another write to the same counter (another admission, a settlement, the
 sweeper) gets in between, the transaction is tried again on the counter as it
@@ -141,21 +137,39 @@ random wait (a stamp still refused is left to that user's next settlement), a
 settlement fails its invocation so that Lambda sends the event again, and the
 sweeper leaves the estimate OPEN for its next run.
 
-The estimate is keyed by subject, body and UTC minute. A request with the same
-three is taken for a gateway retry of the one already admitted and names the
-same estimate: nothing is added to the counter, the bucket is counted in a
-step of its own, and the request is forwarded, unless the counter is by then
-at the limit or the bucket full. A user who sends the same body again within
-the minute is counted the same way: one estimate, one more in the bucket, and
-each call's actual usage settled when it is reported. Each repeat is forwarded
-on the one estimate, so for a repeated body spend can pass the hard limit by
-up to the request rate (30 a minute by default) times a call's cost, not by
-one estimate; with the request rate disabled, nothing bounds it within the
-minute.
+Each admission reserves for itself. The estimate row's key is made at random
+for the request (128 bits, once per invocation of the function) and is not
+derived from the request, so no request is forwarded on another's estimate. A
+user who sends the same body again, in the same minute or after the first
+call has settled, is admitted like any other request: a row of their own, one
+more estimate on the counter and one more in the bucket, or the 429 when the
+counter is at the limit or the bucket full. The bound for a repeated body is
+therefore the bound for distinct bodies, one request's estimate over the hard
+limit, and it does not depend on the request rate: it holds with `rpm_limit`
+at 0.
+
+The gateway may run the interceptor a second time for one request (AWS asks
+that an interceptor be idempotent because the gateway "may retry on
+failures"), and the event it sends carries no identifier of the request, so a
+retry cannot be told from the caller sending the same body again. A retry
+therefore reserves again, under the same conditions: it is refused if the
+first run's estimate brought the counter to the limit or filled the bucket,
+and otherwise leaves a second OPEN estimate for one model call. That call's
+usage event closes the oldest OPEN estimate of the user and model; the other
+is closed by the first sweeper run after it is 15 minutes old, unless a later
+usage event of that user and model has closed it first. While that user's calls on the model
+keep settling inside that time, each closes the oldest estimate, and one
+estimate more than the calls in flight stays on the counter, as for
+[a turn with tool calls](#settlement). With `refund` (what the stack
+deploys) the sweeper takes it off the counter and nothing is charged for it.
+In `settle` mode it is debited at the estimate, like
+[any estimate with no usage event](#orphaned-estimates-and-direct-callers):
+a gateway retry then costs the user one estimate in addition to the call's
+usage.
 
 The admission path makes two DynamoDB calls for an admitted request (the read
-and the transaction), three for a gateway retry, and one more for each further
-try. In OBSERVE mode a request that ENFORCE would refuse at the write is
+and the transaction), a repeat and a gateway retry included, and one more for
+each further try. In OBSERVE mode a request that ENFORCE would refuse at the write is
 written with a second transaction. The price rows are a third read once per model and container every five
 minutes. A transactional write costs twice the write units of a plain one, and
 a strongly consistent read twice the read units.
@@ -182,7 +196,7 @@ field of the interceptor's decision log line.
 |---|---|---|
 | `quota` | Recorded spend is at or above the hard limit | 429 `quota_exceeded` |
 | `rate` | The minute's requests are at or above the RPM limit | 429 `rate_limit_exceeded`, `Retry-After: 60` |
-| `contention` | Other writes to the user's counter got ahead of every try of the admission (many requests of one user at once) | 429 `too_many_concurrent_requests`, `Retry-After: 1` |
+| `contention` | Other writes to the user's counter got ahead of every try of the admission (many requests of one user at once), or a row already stood under the request's estimate key at every try | 429 `too_many_concurrent_requests`, `Retry-After: 1` |
 | `no_token` | The request reaches the interceptor without a bearer token | 401 `subject_not_verified` |
 | `token_unverified` | The token's signature, key ID, algorithm, or expiry does not verify against the pool's keys | 401 `subject_not_verified` |
 | `no_subject` | The token verifies and has no `sub` claim | 401 `subject_not_verified` |
@@ -190,7 +204,7 @@ field of the interceptor's decision log line.
 | `key_fetch` | The signing keys were needed and could not be read from `JWKS_URL` | 503 `metering_unavailable`, `Retry-After: 60` |
 | `no_table` | The interceptor has no `TABLE` | 503 `metering_unavailable`, `Retry-After: 60` |
 | `store` | The read of the quota state, or the admission write, fails for a cause that is not one of its own conditions or a conflict with another write, and the container's grace for that user is spent | 503 `metering_unavailable`, `Retry-After: 60` |
-| `path` | The path names none of the three inference paths and is not the model list. Decided before the token, the body or the table is read | 404 `unsupported_path` |
+| `path` | The path names none of the three inference paths and is not the model list. Decided before the token, the body or the table is read | 404 `unsupported_path` (an MCP request: a JSON-RPC error, see below) |
 | `body` | The body is absent or is not a JSON object | 400 `invalid_request_body` |
 | `output_tokens` | The lane's output-token field is present and is not a positive integer (negative, zero, a fraction, text, a boolean, a list) | 400 `invalid_output_tokens` |
 | `internal` | Any other error in the interceptor (a stored policy value or a request field it cannot use, for example), or an event it cannot read | 500 `internal_error`, one fixed body with no error text |
@@ -207,16 +221,38 @@ A path is read the same way for all of this: without its query string and
 fragment, without trailing slashes, in any letter case, by how it ends. What
 ends in `/chat/completions`, `/responses` or `/messages` is metered; what ends
 in `/models` is the model list; everything else is `path`, an event that
-carries no path included. The interceptor is the gateway's one request
-interceptor, and the sample adds no MCP target to the gateway: if you add one,
-run OBSERVE first and read the `path` count, as below, before ENFORCE. The rule is written
+carries no path included. The rule is written
 from what the module meters, not from a list of other paths: a request it has
 no estimate, counter or price for is not sent to a model under ENFORCE.
 
+**An MCP request.** The interceptor is the gateway's one request interceptor,
+and the sample adds no MCP target to the gateway. If you add one, the gateway
+hands each MCP request (`POST /mcp`) to the interceptor too. It is on no
+metered lane, so it is decided as `path` and counted like any other, with
+`/mcp` as the path of its decision line; the answer is in the form the gateway
+takes for an MCP request:
+
+| Mode | What an MCP request gets |
+|---|---|
+| OBSERVE | Passed on to the gateway's MCP targets unchanged. |
+| ENFORCE | Not passed on. The caller gets a JSON-RPC error response with the request's `id` (HTTP status 200, error code `-32600`, the `unsupported_path` message, and under `error.data` the `type` `invalid_request_error` and the `code` `unsupported_path`). The `id` is `null` for a request that carries none: a notification, or a batch, which gets one error. |
+| Module off (the default) | Passed on unchanged by the base interceptor. |
+
+An interceptor error on an MCP request is answered in the same form: `path`
+as above, or, if that cannot be made either, a JSON-RPC error with code
+`-32603` and the fixed `internal_error` text in ENFORCE, and the request
+passed on in OBSERVE. If the gateway also calls the interceptor for the
+response, the response is passed on unchanged in both modes.
+
+The module does not meter tool calls. A deployment that wants MCP tools while
+ENFORCE is on puts them on a gateway of their own, without this interceptor.
+
 What the sample itself sends is inside that: Open WebUI's two connections
 (`/v1/models`, `/v1/chat/completions`, `/v1/responses`), the Anthropic pipe
-(`/v1/messages`) and the block canary (`/v1/chat/completions`). The model
-refresher and the capture canary do not call the gateway's inference endpoint.
+(`/v1/messages`), the block canary (`/v1/chat/completions`) and the served
+canary (the lanes it is given, `/v1/chat/completions` and `/v1/responses`
+unless set otherwise). The model refresher and the capture canary do not call
+the gateway's inference endpoint.
 
 **What changes for a deployment already in use.** A client of
 your own that calls the gateway's inference endpoint on another path now gets 404
@@ -236,6 +272,86 @@ table, or blocks the function's outbound access gets `no_table`, `store`, or
 `key_fetch` refusals. There is no setting that keeps ENFORCE forwarding in
 those states: use OBSERVE for that.
 
+### The service tier a request is forwarded at
+
+The module counts a call at the model's standard rate, so with the module on
+a request is sent to the model asking for the standard service tier, whatever
+tier its body asked for. This is a rewrite, never a refusal, and it is the
+same in ENFORCE and OBSERVE: OBSERVE meters too, and the tier is what the call
+is billed at.
+
+On the three lanes the tier is asked for in the body field `service_tier`. A
+request without the field is served at standard.
+
+| Lane | Left as sent | Anything else in `service_tier` |
+|---|---|---|
+| `/chat/completions`, `/responses` | no field, or `default` | The field is taken out: `priority`, `flex`, `auto`, `scale`, `reserved`, `ultrafast`, a name the interceptor does not know, or a value that is not a name |
+| `/messages` | no field, or `standard_only` | The field is taken out: `auto`, `priority`, `default` and the rest as above |
+
+The field is taken out, not set to a standard name, because a request without
+it is the one form every model on a lane accepts. `auto` is taken out too: it
+leaves the tier to a setting outside the request. On the Messages lane the
+endpoint served `auto` at standard and refused `priority` and `flex` when
+this was measured (one Claude model, December 2026); the rewrite there means
+such a request is answered at standard instead of refused.
+
+The rewrite is made as soon as the lane is known, before the token is read,
+on a body the interceptor can read as a JSON object. It therefore holds on
+each way such a request is forwarded: admitted, forwarded by OBSERVE where
+ENFORCE would refuse, and forwarded within the store-degradation grace. A
+body that carries `service_tier` goes on serialized again from what the
+interceptor read (the same JSON values; spacing and escapes can differ), with
+the field once at most. Each request that asked for another tier is:
+
+- logged by the interceptor as `{"decision": "tier_rewrite", "mode", "lane",
+  "asked", "path"}` (`asked` is the value's first 40 characters, or the type
+  of a value that is not text). The line has no subject, since it is written
+  before the token is read; the `allow` line of an admitted request and the
+  `quota` or `rate` line, which have the subject, carry `tier_asked`;
+- counted on `Metering/TierRewrites` with the dimensions `Mode` and `Lane`,
+  once per request that asked, whether it is then forwarded or refused. The
+  metric is published only with its dimensions; it has no alarm and no
+  dashboard line.
+
+The reply names the tier it was served at (`service_tier`; on the Messages
+lane `usage.service_tier`), so a client that asked for another tier reads
+`default` or `standard` there.
+
+**The gateway's role holds the same rule.** With the module on, the role the
+gateway calls the model endpoint with carries a deny
+(`StandardServiceTierOnly`) of `bedrock-mantle:CreateInference` where the
+condition key `bedrock-mantle:ServiceTier` is present and is not `default`. A
+request that names no tier, or `default`, was not matched when this was
+measured, and neither was `auto` or the Messages lane's `standard_only`. One
+that reached the model endpoint still asking for `priority` or `flex` is
+answered 403 `access_denied` there; the interceptor's rewrite comes first, so
+a client sees that only where OBSERVE forwards a request without the rewrite
+(a body the interceptor cannot read as a JSON object, a path that names no
+lane, or an error in the rewrite itself). The deny names "not `default`" and
+no list of tiers, so a tier added later is covered. With the module off the
+role has no such statement.
+
+Not measured: an account that has bought reserved capacity. Where the
+condition key holds `reserved` for a request that names no tier, the deny
+matches every request. Before turning the module on in such an account, send
+one request through the gateway and read the answer.
+
+Headers and other fields: a tier or a latency setting sent as a header
+(`X-Amzn-Bedrock-Service-Tier`, `X-Amzn-Bedrock-PerformanceConfig-Latency`)
+or as the body's `performanceConfig` did not change the tier served on these
+lanes when measured, and the Messages lane refused `speed` and
+`inference_geo`; the interceptor leaves all of them as sent. The lifetime of a
+prompt-cache write (`cache_control` with `ttl`) is forwarded as sent
+([how a write is priced](#how-each-token-count-is-priced)).
+
+**What changes for a deployment already in use.** With the module on, a
+client that sets `service_tier` to `priority`, `flex` or another tier is now
+served, and billed by AWS, at standard. To see whether you have such a client,
+read `Metering/TierRewrites` or the `tier_rewrite` log lines. A deployment
+that wants another tier for some traffic is outside what this module meters.
+With the module off (the default) nothing changes: requests are forwarded
+with the tier they ask for and the role is as it was.
+
 ### OBSERVE mode
 
 ENFORCE is the metering default. To evaluate decisions without refusing any
@@ -252,7 +368,9 @@ for requests it can meter, including those ENFORCE would refuse for quota or
 rate. Every decision ENFORCE would refuse on (each
 `Reason` above) is logged, counted on `DenyDecisions` with `Mode=OBSERVE`, and
 the request is forwarded; a request that could not be metered is forwarded
-exactly as it arrived. The accepted values are `enforce` and `observe`.
+as it arrived, but for a
+[service tier it asked for](#the-service-tier-a-request-is-forwarded-at) in a
+body the interceptor can read. The accepted values are `enforce` and `observe`.
 
 `deploy.sh` and the Gateway stack always set the function's `ENFORCE_MODE`.
 The function refuses only when that variable is exactly `ENFORCE`; unset or
@@ -477,8 +595,10 @@ when its redelivery carries the same event time.
 
 That is how an event is settled whose `usage_scope` is `turn` or absent, or
 that has no chat ID or no message ID: an event from Open WebUI before 0.12.5,
-the canary's event, an event of filter 1.1.0 or earlier, a line filter 1.1.0
-dropped and you send again. Its counts are the charge.
+a canary's event, an event of filter 1.1.0 or earlier, a line filter 1.1.0
+dropped and you send again. Its counts are the charge (the capture canary's
+event is settled the same way and charged nothing:
+[what each canary leaves in the books](#what-each-canary-leaves-in-the-books)).
 
 An event with `usage_scope` `message` and a chat and message ID is a running
 sum, and is settled against a record of what has been charged for it,
@@ -614,6 +734,24 @@ The scheduled/on-demand refresher reads three regional AWS Price List offer
 files, Bedrock control-plane model metadata, the Mantle catalog, the served
 capability list, and operator aliases. It writes model-keyed rates,
 unmatched-review rows, refresh metadata, and `PRICING#_COVERAGE`.
+
+A Price List row that names a model, not a model id, is bound to the Bedrock
+control-plane model of the same name. A marketplace product is listed with its
+provider in front (`OpenAI GPT-6 Astra (Amazon Bedrock Edition)`), so a name
+that matches no model's name is compared once more with each model's provider
+and name together. Both comparisons take the whole name, normalized the same way; a name with no
+match or more than one stays in the unmatched review list.
+
+The published grid has one leaf per service tier the Price List names:
+`standard`, `batch`, `flex`, `priority`, `latency_optimized` and `ultrafast`.
+Settlement reads the tier from the usage event and takes `standard` when the
+event names none, and no emitter (the pipe, the filter, the gateway
+interceptor, the sweeper) sets one; admission asks for `standard`. Every call
+is therefore metered at the model's standard rate, and the gateway sends each
+request on the three lanes asking for the standard tier
+([the service tier a request is forwarded at](#the-service-tier-a-request-is-forwarded-at)).
+The other leaves are in the grid for the console and the export; no call
+through the gateway is priced from them.
 
 A new deployment does not synchronously seed the pricing catalog. After the
 first metering deploy, sign in to the console as an admin and select **Model
@@ -793,7 +931,12 @@ did not apply on every run, so a hold is not forgotten.
 ## Team attribution
 
 [`config/metering-groups.json`](../config/metering-groups.json) defines ordered
-Cognito groups. The Gateway stack provisions a Mantle Project per configured
+Cognito groups: `admin`, `power-users` and `basic-users`, three of the groups
+the Auth stack creates. A name in the file that is not a group of the pool
+attributes nobody's requests. If you made a group of your own in the pool,
+add its name to the file, in the place its precedence has.
+
+The Gateway stack provisions a Mantle Project per configured
 group plus a catch-all and freezes the group→project map into the live
 interceptor version. The interceptor chooses the first configured group and
 adds:
@@ -810,6 +953,17 @@ whatever its name starts with. One it could not list or archive is named in the
 provisioner's log and stays active. Removing a group from the configuration, or
 changing the Mantle Region, leaves the projects that are no longer mapped active
 and names them in the log; archive them yourself once nothing sends their ids.
+
+A deployment made while the file had `admins` in the place of `admin` changes
+at its next deploy with metering on: a project for `admin` is made; requests
+of the members of `admin` are attributed to it from then on (before, to the
+next of their groups in the file, or to the catch-all); the interceptor gets
+the new map as a new version, through its staged deployment; and the `admins`
+project stays active with nothing mapped to it, named in the provisioner's
+log. Spend already attributed does not move. Admission is not touched: it is
+by person and by default, not by these groups; the ledger rows and the
+advisory group counters of those members carry `admin` from then on. If your
+pool has a group `admins` of your own, put that name back in the file.
 
 This creates an attribution path, not an automatic finance guarantee. Activate
 the project cost-allocation tags in Billing, account for propagation delay and
@@ -830,6 +984,24 @@ routes.
 - **Members of `admin`, `admins`, or `webui-admins`:** users/groups, policies,
   audit, estimates, metrics, alarms, subscriptions, pricing/coverage, counter
   resets, and pricing refresh.
+
+The API takes 50 requests a second and a burst of 100, set as the default of
+the routes of the `$default` stage (scripts) and of the console's `api` stage
+alike; above that the API answers 429. The console asks for a handful of
+things when a page opens and one for each action, so a person does not reach
+the limit. The settings `adminApiRateLimit` and `adminApiBurstLimit` change it
+([`infra/README.md`](../infra/README.md)). Both stages write one line for each
+request to the log group `/aws/vendedlogs/apigateway/open-webui-metering-admin`
+(with the environment's name before `open-webui` in a named environment), kept
+30 days: the request's id and time, the stage, the route, the status, the
+address the request came from, the subject of the token, the authorizer's or
+the integration's error, and the answer's size and time. The address is the
+one API Gateway records as the request's source; on `api`, which the
+console's requests reach through CloudFront, treat it as the browser's all
+the same. No header, query string or body is written. The
+subject and the address are personal data: who may read the group, and
+whether 30 days suits, are yours to decide. What an administrator changed is
+in the audit records, not here.
 
 Client-side navigation mirrors these roles, but the API is the authorization
 boundary. Admin mutations are audited. Self-targeted user policy changes,
@@ -955,12 +1127,14 @@ until its manifest is cleaned up.
 | No metering table configured | ENFORCE refuses with 503; OBSERVE forwards and logs the decision | Availability of chat in ENFORCE without the table |
 | Body absent or not a JSON object, or the lane's output-token field not a positive integer | ENFORCE refuses with 400; OBSERVE forwards and logs the decision | Validation of the other fields inside a JSON object |
 | DynamoDB failure on the admission path (the read, or the write for a cause that is not one of its own conditions or a conflict with another write) | Requests pass within the grace budget (per user and per container) without an estimate: as they came after a failed read, as an admitted request is forwarded after a failed write; ENFORCE returns 503 after that container's budget is exhausted; OBSERVE keeps forwarding | Permanent fail-open or one account-wide grace count |
-| A path that is none of the three inference paths and is not the model list | ENFORCE refuses with 404 and forwards nothing; OBSERVE forwards the request as it came and logs the decision; both emit `DenyDecisions` with `Reason` = `path` | That OBSERVE refuses anything |
-| Any other interceptor error | ENFORCE answers 500 with one fixed body and no error text; OBSERVE forwards and logs the decision. An error while making the model list is answered 500 in both modes and never forwarded | That the cause is visible to the caller; it is in the function's log |
+| A path that is none of the three inference paths and is not the model list, an MCP request included | ENFORCE refuses with 404 (an MCP request: with a JSON-RPC error, [above](#a-path-outside-the-metered-lanes)) and forwards nothing; OBSERVE forwards the request as it came and logs the decision; both emit `DenyDecisions` with `Reason` = `path` | That OBSERVE refuses anything |
+| A request that asks for a service tier other than standard (`service_tier`) | A body the interceptor can read is forwarded asking for standard in both modes, logged and counted on `TierRewrites`; with the module on the gateway's role also denies inference that names another tier | That a call is priced at another tier's rate, or that an alarm watches the count |
+| Any other interceptor error | ENFORCE answers 500 with one fixed body and no error text (an MCP request: decided as `path`, [above](#a-path-outside-the-metered-lanes)); OBSERVE forwards and logs the decision. An error while making the model list is answered 500 in both modes and never forwarded | That the cause is visible to the caller; it is in the function's log |
 | Pricing read, metric, or filter failure | Logs/signals and preserves chat, in both modes: a failed price read estimates the request at $0 | Complete accounting for the affected request |
 | Missing price | Admits and settles at $0, records tokens, emits coverage/traffic signals | Free inference or a hard pricing gate |
 | Block canary | Real Cognito auth (the canary client's `ADMIN_USER_PASSWORD_AUTH`, signed with the function's role) + real gateway Chat Completions path returns the expected quota 429 | Browser rendering or Responses/Messages blocking UX |
-| Capture canary | Synthetic EventBridge event reaches debit/counter settlement | Open WebUI filter health, real model usage, or estimate matching |
+| Capture canary | Synthetic EventBridge event reaches debit/counter settlement; the event is settled and is not spend ([the books](#what-each-canary-leaves-in-the-books)) | Open WebUI filter health, real model usage, or estimate matching; that an event is priced or that `SettledUSD` moves |
+| Served canary | A request the gateway admits is answered 200 with a model's reply, on each lane it is given: real Cognito auth, the gateway's authorizer, the interceptor's admission, the gateway role's call to Bedrock ([the served canary](#the-served-canary)) | The application, the pipe or the filter (it calls the gateway directly); a lane it is not given; streaming; a model other than the one it asks; that the reply's content is right |
 | Disable seeded filter | Stops new Open WebUI usage events while chat continues | Capture canary failure—the canary bypasses the filter |
 | Nightly reconciliation | Compares D-2 ledger token totals with the Cost Explorer usage types the stack's own account was billed in the stack's Region, above a volume floor ([what it compares](#what-the-reconciliation-compares)) | Deployment/project-isolated invoice accuracy: two deployments in one account and Region share the comparison |
 | Group stream rollup | Provides a low-cost advisory aggregate; a batch whose counter write fails part-way is retried from its first failed record, so the rows before it are added once | Exactly-once team accounting under stream redelivery: a write applied but answered with an error, or an invocation that ends without an answer, is added again; a row the function cannot read is logged and left out of the counter |
@@ -975,7 +1149,7 @@ one stray answer does not notify, and a missing setting or signing keys out of
 reach refuse every request, so a single person using chat reaches it. What it
 does not see: a store failure while each user stays within the grace budget
 (those requests are forwarded unmetered and counted on `DegradedChecks` with
-`Reason` = `store`, and are refused only past the budget), and the 500 of the
+`Reason` = `store`, and are refused only past the budget), and the answer of the
 last resort, when the interceptor's own error handling fails (counted on
 `DegradedChecks` with `Reason` = `outer`). A store failure within the grace
 budget is not silent when it lasts: the block canary fails within the hour,
@@ -1008,14 +1182,34 @@ Each canary owns the policy row of its synthetic user, and the block canary
 that user's counter for the month: every run sets the policy's limits again
 and the block canary sets `used_usd` back to its pinned value, so an edit to a
 canary user's policy or counter through the admin API lasts until that
-canary's next run (the capture canary's counter is not written by its canary).
+canary's next run (the capture and served canaries' counters are not written
+by their canaries). The capture canary's row also holds `synthetic`, which
+says that this user's events have no model call behind them
+([what each canary leaves in the books](#what-each-canary-leaves-in-the-books)).
 
-Each canary has two alarms. `…-block-canary` and `…-capture-canary` fire on a
+Each canary signs in as a user of the pool that it makes itself
+(`metering-block-canary@example.invalid`,
+`metering-capture-canary@example.invalid`,
+`metering-served-canary@example.invalid`). At every run it also puts that
+user in the Cognito group `metering-canary`, which the Gateway stack makes
+with the canary app client. The gateway's group check lets that group through
+([deployment guide](AWS_DEPLOYMENT_GUIDE.md#4-review-registration-and-groups));
+it is not one of the application's role groups and not a cost-center group of
+`config/metering-groups.json`, so the canary users have no role in the
+application and attribute to `unassigned`. Do not take the users out of the
+group or delete it: each canary's next run puts its user back, and
+without the group the run fails before it signs in. The canary functions'
+roles hold `cognito-idp:AdminAddUserToGroup` on the pool for this; Cognito has
+no narrower resource for it than the pool.
+
+Each canary has two alarms. `…-block-canary`, `…-capture-canary` and
+`…-served-canary` fire on a
 reported failure, which includes a run that ended in an error before its
-verdict (Lambda retries such a run, and each failed attempt reports, so an
-error that a retry gets past still notifies once); they treat missing data as
-not breaching. `…-block-canary-silent` and
-`…-capture-canary-silent` fire when a canary has reported neither OK nor
+verdict (Lambda retries such a run of the block and the capture canary, and
+each failed attempt reports, so an error that a retry gets past still
+notifies once; a run of the served canary is not retried); they treat missing data as
+not breaching. `…-block-canary-silent`,
+`…-capture-canary-silent` and `…-served-canary-silent` fire when a canary has reported neither OK nor
 Failure in two consecutive hourly periods: its schedule is gone, or the
 function cannot start, is cut off by its timeout, or cannot write its metric.
 A silent alarm goes to
@@ -1036,10 +1230,197 @@ see a sweeper that is not invoked at all (a schedule that is disabled or
 gone): OPEN estimates then stay on the counters, and no alarm of this stack
 says so.
 
+### The served canary
+
+The block canary passes on a refusal and the capture canary does not call the
+gateway, so neither sees a gateway that admits a request and cannot have it
+answered: a change to the gateway's role, to the interceptor or to the
+account's model access that stops every request leaves both green. The served
+canary (`…-metering-served-canary`, hourly) sends that request. It signs in
+as its own user, as the block canary does, and calls the gateway's address
+with that user's token, once on each lane it is given, asking for the fewest
+output tokens the lane takes (`max_tokens` 1 on `chat/completions` and
+`messages`, `max_output_tokens` 16 on `responses`, the least that API takes).
+It does not go through the application, the pipe or the filter, and no person's
+sign-in is involved.
+
+A run reports `ServedCanaryOK` only when every lane it called answered 200
+with a model's reply: a chat completion with a choice, a response that is
+`completed` or cut at the token limit (`incomplete`) and carries no error, a
+message. Anything else is `ServedCanaryFailure`, and the lanes after a failed
+one are still called.
+
+**Which lanes, which models.** `servedCanaryLanes` (CDK context or
+`infra/deploy.config.json`, `devServedCanaryLanes`/`prodServedCanaryLanes` for
+a named environment; no shell flag) is a JSON object of lane to model id.
+Unset, it is
+
+```json
+{"chat/completions": "qwen.qwen3-32b", "responses": "openai.gpt-oss-20b"}
+```
+
+two open-weight models an account calls without a step of its own, so the
+canary reports OK on a new deployment. Name `messages` once the account can
+call an Anthropic model (its one-time use-case form is submitted):
+
+```bash
+npx cdk deploy --all -c metering=on \
+  -c servedCanaryLanes='{"chat/completions":"qwen.qwen3-32b","responses":"openai.gpt-oss-20b","messages":"anthropic.claude-haiku-4-5"}'
+```
+
+A lane that is not one of the three, or a model that is not a model id
+(`provider.model`, without the `bedrock/` prefix), stops the synthesis. The
+model is not checked against the catalog: a lane whose model the account
+cannot call, or that the Region does not serve on that lane, is answered 403
+or 404, and the canary reports Failure every hour, naming the lane, until the
+lane is given another model or left out. Each such call was admitted before
+it was refused, so it also leaves an estimate that the sweeper refunds: one
+more on `SweptEstimates` an hour for each such lane. Before naming a lane's
+model, read `aws bedrock get-foundation-model-availability --model-id ID`: an
+`agreementAvailability.status` of `NOT_AVAILABLE` says the model's agreement
+is not accepted in the account, and a call may then be answered 403 with a
+message that names `aws-marketplace` although the model is listed and
+authorized. Accepting the agreement is the account owner's step.
+
+**What a Failure means.** At least one lane did not serve an admitted request
+in that run; people's requests on that lane probably fail the same way. The
+block canary green and the served canary red is enforcement that works in
+front of a model nobody reaches. First reads:
+
+1. The function's log (`/aws/lambda/…-metering-served-canary`). Each failed
+   lane has one line, `SERVED CANARY FAILED: lane=… status=… code=… body=…`
+   (the first 300 characters of the answer's JSON object, as the block
+   canary logs, with the canary's token replaced if the answer repeats it;
+   `body={}` and an empty `code=` for an answer that is not a JSON object,
+   an HTML error page for one). `status=none` is a call that got no
+   connection, or no answer or a broken one within 30 seconds; `code` is
+   then the kind of error.
+2. The status and code. 401, or 403 (`insufficient_scope` where the answer
+   carries a code): the gateway's authorizer (the canary client, the group
+   check); 401 `subject_not_verified` is the interceptor's, for a token it
+   could not verify. 429 `quota_exceeded`:
+   the canary user's counter for the month stands at its limit, which its own
+   traffic does not do (the run sets the policy before it calls): read that
+   user's counter and ledger rows. 429 `rate_limit_exceeded`: something else
+   calls as that user. 429 `too_many_concurrent_requests`: the interceptor
+   could not write that user's counter for other writes to it. 503
+   `metering_unavailable`, 500
+   `internal_error`: the interceptor, whose own log has the cause. 403 or 404
+   with a model-side code (`not_found_error`, an access-denied message): the
+   gateway's role or the account may not call that model. Another 429 or
+   5xx: the gateway or Bedrock.
+3. The interceptor's log for the canary user's `sub` at that time. A
+   `"decision": "allow"` line means the request was admitted and failed
+   behind the interceptor (the gateway's role, Bedrock, the model); a
+   `"decision": "deny"` line names the reason (with `meteringMode` `observe`
+   such a request is still sent on). No line with that `sub` at that time:
+   look for a `deny` line with `sub` `unknown` (the interceptor could not
+   read or verify the token) and for the warning `quota check degraded for
+   <sub>` (sent on while the table did not answer); with neither, the request
+   did not reach the interceptor.
+
+A run that ends in an error before its verdict (it cannot sign in, or its
+lanes are not lanes) also reports Failure. Unlike the other canaries' it is
+not tried again by Lambda: a second try would be a second call on every
+lane, and the next hour's run is the next reading.
+
+**The books.** Each call the gateway admits writes an estimate on the canary
+user's counter, like any request, and no usage event follows by itself: the
+filter that sends one is in the application, which the canary does not use.
+So after each reply the canary sends the usage event itself, with the reply's
+id and its own token counts, `source` `CANARY`. The debit function settles
+the estimate at that amount within seconds and writes the ledger row
+(`source` `CANARY`, the lane, the model, billing group `unassigned`): the
+ledger holds what the canary's calls cost, as the bill does, so they are no
+reconciliation drift. They count in `SettledUSD` and `SettledCalls`, and on
+the month's counter of the group `unassigned`: with three lanes, 72 calls and
+well under a cent a day. An estimate the canary does not close is refunded by
+the sweeper 15 to 20 minutes later, and adds 1 to `SweptEstimates` and its
+amount to `SweptEstimateUSD`. That is every admitted call that was not
+answered with a reply (refused or failed behind the interceptor: the
+gateway's role, Bedrock, a model the account cannot call; not answered in 30
+seconds; answered 200 with something that is not a reply), and a reply whose
+usage event could not be sent or was not settled (the debit function is
+down). It is the same refund an aborted request gets, and the sweeper's
+alarm, which is on the function's errors, does not move. A lane refused
+before admission (the authorizer's 401 or 403, the interceptor's own
+refusals) writes no estimate.
+
+The user's policy is the canary's, set again at each run: $100 a month and 60
+requests a minute. Its own traffic cannot reach either. Three lanes hourly
+are 2,232 calls in a 31-day month; at $100 each would have to cost over $0.04,
+which with one-word prompts and at most 16 output tokens is an output rate
+above $2,500 per million tokens, and the counter starts again each month. At
+list price in `us-east-1` (2026-12) the three calls with the models above
+cost about $0.00003 an hour, $0.02 a month ([costs](COSTS.md#optional-metering-module-cost)).
+
+### What each canary leaves in the books
+
+| Canary | What it writes each run | Counted as spend | What the bill holds |
+|---|---|---|---|
+| Block | Its user's policy row and counter (`used_usd` set over the limit). In ENFORCE the gateway refuses its one request before admission: no estimate, no event, no ledger row. In OBSERVE the request is admitted and forwarded (the canary reports Failure): an estimate that no event closes, which the sweeper refunds | Nothing in ENFORCE. In OBSERVE what the sweeper does with any unclosed estimate | Nothing in ENFORCE; in OBSERVE one call an hour |
+| Capture | Its user's policy row, with `synthetic` true; one usage event of 1,000 input and 100 output tokens that no model call stands behind. The debit function settles it: the idempotency row, a ledger row (`source` `CANARY`, `synthetic` true, `usd` 0, `usd_list` what the tokens would cost), and the user's counter (`req_count` and the token counts move, `used_usd` does not) | Nothing: not in `SettledUSD` or `SettledCalls`, on no group's counter, not on the ledger side of the reconciliation (reported apart, under `synthetic`); the console shows the row as "canary, not spend" | Nothing: no model is called |
+| Served | Its user's policy row; for each lane an admission estimate, a real call, and the usage event of the reply. The debit function settles the estimate and writes a ledger row (`source` `CANARY`, no `synthetic`) | All of it: `SettledUSD`, `SettledCalls`, the user's counter, the group `unassigned`, the ledger side of the reconciliation | The same calls, at the same token counts ([the served canary](#the-served-canary)) |
+
+**What marks the capture canary's event.** Not a field of the event. At
+every run, before it sends the event, the capture canary writes `synthetic`
+(a Boolean, true) on the policy row of its own user
+(`POLICY#USER#<sub>`); the block and served canaries remove it from theirs,
+so a user that changes hands does not keep it. The debit function looks for it only when an event
+says `source` `CANARY` and finds no open admission estimate of its
+subject and model, with one consistent
+read of that row, and then settles the event without dollars and logs
+`synthetic usage settled for …` with the list price in place of the two
+metrics. A read that fails fails the invocation before anything is written,
+and the event is delivered again.
+
+**Who can put events on the bus, and what the mark gives them.** The bus has
+no resource policy, so it is the principals of the account that IAM allows
+`events:PutEvents` on it: the application's task role (the filter runs in
+the application), the three canary functions, and whoever administers the
+account. `source` is theirs to write, which is why it decides nothing by
+itself: an event that says `CANARY` for a subject whose policy row holds no
+mark is counted like any other. The mark is in the metering table. The
+application's role can read items of that table and write none, so it
+cannot mark a user. What is left to it is an event that says `CANARY` for
+the capture canary's own user: that settles without dollars on that user's
+counter, and hides nothing, because the application already decides whether
+a usage event is sent at all and the spend of a request the gateway admitted
+is on the admission's estimate, not on the event. Such events show in the
+reconciler's report as more `synthetic` rows than the canary's runs (one a
+run, a run Lambda retried included); nothing alarms on that count.
+
+An event that finds an open estimate of its subject and model is spend
+whatever the row says. The mark therefore changes the settle of a marked
+subject only where no estimate is found: no request went through the gateway
+(the capture canary), or the estimate was already refunded by the sweeper or
+closed, could not be read, or is of another model. A user who holds the mark
+and also made real calls would lose the dollars of those; no user but the
+capture canary's holds it, and that user calls nothing.
+
+Writing the mark takes write access to the table's policy rows. IAM gives
+that to the debit function, the sweeper, the rollup, the three canaries, the
+pricing refresher, the admin API and the gateway's interceptor (which writes
+estimates and counters and no policy row), and to the account's
+administrators; whoever has it can write a counter or a limit directly. The
+admin API cannot set the mark: a policy saved through it replaces the row
+without it, and the canary's next run writes it again before its event. An
+event already on its way when the row is replaced or deleted is settled as
+spend, once: counted over, never under. To see who holds the mark, scan for
+policy rows with `synthetic`: the capture canary's user, and any earlier user
+of that canary whose row was left behind (delete such a row).
+
+A capture-canary row settled before this (a release older than the mark) has
+no `synthetic` and stays as it was written: counted, 1,100 tokens of
+`CANARY_MODEL` an hour on the ledger side of its day. The reconciliation
+reads a day once, two days later, so those rows end with the second day
+after the release; nothing needs to be deleted. A debit function setting
+that named canary subjects (`CANARY_SUBS`) is gone: nothing could set it.
+
 ### What the reconciliation compares
 
 `ReconciliationDriftPct` is, for day D-2, the difference between the tokens of
-the settled ledger rows and the tokens Cost Explorer reports, as a percentage
+the settled ledger rows that are not `synthetic` and the tokens Cost Explorer reports, as a percentage
 of the billed tokens and without its sign, for each model and for all of them
 (`Model` `ALL`), where at least the volume floor was billed. The
 billed side is every page of one Cost Explorer query, grouped by Region and
@@ -1092,7 +1473,9 @@ gives (thousands of tokens for a token type):
 | `other_region` | Every usage type that holds `-mantle-` under any other Region, by Region, whatever its form | The ledger does not say which Region a request was served in; see the Region item above |
 
 Neither key has a metric or an alarm. To read the report, open the
-reconciler's log group and take the last JSON line.
+reconciler's log group and take the last JSON line. The same report counts
+the day's `synthetic` ledger rows (the capture canary's, one a run) and their
+tokens under `synthetic`; they are on neither side of the comparison.
 
 The two sides are joined on the model's name. The ledger holds the id the
 request named, without its routing scope (`global.`, `us.`, …); the bill's
@@ -1143,8 +1526,10 @@ After deployment:
 5. activate and validate project cost-allocation tags if team attribution is
    required;
 6. subscribe a verified endpoint to the alert topic;
-7. verify block/capture canary metrics after their schedules run, and that
-   both `-canary-silent` alarms have returned to `OK`; and
+7. verify block/capture/served canary metrics after their schedules run, and
+   that the three `-canary-silent` alarms have returned to `OK` (a served
+   canary that reports Failure names the lane in its log:
+   [the served canary](#the-served-canary)); and
 8. test each enabled lane with non-sensitive prompts while inspecting ledger
    rows and reservations.
 
@@ -1164,7 +1549,7 @@ Also inspect:
 - pricing refresh status and coverage timestamp/error;
 - unpriced invocation/admission metrics;
 - OPEN estimate age/count;
-- block and capture canary datapoints; and
+- block, capture and served canary datapoints; and
 - reconciliation scope before interpreting drift.
 
 ### Redrive debit failures
@@ -1289,13 +1674,20 @@ The metering table holds the usage ledger, quota policies, the admin audit
 trail, and price overrides. It is retained: deleting the Metering stack, or an
 update that would replace the table, leaves the table in the account under its
 name (`open-webui-metering`, with the environment prefix when one is set), with
-its data, its stream, and point-in-time recovery still enabled. It keeps
-billing for storage until you delete it yourself. The one exception is the
-rollback of a failed first creation of the stack, which removes the still-empty
-table so that a retry starts clean.
+its data, its stream, and point-in-time recovery still enabled. Point-in-time
+recovery reaches back 35 days. It keeps billing for storage until you delete
+it yourself.
 
-A deployment whose table was created before it was retained gets the new
-deletion policy on its next deploy; the table and its data are not touched.
+The table also has deletion protection on: DynamoDB refuses to delete it
+until you turn that off on the table
+(`aws dynamodb update-table --table-name <name> --no-deletion-protection-enabled`).
+
+The rollback of a failed first creation of the stack keeps the table too,
+still empty. Delete that empty table (deletion protection off first) before
+you deploy again, or the retry stops on a table whose name exists.
+
+A deployment whose table was created before these settings gets them on its
+next deploy, as an update in place; the table and its data are not touched.
 
 Because the name is fixed, a Metering stack created later in the same account
 and Region does not adopt a retained table. Take an on-demand backup of the
@@ -1311,8 +1703,8 @@ retained table is not. Then decide what becomes of the old table:
   the template, so import the table alone and decline the rest. The sample
   neither automates nor tests this path; run drift detection on the stack
   afterwards.
-- **Start empty:** export or back up what you need, delete the table, then
-  deploy.
+- **Start empty:** export or back up what you need, turn the table's deletion
+  protection off, delete the table, then deploy.
 
 ### De-wire the module
 
@@ -1329,9 +1721,12 @@ stack does not delete the metering table (above).
 ## Known limits
 
 - Per-user USD/RPM policy only; no enforced token or group quota.
-- Next-request enforcement: for distinct bodies the counter can pass the hard
-  limit by one request's estimate; for a body repeated within the minute,
-  spend can pass it by up to the request rate times a call's cost.
+- Next-request enforcement: the counter can pass the hard limit by one
+  request's estimate. Every admitted request reserves its own, a repeated
+  body included.
+- A gateway retry of the interceptor cannot be told from a repeated request,
+  so it leaves a second estimate, carried until the sweeper closes one
+  ([how long](#what-happens-before-a-request)): refunded by default, debited in `settle` mode.
 - Input estimate uses serialized bytes rather than provider tokenization.
 - All-lane persisted usage is not guaranteed by the interceptor.
 - Direct gateway traffic normally refunds after 15 minutes.
@@ -1360,6 +1755,11 @@ stack does not delete the metering table (above).
   oldest open estimate. Usage that finds no estimate is charged all the same,
   and in `settle` mode the sweeper does not debit an estimate closed this way.
 - Missing rates settle at $0 and do not block.
+- Requests on the three lanes are asked for, and every call is priced, at
+  the standard service tier; the module does not price a call at another
+  tier. The values of `service_tier`
+  and the role's condition key were measured on two models (one per dialect),
+  not on a model that takes `ultrafast` or on reserved capacity.
 - Group rollup can double-add when a counter write is applied but answered
   with an error, or when an invocation ends without an answer (a timeout); a
   batch whose write fails part-way is retried from its first failed record.

@@ -101,7 +101,8 @@ the hot read to a single `GetItem`/`BatchGetItem` per model.
 
 Direction keys: `input`, `output`, `cache_read`, `cache_write_5m`,
 `cache_write_1h`, `cache_write_30m`, `training`. Context keys: `default`, `long`.
-Tier keys: `standard`, `batch`, `flex`, `priority`, `latency_optimized`.
+Tier keys: `standard`, `batch`, `flex`, `priority`, `latency_optimized`,
+`ultrafast`.
 Routing keys: `in_region`, `global` (plus `geo` if AWS ever publishes one —
 Req 7.5 needs no schema change because routing is just another map key).
 
@@ -187,6 +188,11 @@ Precedence — first hit wins:
    `^[a-z0-9]+\.[a-z0-9][a-z0-9.\-]*$`.
 3. **Control-plane name** — normalized `modelName` from
    `bedrock:ListFoundationModels` matched to the normalized Price List name.
+   A Price List name with no entry under any model's name is compared once
+   more with `providerName` and `modelName` together (a marketplace product
+   is listed as "OpenAI GPT-6 Astra"; the control plane keeps "GPT-6 Astra"
+   and the provider "OpenAI" apart). The plain name's answer, ambiguous or
+   not, is never replaced by the qualified one.
 
 Normalization for step 3 lowercases, keeps parenthesised content as ordinary
 tokens (the control plane parenthesises versions — "Pixtral Large (25.02)" —

@@ -16,10 +16,10 @@ the corresponding stack files under [`lib/`](lib/).
 
 | Stack | Primary resources | Dependency |
 |---|---|---|
-| `OpenWebUI-Network` | VPC, two-AZ public/private subnets, NAT gateways, endpoints, security groups | — |
+| `OpenWebUI-Network` | VPC, two-AZ public/private subnets, NAT gateways (`natGateways`), the Amazon S3 gateway endpoint and four interface endpoints, security groups | — |
 | `OpenWebUI-Data` | Aurora PostgreSQL Serverless v2/pgvector, ElastiCache Redis, S3 uploads | Network |
 | `OpenWebUI-Auth` | Cognito user pool, app client and its secret in Secrets Manager, Managed Login, role groups | — |
-| `OpenWebUI-Gateway` | AgentCore gateway, interceptor, target custom resource, optional capability refresher | Auth |
+| `OpenWebUI-Gateway` | AgentCore gateway, interceptor, inference target, optional capability refresher | Auth |
 | `OpenWebUI-Metering` | Optional table, settlement/recovery/pricing/assurance, admin API, console | Gateway |
 | `OpenWebUI-Compute` | Fargate, internal ALB, CloudFront VPC origin, application secrets and runtime assets | Data, Auth, Gateway, Metering when enabled; consumes Network resources |
 
@@ -40,7 +40,9 @@ cp .env.example .env
 
 See the [deployment guide](../docs/AWS_DEPLOYMENT_GUIDE.md). Do not present
 `npx cdk deploy --all` as an equivalent quick start: it needs the image
-digest, the address and the vendored dependencies first.
+digest and the address first, and with the model refresher on its vendored
+dependencies (`scripts/vendor-gateway-packages.sh --refresher`, from the
+repository root; that synthesis refuses without them).
 
 ## Configuration precedence
 
@@ -66,18 +68,31 @@ for another.
 | `appHost` | none | The application's host when there is no `domainName`: the distribution's name, in lower case. The app client's callback is built from it. Without it or a domain, synthesis refuses. Consumer flag: `--app-host`; the script finds and keeps it. `devUrl` is its earlier name and is still read. |
 | `appHostPending` | unset | `true`, as CDK context and never from `deploy.config.json`, for the first deploy of a new deployment without a domain: the app client gets a placeholder callback and the Auth stack warns. Deploy again with `appHost`. |
 | `deployConfig` | `infra/deploy.config.json` | Path of the config file. A path that does not exist is an empty config; the tests use that so a developer's own file is not read. |
-| `appEnv` | `{}` | Operator settings for the task, as a JSON object. Only the names under `operatorSettings` in [`config/app-settings.json`](../config/app-settings.json), string values, no URL with credentials; anything else is refused. The consumer script fills it from `.env`. |
+| `appEnv` | `{}`, plus `operatorDefaults` | Operator settings for the task, as a JSON object. Only the names under `operatorSettings` in [`config/app-settings.json`](../config/app-settings.json), string values, no URL with credentials; anything else is refused. The consumer script fills it from `.env`. A name under `operatorDefaults` in that file that `appEnv` leaves out or empty gets its value there (`DEFAULT_USER_ROLE=pending`). |
 | `metering` | `off` | `on` creates Metering and switches Gateway/Compute integration. Consumer flag: `--metering`. |
 | `meteringMode` | `enforce` | `observe` logs healthy deny decisions but still writes admission state. Consumer flag: `--metering-mode`. |
 | `meteringGsiPhase` | unset | One-time staged GSI rollout for older metering tables. Consumer flag: `--metering-gsi-phase 1`. |
+| `servedCanaryLanes` | `{"chat/completions":"qwen.qwen3-32b","responses":"openai.gpt-oss-20b"}` | With metering, the lanes the served canary calls once an hour and the model it asks on each (`lib/served-canary-settings.ts`), a JSON object of lane (`chat/completions`, `responses`, `messages`) to model id. Another lane, or a model that is not a model id, is refused; a model the account cannot call makes the canary report Failure every hour ([`docs/METERING.md`](../docs/METERING.md#the-served-canary)). Context or `deploy.config.json` (`devServedCanaryLanes`/`prodServedCanaryLanes` for a named environment); no shell flag. |
 | `selfSignUp` | `off` | `on` lets people register their own Cognito account; otherwise an administrator creates each one. Consumer flag: `--self-signup`. |
+| `gatewayGroupCheck` | `on` | The gateway's authorizer carries one claim rule (`lib/gateway-settings.ts`): a token whose `cognito:groups` holds none of `OAUTH_ALLOWED_ROLES` ([`config/app-settings.json`](../config/app-settings.json)), or with metering the canaries' group `metering-canary`, is refused with 403 `insufficient_scope`. `off` leaves the authorizer with the issuer and the app clients alone, and the group line with the application. With `on`, a group name outside `^[A-Za-z0-9_.:/-]+$` or an `appEnv.DEFAULT_USER_ROLE` of `user` or `admin` stops synthesis. Any value but `on` or `off` is refused. Context or `deploy.config.json` (`devGatewayGroupCheck`/`prodGatewayGroupCheck` for a named environment). Consumer flag: `--no-gateway-group-check`, or `GATEWAY_GROUP_CHECK=off` in `.env`; a run that names neither leaves the config file's value. |
 | `appClientIdentityProviders` | unset | A JSON list of the identity providers of the application's app client (`lib/app-client-settings.ts`), such as `["COGNITO","MyProvider"]`: `COGNITO` is the pool's own directory, any other name a provider that already exists in the pool. The client names exactly the list. Unset, it names `COGNITO` alone. The sample creates no provider; one that is not in the pool fails the Auth stack's update, so on a new deployment the setting comes after the first deploy. Anything but a list of distinct names without white space is refused (an empty list too). Context or `deploy.config.json` (`devAppClientIdentityProviders`/`prodAppClientIdentityProviders` for a named environment); no shell flag. |
+| `passwordMinLength` | `8` | The least length of a password in the pool's own directory, `8` to `99` (`lib/auth-settings.ts`); with `metering=on`, to `24`, the length of the canaries' password. Anything else is refused. Unset, the pool's template is what it was. Context or `deploy.config.json` (`devPasswordMinLength`/`prodPasswordMinLength` for a named environment); no shell flag. |
+| `mfa` | `optional` | `required` makes an authenticator app (TOTP) a condition of sign-in for the pool's own directory: a person without one sets it up at the next sign-in through Managed Login. Refused with `metering=on`, whose canaries sign in with a password alone. Any value but `optional` or `required` is refused. Context or `deploy.config.json` (`devMfa`/`prodMfa` for a named environment); no shell flag. |
+| `adminApiRateLimit` | `50` | With `metering=on`: the requests a second the admin API takes on each of its two stages (`$default` and the console's `api`), set as the stage's default for its routes, `1` to `10000` (`lib/admin-api-settings.ts`). Above it the API answers 429. Context or `deploy.config.json` (`devAdminApiRateLimit`/`prodAdminApiRateLimit` for a named environment); no shell flag. |
+| `adminApiBurstLimit` | `100` | With `metering=on`: the burst of requests the admin API takes above the rate, `1` to `10000` and not under `adminApiRateLimit`. Given like `adminApiRateLimit`. |
 | `enableModelRefresh` | `false` | Adds scheduled probe, collapse guard, target refresh, and SNS diff. Consumer `.env`: `ENABLE_MODEL_REFRESH=true`. |
 | `modelRefreshRateHours` | `24` | Refresher cadence when enabled. |
 | `auroraBackupRetentionDays` | `7` | Days Aurora keeps its automated backups, `1` to `35` (`lib/data-settings.ts`). Context or `deploy.config.json` (`devAuroraBackupRetentionDays`/`prodAuroraBackupRetentionDays` for a named environment); no shell flag. |
-| `redisSnapshotRetentionDays` | `1` | Days ElastiCache keeps each daily snapshot of the Redis node, `0` (none) to `35`. Context or `deploy.config.json`, as above; no shell flag. |
+| `redisSnapshotRetentionDays` | `0` | Days ElastiCache keeps each daily snapshot of the Redis node, `0` (none) to `35`. `0` by default: a default has to pass on the update of a deployment that exists, and ElastiCache refuses to turn snapshots on in an existing replication group without the node (next row). Context or `deploy.config.json`, as above; no shell flag. |
+| `redisSnapshotNode` | unset | The id of the Redis node the snapshot is taken from (the replication group's id and `-001`), written as `SnapshottingClusterId` only when given. For an existing replication group that takes no snapshot yet; a new one takes the days alone. Anything but a node id, or a node while the days are `0`, is refused. Context or `deploy.config.json` (`devRedisSnapshotNode`/`prodRedisSnapshotNode` for a named environment); no shell flag. |
 | `redisFailover` | `off` | `on` makes the Redis replication group two nodes in two Availability Zones with automatic failover; it doubles the cache's price. Any value but `on` or `off` is refused. Context or `deploy.config.json`, as above; no shell flag. |
+| `redisAccessControl` | `off` | Redis access control by a user group on the replication group (`lib/data-settings.ts`): `off`, `attached`, `optional` or `required`, taken one value at a time in a deployment that serves, because each step changes one stack. `attached` adds the group with ElastiCache's open `default` user and the application's user (Data); `optional` makes the tasks sign in, with `REDIS_PASSWORD` as a task secret and both Redis URLs composed by the container's command (Compute); `required` replaces the open `default` with a closed one (Data). Only `required` protects anything. Context or `deploy.config.json` (`devRedisAccessControl`/`prodRedisAccessControl` for a named environment); no shell flag. See [Redis access control](../docs/AWS_DEPLOYMENT_GUIDE.md#redis-access-control). |
+| `redisPasswordSerial` | `1` | Which generated password the application's Redis user has, `1` to `9999`; the secret is `open-webui/<environment->redis-password-<serial>`. At a serial above `1` the user takes the password before and this one, and the Data stack exports both secrets, so the tasks that run stay signed in while the Compute stack moves to the new one. Raise by one. Refused while `redisAccessControl` is `off`. Context or `deploy.config.json`, as above; no shell flag. |
+| `natGateways` | `2` | The number of NAT gateways, `1` or `2` (`lib/network-settings.ts`): one for each Availability Zone, or one in the first zone that both private subnets route to. `1` halves the gateways' hourly charge and leaves both zones without a way out when the first fails. Anything else is refused, `0` included. Context or `deploy.config.json` (`devNatGateways`/`prodNatGateways` for a named environment); no shell flag. |
+| `terminationProtection` | `off` | `on` turns on CloudFormation's termination protection for every stack of the deployment (`lib/stack-settings.ts`); `cdk deploy` makes each stack it deploys match, with no resource changed. Any value but `on` or `off` is refused. Context or `deploy.config.json` (`devTerminationProtection`/`prodTerminationProtection` for a named environment); no shell flag. |
 | `alarmNotification` | unset | An e-mail address, or the ARN of a standard SNS topic in the deployment's Region, that every alarm of every stack notifies (`lib/alarm-notification.ts`); the alarm that gates ECS deployments is left out. An address makes one topic in Data with the address subscribed; an ARN makes nothing. Unset, the base alarms have no action. Anything else is refused. Context or `deploy.config.json` (`devAlarmNotification`/`prodAlarmNotification` for a named environment); no shell flag. |
+| `serviceStopped` | `off` | `on` deploys the service with no task: desired count 0, and the scaling minimum 0 where the service scales (`lib/service-settings.ts`). CloudFormation sets the count first and the minimum after the service has settled; until then the count is below the minimum, where [Amazon ECS](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/service-auto-scaling.html) says that if "an alarm initiates a scale-out activity, Service Auto Scaling scales the desired count up to the minimum capacity value" and that "a scale-in activity does not adjust the desired count". So a busy service can start a task again in those minutes: read the count after the deploy (`docs/UPGRADE_RUNBOOK.md`, step 3). For one run only: a deploy that does not say it starts the service again, and the key is refused in `deploy.config.json`. The first step of a release that forbids mixed versions (`docs/UPGRADE_RUNBOOK.md`). Any value but `on` or `off` is refused. The one key is the stop in every environment: `devServiceStopped` and `prodServiceStopped` are refused. Consumer flag: `--stopped`. |
+| `healthCheckGraceSeconds` | `180` | Seconds a new task has before the load balancer's health checks count against it, `180` to `3600` (`lib/service-settings.ts`). Raise it for an upgrade whose database migration is long (`docs/UPGRADE_RUNBOOK.md`). The alarm that gates ECS deployments waits the larger of 15 minutes and the grace in whole minutes plus 5, so `180` to `600` leave it at 15. Context or `deploy.config.json` (`devHealthCheckGraceSeconds`/`prodHealthCheckGraceSeconds` for a named environment); no shell flag. |
 | `waf` | `off` | `on` creates an AWS WAF web ACL in Compute and puts it on the application's distribution (`lib/app-edge.ts`); a monthly charge. Only where Compute is in `us-east-1`, where CloudFront web ACLs live; elsewhere synthesis refuses and names `webAclArn`. Any value but `on` or `off` is refused. Consumer flag: `--waf`. |
 | `webAclArn` | unset | An existing CloudFront web ACL (`arn:aws:wafv2:us-east-1:<account>:global/webacl/<name>/<id>`) for the application's distribution, instead of `waf=on`. Context or `deploy.config.json` (`devWebAclArn`/`prodWebAclArn` for a named environment); no shell flag. |
 | `edgeViewerRequestArn` | unset | A Lambda@Edge function version of your own (`arn:aws:lambda:us-east-1:<account>:function:<name>:<version number>`) that the application's distribution runs on every viewer request of its default behavior (`lib/app-edge.ts`). The sample creates no function, role or permission for it. `$LATEST`, an alias, another Region, an empty value or anything else is refused: CloudFront takes a numbered version in `us-east-1` only, and an empty value must not take a function off. Context or `deploy.config.json` (`devEdgeViewerRequestArn`/`prodEdgeViewerRequestArn` for a named environment); no shell flag. |
@@ -117,12 +132,19 @@ Provenance differs for a custom registry. See the
   task storage.
 - Redis TLS and the Redis WebSocket manager share Socket.IO state across tasks.
 - Cognito group claims drive Open WebUI role/group synchronization.
-- The gateway validates the user's JWT; its execution role invokes Mantle.
+- The gateway validates the user's JWT and, with `gatewayGroupCheck` on,
+  refuses a token whose `cognito:groups` holds none of `OAUTH_ALLOWED_ROLES`
+  (with metering, also the canaries' group `metering-canary`); its execution
+  role invokes Mantle.
 - Every app client the gateway trusts is one only the deployment can sign in
   through: the application client needs its secret, and the metering canary
   client offers only `ADMIN_USER_PASSWORD_AUTH` (an IAM-authorized call) with
   Managed Login off. `test/sign-in-surface.test.ts` holds this on the
   synthesized templates.
+- The three canary functions' roles hold `cognito-idp:AdminAddUserToGroup` on
+  the pool, to put their own user in `metering-canary` at each run. Cognito
+  has no narrower resource: the roles can put any user of the pool in any
+  group.
 - Metering wiring is conditional. With `metering=off`, no Metering stack or
   metering runtime assets/environment are synthesized.
 
@@ -135,9 +157,13 @@ npm ci
 npm run build
 npx tsc --noEmit
 npm test
+../scripts/vendor-gateway-packages.sh --refresher   # only for -c enableModelRefresh=true
 npm run synth:offline
 ```
 
+With the model refresher on, the Gateway stack refuses to synthesize until
+that command has installed the refresher's packages (Python 3 with pip, no
+credentials); the tests stand in a placeholder where it has never run.
 `synth:offline` needs no credentials and makes no AWS call: it pins a
 placeholder account, `us-east-1`, and that region's CloudFront origin-facing
 prefix list id, with lookups off, and `cdk.json` answers the availability-zone
@@ -160,6 +186,7 @@ python3 -m venv .venv
 node scripts/docs-integrity.mjs
 node scripts/docs-check.mjs
 bash -n deploy.sh
+bash -n scripts/vendor-gateway-packages.sh
 ```
 
 ## Related source

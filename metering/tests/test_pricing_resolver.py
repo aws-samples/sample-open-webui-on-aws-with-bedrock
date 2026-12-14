@@ -157,6 +157,77 @@ def test_name_index_joins_and_refuses_ambiguity():
     assert identity.normalize_name("Claude Sonnet 4") != identity.normalize_name("Claude Sonnet 5")
 
 
+def test_provider_qualified_name_binds_a_marketplace_product():
+    cp = [("openai.gpt-6-astra", "GPT-6 Astra", "OpenAI"),
+          ("openai.gpt-5.4", "GPT 5.4", "OpenAI"),
+          ("zai.glm-5", "GLM 5", "Z.AI")]
+    names = identity.build_name_index((m, n) for m, n, _ in cp)
+    qualified = identity.build_provider_name_index(cp)
+    # the Price List name of a marketplace product carries the provider
+    assert identity.match_name("OpenAI GPT-6 Astra", names, qualified) == (
+        "openai.gpt-6-astra", ("openai.gpt-6-astra",))
+    assert identity.match_name("OpenAI GPT-5.4", names, qualified)[0] == "openai.gpt-5.4"
+    # the plain name still binds, and without the second index nothing new does
+    assert identity.match_name("GPT-6 Astra", names, qualified)[0] == "openai.gpt-6-astra"
+    assert identity.match_name("OpenAI GPT-6 Astra", names) is None
+    # whole strings only: another provider, a longer name and a prefix do not bind
+    for name in ("Azure GPT-6 Astra", "OpenAI Daybreak Blue: GPT-6 Astra",
+                 "OpenAI GPT-6", "OpenAI"):
+        assert identity.match_name(name, names, qualified) is None, name
+
+
+def test_provider_qualified_name_never_replaces_the_plain_names_answer():
+    # "Acme Pro" is one model's own name and another's provider + name: the
+    # plain name's answer stands
+    cp = [("acme.pro-max", "Acme Pro", "Other"), ("acme.pro", "Pro", "Acme")]
+    names = identity.build_name_index((m, n) for m, n, _ in cp)
+    qualified = identity.build_provider_name_index(cp)
+    assert identity.match_name("Acme Pro", names, qualified)[0] == "acme.pro-max"
+    # an ambiguous plain name stays ambiguous: no second look
+    cp = [("a.one-x", "Twin", "A"), ("a.two-y", "Twin", "A"), ("b.z", "in", "Tw")]
+    names = identity.build_name_index((m, n) for m, n, _ in cp)
+    qualified = identity.build_provider_name_index(cp)
+    assert identity.match_name("Twin", names, qualified)[0] is None
+    # two models of one provider and one name are ambiguous in the second index too
+    cp = [("a.one-x", "Twin", "A"), ("a.two-y", "Twin", "A")]
+    hit = identity.match_name("A Twin", identity.build_name_index([]),
+                              identity.build_provider_name_index(cp))
+    assert hit == (None, ("a.one-x", "a.two-y"))
+    # a model with no provider is not indexed under its bare name again
+    assert identity.build_provider_name_index([("a.m", "Solo", "")]) == {}
+    # nor one with no name under its provider alone
+    assert identity.build_provider_name_index([("a.m", "", "Acme")]) == {}
+
+
+def test_diagnosis_script_joins_names_as_the_refresher_does():
+    import importlib.util
+    from pathlib import Path
+    from decimal import Decimal
+    from pricing import offers
+
+    path = Path(__file__).resolve().parents[2] / "scripts" / "diagnose-model-pricing.py"
+    spec = importlib.util.spec_from_file_location("diagnose_model_pricing", path)
+    diag = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(diag)
+
+    def rate(name, usd):
+        return offers.ParsedRate(
+            identity_kind="name", identity=name, display_name=name, provider="",
+            direction="input", tier="standard", routing="in_region", context="default",
+            usd_per_1m=Decimal(usd), effective_date="2026-12-01", usagetype="U")
+
+    cp = [("openai.gpt-6-astra", "GPT-6 Astra", "OpenAI"),
+          ("a.one-x", "Twin", "A"), ("a.two-y", "Twin", "A")]
+    parsed = {"AmazonBedrockFoundationModels": [
+        rate("OpenAI GPT-6 Astra", "11"), rate("A Twin", "3"), rate("Azure GPT-6 Astra", "9")]}
+    resolved, unmatched = diag.build_join(parsed, cp, {})
+    assert set(resolved) == {"openai.gpt-6-astra"}
+    assert resolved["openai.gpt-6-astra"]["via"] == "control-plane-name"
+    assert resolved["openai.gpt-6-astra"]["grid"]["in_region"]["standard"]["default"] == {"input": 11.0}
+    # ambiguous under provider + name, and no model at all: both stay unmatched
+    assert set(unmatched) == {"A Twin", "Azure GPT-6 Astra"}
+
+
 def test_normalize_name_strips_noise_not_ids():
     assert identity.normalize_name("Qwen3 32B (dense)") == identity.normalize_name("Qwen3-32B")
     assert identity.normalize_name("Gemma 3 12B IT") == identity.normalize_name("Gemma-3-12B-IT")

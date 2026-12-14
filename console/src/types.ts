@@ -104,6 +104,10 @@ export interface LedgerCall {
   usd?: number;
   usd_estimate?: number;
   unpriced?: boolean;
+  /** The capture canary's event: settled with no model call behind it; usd is 0. */
+  synthetic?: boolean;
+  /** What a synthetic row's tokens would cost at list price (never summed). */
+  usd_list?: number;
   state?: string;
   source?: string;
   billing_group?: string;

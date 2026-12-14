@@ -11,9 +11,11 @@ import * as cr from 'aws-cdk-lib/custom-resources';
 import * as scheduler from 'aws-cdk-lib/aws-scheduler';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import { Construct } from 'constructs';
+import { TemporaryDirectoryCode } from './temporary-asset';
+import { vendoredPackagesDir } from './vendored-packages';
+import { METERING_CANARY_GROUP } from './gateway-settings';
 
 export interface GatewayStackProps extends cdk.StackProps {
   userPool: cognito.UserPool;
@@ -29,7 +31,16 @@ export interface GatewayStackProps extends cdk.StackProps {
    * (the default) ⇒ the base capability-filter interceptor, untouched.
    */
   metering?: boolean;
+  /**
+   * The gateway's group check (lib/gateway-settings.ts): the groups of which a
+   * token's `cognito:groups` must hold one. Absent ⇒ no claim rule: the
+   * authorizer checks the issuer and the app client alone.
+   */
+  permittedGroups?: string[];
 }
+
+/** The inference target's name: the prefix of the model ids the gateway lists. */
+const INFERENCE_TARGET_NAME = 'bedrock';
 
 /**
  * AgentCore Gateway that fronts Amazon Bedrock's OpenAI-compatible endpoint
@@ -38,15 +49,21 @@ export interface GatewayStackProps extends cdk.StackProps {
  *  - Inbound auth: CUSTOM_JWT trusting this deployment's Cognito user pool, so
  *    every model call carries the *logged-in user's own* OAuth token (Open WebUI
  *    connections use auth_type "system_oauth"). Per-user identity, ready for
- *    Cedar policies and per-user throttling on model traffic.
+ *    Cedar policies and per-user throttling on model traffic. With the group
+ *    check (`permittedGroups`) the authorizer also refuses a token whose
+ *    `cognito:groups` holds none of the application's groups (403
+ *    `insufficient_scope`).
  *  - Outbound auth: the gateway's execution role (GATEWAY_IAM_ROLE) signs
  *    requests to bedrock-mantle. No API keys.
  *  - A REQUEST interceptor Lambda narrows each native /v1/models listing to
  *    the probed capability snapshot (config/model-capabilities.json). The
  *    snapshot reduces API-lane mismatches but is not a permanent availability
  *    guarantee.
- *  - The bedrock-mantle inference *target* is created via a custom resource
- *    (no native CFN type for inference targets yet).
+ *  - The bedrock-mantle inference *target* is CloudFormation's own type
+ *    (AWS::BedrockAgentCore::GatewayTarget): the deployment's credentials
+ *    create and delete it, and no function of this stack does. With
+ *    enableModelRefresh on, the refresher updates it (UpdateGatewayTarget);
+ *    no other function holds a *GatewayTarget action.
  */
 export class GatewayStack extends cdk.Stack {
   public readonly gatewayUrl: string;
@@ -62,6 +79,16 @@ export class GatewayStack extends cdk.Stack {
 
     const envPrefix = props.environmentPrefix ? `${props.environmentPrefix}-` : '';
     const mantleRegion = props.mantleRegion ?? cdk.Aws.REGION;
+    // bedrock-mantle is its own IAM service prefix. The Service Authorization
+    // Reference lists its actions ("Actions, resources, and condition keys
+    // for Amazon Bedrock Powered by AWS Mantle", read 2026-12-11), and every
+    // one a role of this stack calls takes the `project` resource type: the
+    // model list and inference are authorized on the project a request runs
+    // in (`project/default` when it names none), a listing of projects on
+    // `project/*`. So each role below is allowed the actions it calls, on
+    // the account's projects in the Region it calls, and no more.
+    const mantleProjects = (region: string) =>
+      `arn:${cdk.Aws.PARTITION}:bedrock-mantle:${region}:${cdk.Aws.ACCOUNT_ID}:project/*`;
     const discoveryUrl =
       `https://cognito-idp.${cdk.Aws.REGION}.amazonaws.com/${props.userPool.userPoolId}/.well-known/openid-configuration`;
 
@@ -117,6 +144,19 @@ export class GatewayStack extends cdk.Stack {
         accessTokenValidity: cdk.Duration.minutes(60),
       });
 
+      // The canaries' group: what their users pass the gateway's group check
+      // through. A group of its own, in the check's list only: not a role of
+      // the application (OAUTH_ALLOWED_ROLES) and not a cost-center group
+      // (config/metering-groups.json), so it gives no access to the
+      // application and no quota. Made with the canary client whether the
+      // check is on or not: the canaries put their users in it at every run
+      // (metering/canary/index.py), so turning the check on finds them there.
+      new cognito.CfnUserPoolGroup(this, 'MeteringCanaryGroup', {
+        userPoolId: props.userPool.userPoolId,
+        groupName: METERING_CANARY_GROUP,
+        description: 'Metering canary users: passes the gateway\'s group check, gives no role in the application.',
+      });
+
       // Bedrock (mantle) Projects per cost-center group — the attribution
       // spine (design M2). Provisioned HERE (not in the metering stack) so the
       // group→project map resolves into the interceptor's env at deploy time:
@@ -133,15 +173,28 @@ export class GatewayStack extends cdk.Stack {
         memorySize: 256,
         logRetention: logs.RetentionDays.ONE_MONTH,
       });
-      // bedrock-mantle is its own IAM service prefix and the projects API's
-      // action vocabulary is not yet documented — scoped Project* names were
-      // rejected (401 access_denied) in deploy-verify, so match the gateway
-      // execution role's precedent (bedrock-mantle:*).
+      // What the provisioner calls: it lists the projects (the listing
+      // returns each project's tags, so ListTagsForResource is evaluated
+      // with ListProjects), creates one with tags (TagResource is evaluated
+      // with CreateProject; the API has no tagging endpoint of its own) and
+      // archives it when the resource is deleted. Leaving out either tag
+      // action refuses the call it goes with (403 access_denied).
       projectsFn.addToRolePolicy(new iam.PolicyStatement({
-        actions: ['bedrock-mantle:*'],
-        resources: ['*'],
+        actions: [
+          'bedrock-mantle:ListProjects',
+          'bedrock-mantle:ListTagsForResource',
+          'bedrock-mantle:CreateProject',
+          'bedrock-mantle:TagResource',
+          'bedrock-mantle:ArchiveProject',
+        ],
+        resources: [mantleProjects(mantleRegion)],
       }));
-      const projectsProvider = new cr.Provider(this, 'ProjectsProvider', { onEventHandler: projectsFn });
+      const projectsProvider = new cr.Provider(this, 'ProjectsProvider', {
+        onEventHandler: projectsFn,
+        // The provider's own function has a log group as well, which
+        // expires events like every other function's.
+        logRetention: logs.RetentionDays.ONE_MONTH,
+      });
       const projects = new cdk.CustomResource(this, 'MeteringProjects', {
         serviceToken: projectsProvider.serviceToken,
         properties: {
@@ -153,26 +206,29 @@ export class GatewayStack extends cdk.Stack {
       });
 
       const v2Dir = path.join(__dirname, '..', '..', 'gateway', 'metering-interceptor');
-      const stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'metering-interceptor-'));
-      // Bundle the big JSON config beside the handler (4 KB env ceiling) and
-      // the shared pricing package (metering/pricing) — the admission estimate
-      // resolves rates from the DynamoDB catalog through the same resolver as
-      // the settle path; no bundled price snapshot (single-source design D6).
-      fs.copyFileSync(path.join(v2Dir, 'index.py'), path.join(stagingDir, 'index.py'));
-      fs.copyFileSync(capsPath, path.join(stagingDir, 'model-capabilities.json'));
-      // The one rule that says which capability list is served (the packaged
-      // file above, or the model refresher's row of the metering table).
-      fs.copyFileSync(servedCapsPath, path.join(stagingDir, 'served_caps.py'));
       const pricingSrcDir = path.join(__dirname, '..', '..', 'metering', 'pricing');
-      fs.mkdirSync(path.join(stagingDir, 'pricing'));
-      for (const f of fs.readdirSync(pricingSrcDir).filter((n) => n.endsWith('.py'))) {
-        fs.copyFileSync(path.join(pricingSrcDir, f), path.join(stagingDir, 'pricing', f));
-      }
+      // The package is put together in a directory that is gone once CDK has
+      // copied it into the output directory (lib/temporary-asset.ts).
+      const interceptorCode = new TemporaryDirectoryCode('metering-interceptor-', (stagingDir) => {
+        // Bundle the big JSON config beside the handler (4 KB env ceiling) and
+        // the shared pricing package (metering/pricing) — the admission estimate
+        // resolves rates from the DynamoDB catalog through the same resolver as
+        // the settle path; no bundled price snapshot (single-source design D6).
+        fs.copyFileSync(path.join(v2Dir, 'index.py'), path.join(stagingDir, 'index.py'));
+        fs.copyFileSync(capsPath, path.join(stagingDir, 'model-capabilities.json'));
+        // The one rule that says which capability list is served (the packaged
+        // file above, or the model refresher's row of the metering table).
+        fs.copyFileSync(servedCapsPath, path.join(stagingDir, 'served_caps.py'));
+        fs.mkdirSync(path.join(stagingDir, 'pricing'));
+        for (const f of fs.readdirSync(pricingSrcDir).filter((n) => n.endsWith('.py'))) {
+          fs.copyFileSync(path.join(pricingSrcDir, f), path.join(stagingDir, 'pricing', f));
+        }
+      });
       interceptor = new lambda.Function(this, 'MeteringInterceptor', {
         functionName: `${envPrefix}open-webui-gw-metering-interceptor`,
         runtime: lambda.Runtime.PYTHON_3_12,
         handler: 'index.lambda_handler',
-        code: lambda.Code.fromAsset(stagingDir),
+        code: interceptorCode,
         timeout: cdk.Duration.seconds(10),
         memorySize: 256,
         environment: {
@@ -210,7 +266,7 @@ export class GatewayStack extends cdk.Stack {
       interceptor.addToRolePolicy(new iam.PolicyStatement({
         actions: ['dynamodb:GetItem', 'dynamodb:BatchGetItem', 'dynamodb:PutItem', 'dynamodb:UpdateItem'],
         resources: [
-          `arn:aws:dynamodb:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:table/${envPrefix}open-webui-metering`,
+          `arn:${cdk.Aws.PARTITION}:dynamodb:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:table/${envPrefix}open-webui-metering`,
         ],
       }));
       interceptor.addToRolePolicy(new iam.PolicyStatement({
@@ -271,12 +327,37 @@ export class GatewayStack extends cdk.Stack {
         conditions: { StringEquals: { 'aws:SourceAccount': cdk.Aws.ACCOUNT_ID } },
       }),
     });
-    // bedrock-mantle is its own IAM service prefix (CallWithBearerToken etc.);
-    // plain bedrock:* is NOT sufficient for the OpenAI-compatible endpoint.
+    // The target's connector calls bedrock-mantle as this role, in the
+    // gateway's own Region; plain bedrock:* actions do not authorize those
+    // calls. It makes two: the model list (ListModels: when the target takes
+    // its list of models, and for a GET of /models the interceptor passes on)
+    // and inference on every lane (CreateInference). With the metering module
+    // on a request runs in its group's project, so the grant is on the
+    // account's projects and not on `project/default` alone.
     gatewayRole.addToPolicy(new iam.PolicyStatement({
-      actions: ['bedrock-mantle:*'],
-      resources: ['*'],
+      actions: ['bedrock-mantle:ListModels', 'bedrock-mantle:CreateInference'],
+      resources: [mantleProjects(cdk.Aws.REGION)],
     }));
+    if (props.metering) {
+      // Metering counts a call at the model's standard rate, so with the
+      // module on the role itself asks for no other service tier: inference
+      // that names one (the condition key is present and is not `default`)
+      // is denied. The interceptor already forwards every request asking for
+      // standard (_hold_tier); this holds the same rule for a request that
+      // reaches the model endpoint without that rewrite. A request that names
+      // no tier, or `default`, is not matched. Written as "not default" and
+      // not as a list of tiers, so that a tier named later is denied too.
+      gatewayRole.addToPolicy(new iam.PolicyStatement({
+        sid: 'StandardServiceTierOnly',
+        effect: iam.Effect.DENY,
+        actions: ['bedrock-mantle:CreateInference'],
+        resources: ['*'],
+        conditions: {
+          StringNotEquals: { 'bedrock-mantle:ServiceTier': 'default' },
+          Null: { 'bedrock-mantle:ServiceTier': 'false' },
+        },
+      }));
+    }
     if (this.meteringInterceptorAlias) {
       this.meteringInterceptorAlias.grantInvoke(gatewayRole);
     } else {
@@ -297,6 +378,19 @@ export class GatewayStack extends cdk.Stack {
             AllowedClients: this.canaryClient
               ? [props.userPoolClient.userPoolClientId, this.canaryClient.userPoolClientId]
               : [props.userPoolClient.userPoolClientId],
+            // The group check: one claim rule, in the shape the service was
+            // measured to take and to enforce. A token whose cognito:groups
+            // holds none of the list is refused with 403 insufficient_scope.
+            ...(props.permittedGroups ? {
+              CustomClaims: [{
+                InboundTokenClaimName: 'cognito:groups',
+                InboundTokenClaimValueType: 'STRING_ARRAY',
+                AuthorizingClaimMatchValue: {
+                  ClaimMatchOperator: 'CONTAINS_ANY',
+                  ClaimMatchValue: { MatchValueStringList: props.permittedGroups },
+                },
+              }],
+            } : {}),
           },
         },
         InterceptorConfigurations: [
@@ -311,44 +405,29 @@ export class GatewayStack extends cdk.Stack {
     this.gatewayId = gateway.getAtt('GatewayIdentifier').toString();
     this.gatewayUrl = gateway.getAtt('GatewayUrl').toString();
 
-    // ── Inference target (bedrock-mantle connector) via custom resource ────
-    const provisioner = new lambda.Function(this, 'TargetProvisioner', {
-      runtime: lambda.Runtime.PYTHON_3_12,
-      handler: 'index.handler',
-      code: lambda.Code.fromAsset(path.join(__dirname, '..', '..', 'gateway', 'provisioner')),
-      timeout: cdk.Duration.minutes(6),
-      memorySize: 256,
-      logRetention: logs.RetentionDays.ONE_MONTH,
-    });
-    provisioner.addToRolePolicy(new iam.PolicyStatement({
-      actions: [
-        'bedrock-agentcore:CreateGatewayTarget',
-        'bedrock-agentcore:DeleteGatewayTarget',
-        'bedrock-agentcore:GetGatewayTarget',
-        'bedrock-agentcore:ListGatewayTargets',
-      ],
-      // Scoped to THIS gateway (create/list authorize against the gateway
-      // resource; get/delete against its targets) — a wildcard here would let
-      // the provisioner mutate targets on any gateway in the account
-      // (security scan 2026-08-21, IAM and Authorization).
-      resources: [
-        `arn:${cdk.Aws.PARTITION}:bedrock-agentcore:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:gateway/${this.gatewayId}`,
-        `arn:${cdk.Aws.PARTITION}:bedrock-agentcore:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:gateway/${this.gatewayId}/target/*`,
-      ],
-    }));
-
-    const targetProvider = new cr.Provider(this, 'TargetProvider', {
-      onEventHandler: provisioner,
-    });
-    const target = new cdk.CustomResource(this, 'MantleTarget', {
-      serviceToken: targetProvider.serviceToken,
+    // ── Inference target (bedrock-mantle connector) ────────────────────────
+    // The target's name is the prefix of every model id the gateway lists
+    // (the interceptors' TARGET_PREFIX, the refresher's CONNECTOR_TARGET_NAME).
+    // The description says whose the target is. A deployment made before the
+    // target was this type had it from a custom resource, and must take the
+    // release that hands it over before this one: here the create would find
+    // the name in use and roll back (docs/UPGRADE_RUNBOOK.md, "The inference
+    // target's hand-over").
+    const inferenceTarget = new cdk.CfnResource(this, 'InferenceTarget', {
+      type: 'AWS::BedrockAgentCore::GatewayTarget',
       properties: {
         GatewayIdentifier: this.gatewayId,
-        TargetName: 'bedrock',
-        ConnectorId: 'bedrock-mantle',
+        Name: INFERENCE_TARGET_NAME,
+        Description: `Inference target of ${cdk.Aws.STACK_NAME}`,
+        TargetConfiguration: {
+          Inference: { Connector: { Source: { ConnectorId: 'bedrock-mantle' } } },
+        },
+        CredentialProviderConfigurations: [{ CredentialProviderType: 'GATEWAY_IAM_ROLE' }],
       },
     });
-    target.node.addDependency(gateway);
+    // At the create the service lists the connector's models as the gateway's
+    // role, so the role's policy is in place first.
+    inferenceTarget.node.addDependency(gatewayRole);
 
     // ── Opt-in: scheduled model-capability refresher ───────────────────────
     // Bedrock Mantle adds/moves models over time. When enabled, a scheduled
@@ -372,18 +451,28 @@ export class GatewayStack extends cdk.Stack {
         displayName: `${envPrefix}open-webui model-refresh`,
       });
 
-      // The handler's directory (with the dependencies deploy.sh vendors into
-      // it), plus the rule and the packaged list it compares against.
-      const refresherDir = fs.mkdtempSync(path.join(os.tmpdir(), 'model-refresher-'));
-      fs.cpSync(path.join(__dirname, '..', '..', 'gateway', 'refresher'), refresherDir, { recursive: true });
-      fs.copyFileSync(servedCapsPath, path.join(refresherDir, 'served_caps.py'));
-      fs.copyFileSync(capsPath, path.join(refresherDir, 'model-capabilities.json'));
+      // The handler's directory (with the packages the command vendors into
+      // it, refused here when they are absent or stale), plus the rule and
+      // the packaged list it compares against.
+      const refresherSource = vendoredPackagesDir(
+        path.join(__dirname, '..', '..', 'gateway', 'refresher'),
+        'scripts/vendor-gateway-packages.sh --refresher',
+      );
+      // A copy with the two files added, never the directory itself: nothing
+      // is written beside the handler in the working tree, and the copy is
+      // gone once CDK has copied it into the output directory
+      // (lib/temporary-asset.ts).
+      const refresherCode = new TemporaryDirectoryCode('model-refresher-', (refresherDir) => {
+        fs.cpSync(refresherSource, refresherDir, { recursive: true });
+        fs.copyFileSync(servedCapsPath, path.join(refresherDir, 'served_caps.py'));
+        fs.copyFileSync(capsPath, path.join(refresherDir, 'model-capabilities.json'));
+      });
 
       const meteringTableName = `${envPrefix}open-webui-metering`;
       const refresher = new lambda.Function(this, 'ModelRefresher', {
         runtime: lambda.Runtime.PYTHON_3_12,
         handler: 'index.handler',
-        code: lambda.Code.fromAsset(refresherDir),
+        code: refresherCode,
         // The probe issues up to 5 signed calls per model across the catalog;
         // give it room but bound it.
         timeout: cdk.Duration.minutes(10),
@@ -403,10 +492,11 @@ export class GatewayStack extends cdk.Stack {
         logRetention: logs.RetentionDays.ONE_MONTH,
       });
 
-      // Probe bedrock-mantle (its own IAM service prefix).
+      // What the refresher calls: the model list (ListModels) and one small
+      // inference on each lane it probes (CreateInference).
       refresher.addToRolePolicy(new iam.PolicyStatement({
-        actions: ['bedrock-mantle:*'],
-        resources: ['*'],
+        actions: ['bedrock-mantle:ListModels', 'bedrock-mantle:CreateInference'],
+        resources: [mantleProjects(mantleRegion)],
       }));
       if (props.metering) {
         // The row, and only the row: read it (to diff) and write it (to

@@ -87,9 +87,11 @@ Review and commit intentional changes before deployment. See
 ### Cost and data-retention review
 
 Build a workload estimate with [`COSTS.md`](COSTS.md). Do not deploy from a
-static monthly number. In particular, account for two NAT gateways, Aurora
-writer/reader capacity, Redis, ALB/CloudFront, endpoints, logs, model usage, and
-optional metering resources.
+static monthly number. In particular, account for the NAT gateways (two by
+default) and the four interface endpoints
+([Network](#network-nat-gateways-and-vpc-endpoints)), Aurora writer/reader
+capacity, Redis, ALB/CloudFront, logs, model usage, and optional metering
+resources.
 
 Aurora, the Cognito user pool, and the upload bucket use retention-oriented
 behavior. Stack deletion does not necessarily remove data or stop every charge.
@@ -122,6 +124,19 @@ does not know. A `.env` written by an earlier version of the script holds such
 derived lines; they can stay or be removed. `--env-file` naming a file that
 does not exist stops the deploy.
 
+Web search is two of the operator settings: `ENABLE_WEB_SEARCH=true` and
+`WEB_SEARCH_ENGINE=<engine>`, the names Open WebUI reads (in its `config.py`
+at v0.11.3, v0.13.5 and v0.14.0). An engine's key or address is not a line
+of `.env`: set it in the application (Admin Panel → Settings → Web Search).
+What you save there is the application's own, and it may keep it over the
+task's value, as it does the default role
+([Review registration and groups](#4-review-registration-and-groups)): on a
+deployment that exists, read the setting in the application after the
+deploy. `ENABLE_RAG_WEB_SEARCH` and `RAG_WEB_SEARCH_ENGINE` are not operator
+settings, and those releases do not read them: in `.env` such a line is named
+in the output and not passed on, and bare CDK refuses an `appEnv` that holds
+one. Write the two names above instead.
+
 ### 2. Select the upstream image behavior
 
 There is no default image. The first deploy names one, the script keeps its
@@ -147,10 +162,97 @@ access fails, or the reference is in another registry): give the digest
 itself. A custom registry has different provenance. Read the
 [upgrade runbook](UPGRADE_RUNBOOK.md) before pinning or changing a version.
 
+Whichever release you name, the Compute stack sets `ENABLE_ORJSON=false` in
+the task definition (`setByStack` in
+[`config/app-settings.json`](../config/app-settings.json)): `appEnv` cannot
+change it, and a `.env` line that gives it any value but `false` stops the
+deploy. With that setting on, the `orjson` library parses every request body
+and renders every JSON response. It is off by default at v0.11.3 and on by
+default from v0.12.0, and the release of the library that Open WebUI pins
+(3.11.9, read at v0.11.3, v0.12.0, v0.13.5 and v0.14.0) is in the range of
+four advisories that had no fixed release on 2026-12-11: PYSEC-2026-4403,
+PYSEC-2026-4404, PYSEC-2026-4405 and PYSEC-2026-4406. A deployment made from
+an earlier commit of this sample with an image of v0.12.0 or later runs with
+the setting on: deploy it again from this commit or a later one, with the same
+image.
+
+The setting covers Open WebUI's own JSON code and nothing else. The library is
+still in the image, and other packages there call it by themselves (read in
+the packages that `backend/requirements.txt` brings in at v0.11.3 and v0.14.0,
+not run): `chromadb` and `pymilvus` as the vector store, which the stack fixes
+to pgvector; `pymilvus` and, from 1.20.0 (at v0.14.0), `qdrant-client` behind
+an external knowledge connection to Milvus or Qdrant, which only an
+administrator can add; and `langsmith` before 0.16.11, when LangSmith tracing
+is switched on, which no setting of this sample does. Until a fixed release is
+in the image, add no Milvus or Qdrant knowledge connection.
+
+Whichever release you name, a PDF that a person uploads is read inside the
+application task, by the `pypdf` library, as long as no content extraction
+engine is set. None is set when the sample deploys. This was read in Open
+WebUI's source at v0.11.3 and v0.14.0 (`routers/files.py`,
+`retrieval/loaders/main.py`), for the standard image, and nothing here was
+run. (At v0.14.0 a `-slim` image with no engine set does not parse a PDF:
+the upload is accepted, and the file is stored as failed, with a message
+that the file type needs an external document extractor. v0.11.3 has no such
+branch in `retrieval/loaders/main.py`.) The release of the library is the
+one the image pins in `backend/requirements.txt`:
+
+| Open WebUI | `pypdf` | Advisories api.osv.dev lists for that release on 2026-12-11 |
+|---|---|---|
+| v0.11.3 | 6.7.5 | 87. None of them was read against Open WebUI's code. |
+| v0.14.0 | 6.21.2 | 7. An uploaded file reaches five: GHSA-42gh-23hr-vphw, GHSA-62m5-6wh8-28x7, GHSA-x3rh-gjgm-fmqc, GHSA-5849-834g-hvw5 and GHSA-cggf-277g-3q54. The other two need what Open WebUI's loader does not do: GHSA-4vqv-7265-gm2w the reader's strict mode, GHSA-mfr5-77xh-9j7h a copy of the file's objects. |
+
+- **What one file costs.** By the text of those five advisories, a crafted
+  PDF keeps the task's CPU busy or fills its memory. A task that runs out of
+  memory is stopped and replaced, and every request it was serving ends with
+  it, whoever sent it. None of the five claims a read or a write of data.
+- **Who can upload.** An account whose role in the application is `user` or
+  `admin`; a `pending` account is refused. As the sample deploys
+  (self-registration off, `DEFAULT_USER_ROLE=pending`), those are the
+  accounts an operator put in a permitted group or gave a role by hand, and
+  the first account of a new deployment
+  ([Review registration and groups](#4-review-registration-and-groups)). With
+  registration open and a default role of `user`, anyone who can register can
+  upload.
+- **The version to look for.** The seven advisories are fixed in `pypdf`
+  6.21.3 (four) and 6.21.4 (three), so look for 6.21.4 or later: the first
+  release that none of them lists. v0.14.0, the newest Open WebUI release on
+  2026-12-11, pins 6.21.2: before you name a later release, read the line in
+  its `backend/requirements.txt`.
+- **Closing it before that.** In Admin Panel → Settings → Documents, an
+  administrator sets Content Extraction Engine and fills in every field that
+  engine needs to reach its service. PDFs then go to that service and not to
+  `pypdf`. Two things to know of the engines, read in
+  `retrieval/loaders/main.py` and `config.py` at both tags:
+  - **Four come with an address already set**, so they take PDFs as soon as
+    they are chosen, and send them to that address until you replace it:
+    Tika (`http://tika:9998`), Docling (`http://docling:5001`), MinerU
+    (`http://localhost:8000`, while `pdf` is in its list of file extensions)
+    and PaddleOCR-vl (`http://localhost:8080`, once its token is set). The
+    sample deploys nothing under the first two names or on port 8000 of the
+    task, and port 8080 there is Open WebUI itself. Nothing falls back to
+    `pypdf`: while the service does not answer as the engine expects, each
+    uploaded PDF is stored as failed.
+  - **The others take a PDF only when their fields are filled in:** External
+    its URL and its API key, Datalab Marker and Mistral OCR the API key,
+    Document Intelligence the endpoint. With one of these missing, a PDF
+    goes to `pypdf` as before and nothing says so.
+
+  The sample deploys no such service: it is one you run or trust, it
+  receives the content of the files, and the task needs a network path to
+  it. The choice is stored in the application's database; the task's
+  environment cannot make it (`CONTENT_EXTRACTION_ENGINE` is not a name
+  `appEnv` takes).
+
 ### 3. Decide optional features
 
 - **Consumption governance:** add `--metering` to every deploy that should
-  wire the module.
+  wire the module. Its admin API takes 50 requests a second and a burst of
+  100, more than a person at the console sends; the settings
+  `adminApiRateLimit` and `adminApiBurstLimit` (keys of
+  `infra/deploy.config.json`, or `-c` with bare CDK) change that, and the
+  API writes a line for each request to a log group
+  ([Console and API](METERING.md#console-and-api)).
 - **Scheduled model refresh:** set `ENABLE_MODEL_REFRESH=true` in `.env` and,
   optionally, `MODEL_REFRESH_RATE_HOURS=24`. With `--metering`, read
   [the model list with the scheduled refresher](METERING.md#the-model-list-with-the-scheduled-refresher)
@@ -234,7 +336,7 @@ from the distribution.
 
 ### Data layer: backups and failover
 
-Three settings of the Data stack. None has a `deploy.sh` flag: give each as
+Six settings of the data layer. None has a `deploy.sh` flag: give each as
 a key of `infra/deploy.config.json`, which `deploy.sh` and a bare
 `cdk deploy` both read, or, with bare CDK, as context
 (`-c auroraBackupRetentionDays=14`). In the file, a deployment made with `--environment` reads its own key
@@ -244,10 +346,31 @@ A value a setting does not take stops the synthesis.
 | Setting | Default | Values | What it does |
 |---|---|---|---|
 | `auroraBackupRetentionDays` | `7` | `1` to `35` | Days Aurora keeps its automated backups: how far back a point-in-time restore can reach. |
-| `redisSnapshotRetentionDays` | `1` | `0` to `35` | Days ElastiCache keeps each daily snapshot of the Redis node. `0` takes no snapshot. |
+| `redisSnapshotRetentionDays` | `0` | `0` to `35` | Days ElastiCache keeps each daily snapshot of the Redis node. `0`, the default, takes no snapshot. |
+| `redisSnapshotNode` | unset | a node id | The Redis node the snapshot is taken from. Only for turning snapshots on in a deployment that exists (below); refused while `redisSnapshotRetentionDays` is `0`. |
 | `redisFailover` | `off` | `on`, `off` | `on` adds a second Redis node in another Availability Zone and lets ElastiCache promote it when the first fails. |
+| `redisAccessControl` | `off` | `off`, `attached`, `optional`, `required` | Whether Redis asks its clients for a user name and a password. Four values, taken one at a time: [Redis access control](#redis-access-control). |
+| `redisPasswordSerial` | `1` | `1` to `9999` | Which generated password the application's Redis user has; raising it by one makes a new one ([Redis access control](#redis-access-control)). Refused while `redisAccessControl` is `off`. |
 
-Know these before you change them:
+What keeps the data needs no setting. The stores a deployment cannot
+rebuild stay in the account when their stack is deleted or an update would
+replace them, and each has a second guard:
+
+| Store | Stack | What keeps it |
+|---|---|---|
+| Aurora cluster | Data | Automated backups (the setting above), deletion protection (off with `--environment dev`), encrypted storage. |
+| Upload bucket | Data | Versioning: an overwritten or deleted object's earlier versions stay 35 days, then expire. |
+| Cognito user pool | Auth | Deletion protection. The feature plan is Essentials, written in the template. |
+| Metering table (with `--metering`) | Metering | Point-in-time recovery over 35 days, deletion protection ([The table outlives the stack](METERING.md#the-table-outlives-the-stack)). |
+
+A deployment made before these were set gets them on its next deploy, as
+updates in place: no store is replaced. A pool that was on the Lite feature
+plan moves to Essentials with that deploy, which is priced per active user
+([Cognito pricing](https://aws.amazon.com/cognito/pricing/)); a pool this
+sample created is on Essentials already. To delete a pool or a table you
+first turn its deletion protection off yourself.
+
+Know these before you change the settings:
 
 - **Cost.** Aurora does not charge for backup storage up to the size of the
   cluster volume; what the retention period holds beyond that is billed per
@@ -257,26 +380,478 @@ Know these before you change them:
   ElastiCache stores one snapshot for each cache without charge and bills
   the rest per GiB-month. `redisFailover=on` runs two nodes instead of one:
   it doubles what the cache costs.
+- **Redis snapshots are off unless you turn them on.** In a new deployment,
+  set `redisSnapshotRetentionDays` before the first deploy: the days alone
+  are enough. In a deployment that exists and takes no snapshot, the days
+  alone fail the Data stack's update, which rolls back: ElastiCache answers
+  "Must specify both SnapshotRetentionLimit and SnapshottingClusterId to
+  turn on snapshots". Give it the node as well, `redisSnapshotNode`. The
+  node's id is the replication group's id and `-001`. The commands below
+  print the group's nodes under `MemberClusters` (the stack is
+  `OpenWebUI-Data`, or `OpenWebUI-Dev-Data` and `OpenWebUI-Prod-Data` for a
+  named environment). A node belongs to one deployment: for a named
+  environment use its own key, `devRedisSnapshotNode` or
+  `prodRedisSnapshotNode`.
+
+  ```bash
+  GROUP=$(aws cloudformation describe-stack-resources --stack-name OpenWebUI-Data \
+    --query "StackResources[?ResourceType=='AWS::ElastiCache::ReplicationGroup'].PhysicalResourceId" \
+    --output text)
+  aws elasticache describe-replication-groups --replication-group-id "$GROUP" \
+    --query 'ReplicationGroups[0].[SnapshotRetentionLimit,SnapshottingClusterId,MemberClusters]'
+  ```
+
+  The stack cannot name the node for you: CloudFormation generates the
+  group's id, and a resource cannot refer to itself. Once snapshots are on,
+  the group keeps its node: you can change the days with or without
+  `redisSnapshotNode`, and taking it out changes nothing. With
+  `redisFailover=on` the group has a second node, `-002`; which of the two
+  to name there, and whether these updates pass on two nodes, has not been
+  tried.
 - **A snapshot is taken on the node that serves the application.** With one
   node there is no replica to take it from, and the copy needs memory and
   CPU of a `cache.t3.micro` while it runs (see
   [Snapshot and restore](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/backups.html)).
   ElastiCache chooses the daily window. If the cache slows down during it,
-  set `redisSnapshotRetentionDays` to `0`.
+  set `redisSnapshotRetentionDays` back to `0` and take `redisSnapshotNode`
+  out.
 - **What a Redis snapshot is for.** Redis holds state the application's
   tasks share (WebSocket sessions among it), not chats or files. A snapshot is restored
   into a new cache, never into the running one; the stack does not do that
   for you.
-- **In place.** All three change an existing deployment without replacing
-  the cluster or the replication group. CloudFormation documents the Redis
-  properties they set as updated without interruption. For the cluster's
-  retention period its reference says "some interruptions" and the Aurora
-  guide says an outage doesn't occur during this change
+- **Redis also holds the sign-outs.** Two things in it are not rebuilt when
+  it is lost (read in Open WebUI's source at v0.11.3, v0.12.0 and v0.14.0:
+  `utils/auth.py`, `routers/auths.py`, `routers/users.py`, `socket/main.py`;
+  and `utils/auth.py` at every release between them):
+  - *Sign-out markers.* When a person signs out in the browser, the
+    application deletes the cookie and writes a marker for that token in
+    Redis, which expires when the token does (a token with no expiry, "JWT
+    Expiration" set to `-1`, gets no marker: its sign-out ends nothing). A
+    token is refused while its marker is there, and the marker is nowhere
+    else. At v0.11.3 and v0.11.4 a password change and an OIDC back-channel
+    logout are kept the same way, as one marker for the account. From
+    v0.12.0 those two are written to the database (the account's session
+    stamp) and do not depend on what Redis holds; the browser's single
+    sign-out still does, at v0.14.0 too. (From v0.13.1 a native client's
+    session is a row in the database, and its sign-out is recorded there
+    as well.)
+  - *A shared note's edits while it is open.* They are kept in Redis for
+    the people editing it, and the note is saved to the database half a
+    second after an edit, from the editor's own copy. What an open note
+    loses with the node has not been tried.
+
+  So when Redis loses a marker, a token that was signed out is accepted
+  again until it expires, for whoever still holds a copy of it. A token
+  lasts `JWT_EXPIRES_IN`, four weeks by default
+  ([Review registration and groups](#4-review-registration-and-groups)).
+  What loses a marker, and what each setting does about it:
+  - *One node, the default.* When the node fails, ElastiCache replaces it,
+    and "if no replicas exist, the new primary starts empty"
+    ([Resilience in Amazon ElastiCache](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/disaster-recovery-resiliency.html)).
+    For a replacement it plans, ElastiCache says it makes "a best effort to
+    retain your existing data"
+    ([Managed maintenance](https://aws.amazon.com/elasticache/elasticache-maintenance/)).
+  - *`redisFailover=on`.* The second node has the markers, but not surely
+    the newest: what is written to the primary "is also asynchronously
+    updated" on the replica (Resilience in Amazon ElastiCache, above), so a
+    sign-out made just before the primary failed can be missing on the node
+    that takes over. How many
+    are missing has not been measured on this sample.
+  - *`redisSnapshotRetentionDays`.* It gives nothing back to a running
+    deployment: a snapshot is restored into a new cache only (above).
+  - *A full or unreachable node.* The sample names no parameter group, so
+    the group has the default one, whose `maxmemory-policy` is
+    `volatile-lru` (read from `default.redis7`, 2026-12-11): when memory is
+    full, Redis removes keys that have an expiry
+    ([Key eviction](https://redis.io/docs/latest/develop/reference/eviction/)),
+    and a marker has one. The alarm `owui-open-webui-cache-memory`, or each
+    node's own with `redisFailover=on`
+    ([Alarms and notification](#alarms-and-notification)), watches memory.
+    From v0.11.4, when Redis does not answer the check, the application
+    accepts the token and logs "Revocation check failed; accepting token",
+    at most once a minute in each process.
+
+  What to do when a sign-out has to hold:
+  - From v0.12.0, an administrator ends all of a person's tokens in the
+    application (Admin Panel → Users → the account → "Sign out all
+    devices"). It replaces the account's session stamp in the database, so
+    no state of Redis undoes it. It is refused to another administrator
+    for the application's first account.
+  - At v0.11.3 and v0.11.4 nothing short of deleting the account ends such
+    a token for good. Step 2 of "Taking access away"
+    ([Review registration and groups](#4-review-registration-and-groups))
+    refuses it only while the role stays `pending`: a request is checked
+    against the marker and then against the role the account has now, so
+    once the role is back (the next sign-in in a permitted group, or an
+    administrator setting it) the token is accepted again until it
+    expires. Deleting the account holds, because a later sign-in makes an
+    account with a new id and the token names the old one; the account's
+    chats are deleted with it. Otherwise, move to v0.12.0 or later.
+  - A shorter token lifetime shortens the time a lost marker matters. It is
+    a stored setting (the application's admin settings, "JWT
+    Expiration"; `JWT_EXPIRES_IN` is not an operator setting of this sample,
+    so `.env` does not pass it). It applies to tokens issued after the
+    change: a token carries the expiry it was issued with.
+  - Do not replace `WEBUI_SECRET_KEY` to end every token at once. It does
+    end them, but the same key encrypts what the application stores, and
+    what was stored under the old key no longer decrypts. At every release
+    read: the values of tool and function valves (the Compute stack sets
+    `ENABLE_VALVE_ENCRYPTION=true`), which then read as empty
+    (`utils/valves.py`), and the OAuth tokens and client registrations it
+    keeps (`OAUTH_SESSION_TOKEN_ENCRYPTION_KEY` and
+    `OAUTH_CLIENT_INFO_ENCRYPTION_KEY` default to it, `env.py`). From
+    v0.12.0 also each account's MFA secret, unless `MFA_ENCRYPTION_KEY` is
+    set (`utils/mfa.py`): with the application's MFA on and a secret
+    stored, it then refuses to start. Later releases key more with it:
+    app keys from v0.12.1 (`utils/apps.py`), SSH machine secrets from
+    v0.13.5 (`utils/machines/ssh.py`), calendar secrets from v0.14.0
+    (`utils/calendar.py`). This list is what was read, not all there is.
+- **In place.** None of the first four replaces the cluster or the replication
+  group. For the cluster's retention period CloudFormation's reference says
+  "some interruptions" and the Aurora guide says an outage doesn't occur
+  during this change
   ([Modifying an Aurora DB cluster](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Aurora.Modifying.html)).
-  A redeploy of a deployment made before these settings existed moves
-  Aurora from 1 day to 7 and turns the daily Redis snapshot on. Going from
+  CloudFormation documents the Redis properties as updated without
+  interruption, which says nothing of whether ElastiCache takes the update:
+  see the snapshot's own point above. The snapshot updates were run on a
+  scratch group as this sample makes it (one node, Redis 7.1.0, 2026-12-10):
+  the days alone on a group with no snapshot (refused, and the stack rolled
+  back clean), the days with the node, a change of the days with and without
+  the node, and back to `0` each kept the same group. Every update of the
+  group, even one that changes nothing on it, left it in `modifying` for
+  half a minute to about three; nothing was connected to it, so whether
+  Redis answers the application meanwhile has not been tried. Going from
   `redisFailover=on` back to `off` removes the second node; that update has
   not been tried on a running group.
+- **What the next update does to a deployment that exists.** One made before
+  these settings existed: Aurora moves from 1 day to 7, and Redis keeps no
+  snapshot (the update still reaches the group, which is `modifying` for
+  about three minutes: see "In place"). One made while `redisSnapshotRetentionDays`
+  defaulted to `1`, and not set since, takes a daily Redis snapshot now, and
+  the update turns it off. Check for yourself: if the
+  `describe-replication-groups` command above prints a limit of `1` or more
+  and a node, set `redisSnapshotRetentionDays` to that number of days to keep
+  the snapshot. That deployment needs no `redisSnapshotNode`: its group has
+  named its node since it was made.
+
+### Redis access control
+
+By default Redis does not authenticate its clients: its security group
+admits only the application's tasks, and whatever runs in a task can read
+and write every key. `redisAccessControl` gives the replication group a
+user group (ElastiCache role-based access control), so that Redis asks for
+a user name and a password, and the task gets the password as a secret.
+The setting has four values, because the tasks and Redis cannot change in
+the same moment: each value differs from its neighbour in one stack, and
+on the way no task holds a password Redis does not take or lacks one it
+asks for.
+
+| Value | Data stack | Compute stack | Who Redis lets in |
+|---|---|---|---|
+| `off` | No user group. | The tasks send no password. | Any client the security group admits. |
+| `attached` | A user group of two users: ElastiCache's own `default` (no password, every command) and the application's, `openwebui`, with a generated password. | As at `off`. | As at `off`: a client that sends no password is `default`. |
+| `optional` | As at `attached`. | The tasks sign in as `openwebui`. | As at `off`. |
+| `required` | A user named `default` that is switched off takes the place of ElastiCache's own. | As at `optional`. | Only a client that signs in as `openwebui`. |
+
+`attached` and `optional` protect nothing. They are the steps on the way,
+not places to stay.
+
+Give the setting like the ones above: a key of `infra/deploy.config.json`
+(`devRedisAccessControl`, `prodRedisAccessControl` for a named environment)
+or, with bare CDK, context. Any other value stops the synthesis.
+
+**The order, in a deployment that serves.** One value at a time, one deploy
+for each, and let each deploy finish:
+
+- Up: `off` → `attached` → `optional` → `required`.
+- Down: `required` → `optional` → `attached` → `off`.
+
+A deployment that does not exist yet can start at any value: the Data
+stack is created before the Compute stack, so the first task starts with
+the password. Do not skip a value in a deployment that serves. The Data
+stack is deployed before the Compute stack, so from `off` or `attached`
+straight to `required` Redis refuses the running tasks before the new ones
+exist; and
+from `optional` or `required` straight to `off` the Data stack would
+delete the secret the running tasks' definition still names, which
+CloudFormation refuses (the export is in use), and the deploy stops.
+
+**Before `required`: the tasks that run are the ones that sign in.** At
+`required` a task without the password is refused. The service must have
+finished moving to the task definition that names the secret: one
+deployment, as many tasks running as desired, and `REDIS_PASSWORD` in that
+definition.
+
+```bash
+CLUSTER=open-webui-cluster   # dev-open-webui-cluster, prod-open-webui-cluster
+SERVICE=$(aws ecs list-services --cluster "$CLUSTER" \
+  --query 'serviceArns[0]' --output text)
+aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" \
+  --query 'services[0].deployments[].[status,rolloutState,runningCount,desiredCount,taskDefinition]' \
+  --output text
+TASK_DEFINITION=$(aws ecs describe-services --cluster "$CLUSTER" \
+  --services "$SERVICE" --query 'services[0].taskDefinition' --output text)
+aws ecs describe-task-definition --task-definition "$TASK_DEFINITION" \
+  --query "taskDefinition.containerDefinitions[].secrets[?name=='REDIS_PASSWORD'].name" \
+  --output text
+```
+
+Go on to `required` when the first command prints one line, `PRIMARY` and
+`COMPLETED` with the two counts equal, and the last prints `REDIS_PASSWORD`.
+Going down, go on from `attached` to `off` when the first command prints
+that one line and the last prints nothing: no task signs in any more.
+
+**Before you turn it on: the engine.** A user group for Redis OSS needs
+engine version 6.0 or later and encryption in transit, and the
+application's user is given every Pub/Sub channel (`&*`, for Socket.IO),
+which ElastiCache takes from version 6.2
+([Role-based access control](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Clusters.RBAC.html)).
+The sample has always turned encryption in transit on and has never named
+an engine version, so a group it made has the version that was
+ElastiCache's default on the day it was made (a scratch group made as the
+sample makes it on 2026-12-10 got Redis 7.1.0). Read yours:
+
+```bash
+STACK=OpenWebUI-Data   # OpenWebUI-Dev-Data, OpenWebUI-Prod-Data
+GROUP=$(aws cloudformation describe-stack-resources --stack-name "$STACK" \
+  --query "StackResources[?ResourceType=='AWS::ElastiCache::ReplicationGroup'].PhysicalResourceId" \
+  --output text)
+NODE=$(aws elasticache describe-replication-groups --replication-group-id "$GROUP" \
+  --query 'ReplicationGroups[0].MemberClusters[0]' --output text)
+aws elasticache describe-cache-clusters --cache-cluster-id "$NODE" \
+  --query 'CacheClusters[0].[Engine,EngineVersion,TransitEncryptionEnabled]' --output text
+```
+
+It must print `redis`, a version from `6.2` on, and `True`.
+
+**Where the password is.**
+
+- It is generated by Secrets Manager, 32 letters and digits, in the secret
+  `open-webui/redis-password-1` (`open-webui/dev-redis-password-1`,
+  `open-webui/prod-redis-password-1` for a named environment). No template,
+  parameter or file of the sample holds its value.
+- The Redis user gets it as a dynamic reference to that secret, which
+  CloudFormation resolves when it creates or updates the user. **The role
+  CloudFormation deploys the Data stack with must be allowed
+  `secretsmanager:GetSecretValue` on that secret.** The execution role of
+  the default CDK bootstrap is; a narrowed one needs the grant, on
+  `arn:aws:secretsmanager:<region>:<account>:secret:open-webui/*redis-password-*`,
+  or the Data stack's update fails at the user. It reads the secret
+  whenever it creates, changes or deletes the user.
+- The task gets it as the secret `REDIS_PASSWORD`, which the task execution
+  role may read. The task definition holds neither Redis URL from
+  `optional` on: the container's command composes `REDIS_URL` and
+  `WEBSOCKET_REDIS_URL` from the password when it starts, as it does
+  `DATABASE_URL`. Inside the container the URLs are environment of the
+  application's process, as the database's is.
+- Open WebUI does not write either URL to its log. Read at v0.14.0, in
+  `env.py`, `utils/redis.py`, `socket/main.py` and `main.py`: the URLs are
+  read and handed to the Redis client and to Socket.IO's Redis manager, and
+  the log lines about Redis there name no URL. What the libraries under
+  them log has not been read; the sample's log group holds the container's
+  output and is yours to search.
+
+**A new password: `redisPasswordSerial`.** `1` by default, a whole number;
+refused while `redisAccessControl` is `off`. Raise it by one and deploy:
+the Data stack makes a new secret (`…redis-password-2`) and gives the user
+both passwords, the one before and the new one, which is as many as
+ElastiCache keeps on a user; then the Compute stack moves the tasks to the
+new one. The tasks that still run sign in with the earlier password until
+they are replaced. The earlier password stays valid until you raise the
+number again: raising it twice ends it for a new sign-in and deletes its
+secret. So a password that may have leaked takes two raises, and two
+deploys, to end; a connection already signed in with it stays open until
+its task stops (below).
+Raise by one only, and do not lower it: either way the Data stack would
+delete a secret the running tasks' definition names, which CloudFormation
+refuses. Nothing raises the number for you: the password is not rotated on
+a schedule.
+
+**What it costs and what it leaves.** A secret is billed per month
+([Secrets Manager pricing](https://aws.amazon.com/secrets-manager/pricing/)):
+one, and two from serial `2` on. Users and user groups are not billed. The
+user and group ids start with the environment (`open-webui-app`,
+`open-webui-default`, `open-webui-redis`; `dev-…`, `prod-…`): they are
+names of the account and Region, so two deployments of the same
+environment name in one account and Region cannot both turn this on.
+
+**What was measured, and what was not.** The sample's tests hold the
+templates: which stack each step changes, that the replication group keeps
+its id and changes in one property, and that no template holds a password.
+What ElastiCache and CloudFormation then do was run on a scratch
+replication group made as this sample makes it (one node, Redis 7.1.0,
+2026-12-11 and 12), by stack updates, with a client that held one
+connection open that never signed in, one signed in as `openwebui`, and
+opened new ones of both kinds every 10 seconds:
+
+| Step | The update took | Connections that never signed in | Connections signed in as `openwebui` |
+|---|---|---|---|
+| `off` → `attached` | 3 min 20 s; the group was `modifying` for 1 min 36 s | Open ones stayed, new ones worked. | Signing in worked from the moment the group was `available` again, 23 s before the update ended. |
+| `optional` → `required` | 2 min 17 s | The open one was closed by Redis 22 s before the update ended; new ones were refused (`NOAUTH`) from then. | Stayed open. |
+| A new password (serial `1` → `2`) | 4 min 2 s | (closed) | Stayed open. Both passwords were taken from 1 min 36 s before the update ended. |
+| The password before dropped (serial `2` → `3`) | 3 min 59 s | (closed) | The earlier password was refused for a new sign-in. **A connection that had signed in with it stayed open.** |
+| `required` → `optional` | 3 min 41 s | New ones worked again. | Stayed open. |
+| `attached` → `off` | 3 min 23 s | Open ones stayed, new ones worked. | **Closed by Redis** when the group was detached; a sign-in as `openwebui` was refused from then (`WRONGPASS`). |
+| `off` → `attached` again, the same names | 4 min 55 s | Stayed. | Signing in worked again. |
+
+In every step the replication group was changed in place and kept its
+id. A new replication group created at `required` also passed, and took
+the password from the start. What follows from the table:
+
+- `attached` can be deployed at any time: it changed nothing for a client
+  that sends no password.
+- Before `required`, every task must sign in (the check above): a
+  connection that had not was closed at once.
+- A raised serial does not end the connections that signed in with the
+  password it drops: they last until the task that holds them stops. To
+  end a password for good, raise the serial twice and then replace the
+  tasks (`aws ecs update-service --force-new-deployment`).
+- Going down, `attached` → `off` closes connections signed in as
+  `openwebui`. After the deploy to `attached` has finished no task signs in,
+  so none of the application's are; do not skip `attached`.
+- CloudFormation detached the user group itself at `off`: no CLI call was
+  needed. The secret, the user and the group were made again under the same
+  names in a later update (tried 8 minutes after the user and the group
+  were deleted and 22 minutes after the secret was; not sooner).
+- CloudFormation read the secret when it created, changed and deleted the
+  user, and about every 5 seconds while a change of passwords was under
+  way: the role it deploys with needs the read each time, not only at the
+  first deploy. An update that changed nothing of the user read no secret.
+- No password was found in the stack's events or in the template
+  CloudFormation stores; both hold the reference as the text
+  `{{resolve:secretsmanager:…}}`. The events written after a password's
+  secret was deleted were not compared with it.
+
+Not measured: Open WebUI itself on any of these steps, among it whether
+its Redis client connects again after Redis closes a connection; a
+two-node group (`redisFailover=on`); a Redis version other than 7.1.0;
+load during a step. The steps were run on the group alone, with the
+client above in the place of the tasks.
+
+### Network: NAT gateways and VPC endpoints
+
+One setting of the Network stack, given like the data layer's: a key of
+`infra/deploy.config.json` (`devNatGateways`, `prodNatGateways` for a
+deployment made with `--environment`), or `-c natGateways=1` with bare CDK.
+There is no `deploy.sh` flag, and a value the setting does not take stops
+the synthesis.
+
+| Setting | Default | Values | What it does |
+|---|---|---|---|
+| `natGateways` | `2` | `1`, `2` | The number of NAT gateways. `2` is one in each of the two Availability Zones. With `1` the gateway is in the first zone and the private subnet of the second zone routes to it. |
+
+Everything the tasks send outside the VPC, except to the services in the
+endpoint table below, leaves through a NAT gateway: the pull of the Open WebUI
+image from its registry, inference and model listing (the AgentCore gateway and
+`bedrock-mantle`), the Cognito endpoints the sign-in uses, with metering the
+filter's usage events and its read of the user's balance (EventBridge and
+DynamoDB), and whatever the application downloads or an operator connects it
+to. `0` is refused for that reason.
+
+- **What one gateway saves.** A NAT gateway is billed for each hour it exists
+  and for each GB it processes. In `us-east-1` the AWS Price List gave
+  $0.045 an hour and $0.045 a GB on 2026-12-09: $32.85 for a 730-hour month
+  for each gateway, so $65.70 with two and $32.85 with one, before data. The
+  data charge follows the traffic, not the number of gateways. With one
+  gateway, what the second zone's tasks send through it also crosses a zone
+  boundary, billed as regional data transfer ($0.01 a GB in each direction).
+- **What one gateway costs in availability.** With two, a zone that fails
+  takes only its own gateway with it, and the tasks of the other zone keep
+  their way out. With one, a failure of the first zone, or of the gateway
+  itself, leaves the tasks of both zones without one: the application still
+  answers and still reaches Aurora, Redis and the services in the table below,
+  but no model answers, nobody new can sign in, no usage event of the
+  metering filter is sent, and a task that starts cannot pull its image,
+  until the zone is back. Suited to a deployment that can
+  be down for that long.
+- **Changing it on a running deployment.** The VPC, the subnets and the first
+  gateway stay. Going from `2` to `1`, CloudFormation points the second private
+  subnet's default route at the first gateway, then deletes the second gateway
+  and releases its Elastic IP address; from `1` to `2` it creates them and
+  moves the route back. In both directions the connections open from tasks in
+  the second zone to anything reached through NAT are cut when the route moves
+  (a model answer that is streaming among them), and those tasks then leave
+  from another public address: an allow list elsewhere that names the old
+  address needs the new one. Neither direction has been tried on a running
+  deployment.
+
+The VPC's endpoints, and what uses each:
+
+| Endpoint | Type | Used by |
+|---|---|---|
+| `com.amazonaws.<region>.s3` | Gateway | The application's uploads, the pipe, the metering filter and their installers that the container downloads at start, and the layers of an image pulled from Amazon ECR. |
+| `com.amazonaws.<region>.ecr.api` | Interface | The pull of the GuardDuty security agent, where the account has Runtime Monitoring on ([Amazon GuardDuty Runtime Monitoring](#amazon-guardduty-runtime-monitoring)). |
+| `com.amazonaws.<region>.ecr.dkr` | Interface | The same pull: the first is the Amazon ECR API, this one the registry. |
+| `com.amazonaws.<region>.logs` | Interface | The container's log stream. |
+| `com.amazonaws.<region>.secretsmanager` | Interface | The secrets the task definition names, read at each task start. |
+
+A gateway endpoint has no charge. An interface endpoint is billed for each
+hour in each Availability Zone it is in and for each GB: $0.01 an hour and
+$0.01 a GB in `us-east-1` on 2026-12-09, so $14.60 for a 730-hour month for
+each of the four in two zones, $58.40 together, before data. The two Amazon
+ECR endpoints carry nothing in an account without Runtime Monitoring, unless
+`openWebuiImage` names an Amazon ECR repository of the deployment's Region
+(the task execution role then also needs a pull on that repository, which
+the sample does not grant).
+
+Read the prices for your Region and date before you rely on these figures:
+
+```bash
+aws pricing get-products --region us-east-1 --service-code AmazonEC2 \
+  --filters Type=TERM_MATCH,Field=regionCode,Value=us-east-1 \
+            Type=TERM_MATCH,Field=productFamily,Value="NAT Gateway"
+aws pricing get-products --region us-east-1 --service-code AmazonVPC \
+  --filters Type=TERM_MATCH,Field=regionCode,Value=us-east-1 \
+            Type=TERM_MATCH,Field=productFamily,Value=VpcEndpoint
+```
+
+**There is no Amazon Bedrock Runtime endpoint.** Earlier versions of the
+sample created one (`com.amazonaws.<region>.bedrock-runtime`), and nothing
+the sample configures calls that service: inference goes to the AgentCore
+gateway, the pipe lists models on `bedrock-mantle`, neither host is served by
+that endpoint, and the task role allows no `bedrock:` action. A redeploy of a
+deployment that has the endpoint deletes it and its security group, which
+ends its hourly charge. If you connected the application to Bedrock Runtime
+yourself ([Additional providers](#additional-providers)), those calls are cut
+once when the endpoint goes: connections open through it are closed, and a
+name already resolved to the endpoint's addresses fails until the resolver's
+answer expires. After that they go through a NAT gateway, at its rate for each
+GB instead of the endpoint's.
+
+### Stacks: termination protection
+
+One setting for all the stacks of a deployment, given like the data layer's:
+a key of `infra/deploy.config.json` (`devTerminationProtection`,
+`prodTerminationProtection` for a deployment made with `--environment`), or
+`-c terminationProtection=on` with bare CDK. There is no `deploy.sh` flag, and
+a value the setting does not take stops the synthesis.
+
+| Setting | Default | Values | What it does |
+|---|---|---|---|
+| `terminationProtection` | `off` | `on`, `off` | `on` turns on CloudFormation's termination protection for every stack of the deployment, the Metering stack included. CloudFormation then refuses to delete the stack until the protection is turned off. |
+
+- **What it covers.** The deletion of a stack: `cdk destroy`, `aws
+  cloudformation delete-stack`, the console. It does not stop an update, and
+  an update can still replace or remove a resource. The stores a deployment
+  cannot rebuild have protection of their own
+  ([Data protection and retention](#data-protection-and-retention)).
+- **It follows each deploy.** `cdk deploy` makes every stack it deploys match
+  the setting, also when nothing else of the stack changed: a deploy with
+  `on` protects the stacks of a deployment that exists, with no resource
+  touched, and a deploy without the setting takes the protection off again.
+  Keep it in `infra/deploy.config.json`, where every run reads it. The
+  role that deploys needs `cloudformation:UpdateTerminationProtection`; the
+  deploy role of the default CDK bootstrap has it, a customised one may not.
+- **Off by default**, so that a deployment made to try the sample out is
+  removed as [Cleanup](#cleanup) says. Before a protected deployment can be
+  removed, turn the protection off, as Cleanup shows.
+- **A first deploy that fails.** A stack whose creation fails stays in
+  `ROLLBACK_COMPLETE` or `ROLLBACK_FAILED` with the protection on, and has to
+  be deleted before the next attempt: turn the protection off for that stack
+  (`aws cloudformation update-termination-protection
+  --no-enable-termination-protection --stack-name <stack>`), then delete it.
+  To avoid that, add the key only after the first `./deploy.sh` run has
+  succeeded, and run it again.
 
 ### 4. Review registration and groups
 
@@ -285,21 +860,144 @@ pool accepts only accounts an administrator creates, and Managed Login shows no
 sign-up link. The pool creates `admin`, `user`, `power-users`, and
 `basic-users` groups, and the application permits the configured role groups.
 
+The gateway checks the groups too. Its authorizer refuses a token whose
+`cognito:groups` claim holds none of the application's role groups
+(`OAUTH_ALLOWED_ROLES` in
+[`config/app-settings.json`](../config/app-settings.json): the list the
+application takes a role from), with HTTP 403 and `insufficient_scope`. The
+application's role and the gateway's check are two things. The role is what
+the application keeps in its database; the check reads the groups in the
+token of each model request. So an account that has a role in the application
+and is in no permitted group opens the application, with its chats, files and
+knowledge, and gets no model. The first account of a new deployment is that
+case: the application makes it an administrator whatever its groups, and the
+gateway gives it no model until it is in `admin`. So is an account an
+administrator gives a role inside the application without putting it in a
+group.
+
 To let people register their own account, add `--self-signup` to every full
 deploy (or set `SELF_SIGNUP=on` in `.env`; bare CDK: `-c selfSignUp=on`). A
-deploy without it closes registration again. `deploy.sh` sets
-`DEFAULT_USER_ROLE=pending` and reads roles from the Cognito groups, so the
-intent is that a registered account has no access until an administrator adds
-it to a permitted group; group membership, not an approval inside the
-application, is what lasts across sign-ins. Verify that behaviour on the Open
-WebUI version you run, and decide whether open registration is acceptable
-before exposing the URL.
+deploy without it closes registration again. An account with the role `user`
+or `admin` can upload a PDF, which the task parses itself
+([Select the upstream image behavior](#2-select-the-upstream-image-behavior)).
+With the default role `pending` a registered account cannot; with a default
+role of `user`, everyone who registers can.
+
+The Compute stack sets `DEFAULT_USER_ROLE=pending` in the task definition
+(`operatorDefaults` in [`config/app-settings.json`](../config/app-settings.json))
+unless `.env` or `appEnv` gives that setting a value of its own (an empty one
+does not count), and it reads roles
+from the Cognito groups. The intent is that a registered account has no access
+until an administrator adds it to a permitted group. What Open WebUI does with
+these settings, read in its source at v0.11.3 and v0.13.5 (`config.py`,
+`models/config.py`, `utils/oauth.py`, `utils/auth.py`):
+
+- **The default role is a stored setting.** The application copies
+  `DEFAULT_USER_ROLE` into its database the first time it starts on a database
+  that holds no value for it. From then on it uses the stored value, which an
+  administrator can change in the application's admin settings (the default
+  user role); a later change of the task's value does not replace it. The
+  stack's `pending` therefore decides a new deployment. On an existing one,
+  read the setting in the application.
+- **In no group:** an account's first sign-in creates it with the default
+  role. With `pending` it reaches only the "pending" page. The exception is
+  the first account of a new deployment, which the application makes an
+  administrator whatever its groups (see below).
+- **In a permitted group:** the role is set from the groups at every sign-in
+  (`admin` for an administrator group, `user` for the others), over any role
+  given inside the application.
+- **In groups of which none is permitted:** sign-in is refused. That is the
+  case of an account that signs in through an identity provider
+  (`appClientIdentityProviders`, below): Cognito's documentation says it adds
+  each such account to a group it creates for the provider, named
+  `<user pool ID>_<provider name>`, so outside the permitted groups the
+  account is refused at sign-in, not given the default role.
+- **Taken out of every group:** an account that already exists keeps the role
+  it has at its next sign-in. It keeps the application, not the models: the
+  gateway refuses its token (above).
+
+**Taking access away needs two steps**, because the application checks each
+request against its own session token and the role in its database, and does
+not ask Cognito again. The token is valid for `JWT_EXPIRES_IN`, four weeks by
+default in Open WebUI (a stored setting like the default role); the sample
+does not set it.
+
+1. In Cognito, disable the user or remove it from the permitted groups. This
+   stops a later sign-in from giving the role back, and by itself it ends the
+   account's model access within 60 minutes: the life of the app client's
+   access token, which is Cognito's default (the sample sets none). A token
+   the session already holds passes the gateway until it expires. After a
+   removal the refreshed token carries no permitted group and the gateway
+   refuses it; a disabled user's refresh is refused by Cognito. Put back in a
+   permitted group, the account gets its models back at the next refresh,
+   with no new sign-in. Step 1 does not end the application session that is open:
+   chats, files and knowledge stay reachable, with the role the account has,
+   until the session's token expires.
+2. In the application, set the account's role to `pending` or delete the
+   account. This ends its access at once, open sessions included. Alone it
+   does not last: while the account is in a permitted group, its next sign-in
+   sets the role from the groups again.
+
+Verify that behaviour on the Open WebUI version you run, the refresh of step
+1 included (it was measured at Cognito's API, not where Open WebUI
+refreshes), and decide whether open registration is acceptable before
+exposing the URL.
+
+The gateway's check is the deployment setting `gatewayGroupCheck`, on by
+default. `./deploy.sh --no-gateway-group-check` (or `GATEWAY_GROUP_CHECK=off`
+in `.env`; bare CDK: `-c gatewayGroupCheck=off`; in
+`infra/deploy.config.json` the key `gatewayGroupCheck`, or
+`devGatewayGroupCheck`/`prodGatewayGroupCheck` for a deployment made with
+`--environment`) turns it off. Off gives up what this section says of the
+gateway: every token of the application's app client then gets models
+whatever its groups, step 1 ends no model access before step 2, and the
+group line is held by the application's role alone. With the check on, a
+`DEFAULT_USER_ROLE` of `user` or `admin` stops the deploy: new accounts would
+open the application in no group and get no model. Drop the value, or turn
+the check off. A group name the gateway cannot match (anything outside
+letters, digits and `_ . : / -`) stops it too. The Claude pipe's
+`SIGV4_FALLBACK` valve (off by default) calls Bedrock with the task's role
+and not through the gateway, so it goes round this check as it goes round
+the gateway's other controls.
 
 The first administrator is made by the operator, not by registering first:
 create the operator's account and add it to `admin` before its first
 application session ([Establish an administrator](#2-establish-an-administrator)).
 Do not rely on upstream first-user promotion as the role-management plan, and
 with `--self-signup` do not expose the URL before that administrator exists.
+
+Two settings of the pool's own directory, given like the data layer's: a key
+of `infra/deploy.config.json` (`devPasswordMinLength`, `prodMfa`, … for a
+deployment made with `--environment`), or `-c passwordMinLength=12 -c
+mfa=required` with bare CDK. There is no `deploy.sh` flag, and a value the
+setting does not take stops the synthesis. Neither given, the pool is as it
+was.
+
+| Setting | Default | Values | What it does |
+|---|---|---|---|
+| `passwordMinLength` | `8` | `8` to `99`; with metering on, to `24` | The least number of characters of a password. The other rules stay: a lower-case letter, an upper-case letter and a digit. |
+| `mfa` | `optional` | `optional`, `required`; with metering on, `optional` only | `optional`: a person may add an authenticator app (TOTP) as a second factor. `required`: every person signs in with one. |
+
+Know what each does to a pool that has people in it before you change it:
+
+- **`mfa=required`** asks every person of the pool's own directory who has no
+  authenticator app registered to set one up at their next sign-in through
+  Managed Login, before they get in (Amazon Cognito Developer Guide, "Adding
+  MFA to a user pool"). Tell them first. A person who signs in through an
+  identity provider is not asked by the pool: their second factor is the
+  provider's. An account that signs in with a password alone and no person
+  (a script of yours that calls the pool) is refused from then on.
+- **`passwordMinLength`** is the rule for a password as it is set: at
+  registration, when an administrator creates the account, and at a change
+  or reset. Cognito's documentation states it so ("All users must sign up or
+  be created with a password whose length is greater than or equal to this
+  value") and does not say what happens at the sign-in of an account whose
+  password is shorter than a new minimum. So the default stays `8`; if you
+  raise it on a pool with people in it, try the sign-in of an existing
+  account in a test deployment first.
+- **With metering on**, the module's canaries sign in to the pool with a
+  password of 24 characters and nothing else, so `mfa=required` and a
+  minimum above `24` are refused at synthesis.
 
 People sign in to the application through one app client of the pool,
 `open-webui-app`, and by default that client offers the pool's own directory
@@ -379,7 +1077,19 @@ For the opt-in module:
   --yes
 ```
 
-Use `--skip-bootstrap` only after the account/region is bootstrapped.
+The script runs `cdk bootstrap` only when the account and region need it. It
+reads one value, the SSM parameter `/cdk-bootstrap/hnb659fds/version` (the
+bootstrap version every stack checks at deploy; `hnb659fds` is CDK's default
+qualifier), and compares it with the version in the bootstrap template of the
+CDK CLI pinned in `infra/package-lock.json`. At that version or above nothing
+is run. The script bootstraps when the value is below it, absent or cannot be
+read (`ssm:GetParameter`), and when the CLI names no version. `--bootstrap`
+runs `cdk bootstrap` whatever the read says, for instance to restore the
+default bootstrap resources. `--skip-bootstrap` neither reads nor runs it: use
+it when the bootstrap is managed elsewhere (a customised template, another
+team's pipeline). With a qualifier of your own, set
+`@aws-cdk/core:bootstrapQualifier` in the `context` of `infra/cdk.json`: the
+stacks, `cdk bootstrap` and the script's read then all use that qualifier.
 `--environment dev` (or `prod`) deploys the `OpenWebUI-Dev-*`
 (`OpenWebUI-Prod-*`) stacks, whose resources carry the environment's name, so
 that two deployments can share an account and region.
@@ -391,9 +1101,14 @@ The supported script:
 1. validates local tools, AWS credentials, account, and configuration;
 2. checks the application settings in `.env` and keeps them in
    `infra/deploy.config.json`;
-3. bootstraps the target account/region unless skipped;
-4. installs CDK dependencies and optionally builds the metering console;
-5. vendors the SDK packages the provisioner/refresher assets need, from each
+3. installs the CDK dependencies as `infra/package-lock.json` names them
+   (`npm ci`);
+4. bootstraps the target account/region when its bootstrap version is
+   absent, unreadable or below the pinned CDK CLI's, or always with
+   `--bootstrap`, or never with `--skip-bootstrap`, and optionally builds the
+   metering console;
+5. when the model refresher is on, vendors the SDK packages its asset needs,
+   by running `scripts/vendor-gateway-packages.sh --refresher`: from the
    directory's `requirements.txt` (exact versions with hashes), and again
    whenever that file has changed since the last run;
 6. pins the Open WebUI image to a digest and keeps it in
@@ -432,17 +1147,30 @@ image, address or domain from the file: each deployment is given its own.
 The Cognito app-client secret needs no step: the Auth stack stores it in
 Secrets Manager as `open-webui/app-client-secret`
 (`open-webui/<environment>-app-client-secret` when an environment is set) and
-the task definition reads it from there. The Compute stack's earlier
-`open-webui/cognito-client-secret` is no longer written or read by a new task
-definition; it stays for one release so that an ECS rollback to an earlier
-task-definition revision still starts.
+the task definition reads it from there. The Compute stack holds no copy of
+it: the earlier `open-webui/cognito-client-secret` and the execution role's
+read of it are gone. A deployment whose service still runs a task definition
+that names that secret takes one step first:
+[From a deployment that an earlier `deploy.sh` made](#from-a-deployment-that-an-earlier-deploysh-made).
 
 A bare `npx cdk deploy --all` deploys the same stacks when it is given the
 same input: `-c openWebuiImage=<digest>` and, without a custom domain,
 `-c appHost=<the distribution's name>` (or `-c appHostPending=true` for the
-first run of a new deployment), after the preparation steps 4 and 5. Synthesis
-refuses to run without an image digest or without an address, and refuses a
-custom domain that has no certificate.
+first run of a new deployment), after the preparation steps 4 and 5. Step 5
+applies only with `-c enableModelRefresh=true`. It is one command, from the
+repository root; it needs Python 3 with pip and the package index, no AWS
+credentials, and makes no AWS call:
+
+```bash
+scripts/vendor-gateway-packages.sh --refresher   # with -c enableModelRefresh=true
+```
+
+Synthesis refuses to run without an image digest or without an address, and
+refuses a custom domain that has no certificate. With the model refresher
+on, it also refuses to package `gateway/refresher` when that command has not
+installed the directory's current `requirements.txt`: the packages are not in
+git, and a function deployed without them fails only when it runs. The
+message names the command.
 
 ### Stack graph
 
@@ -510,7 +1238,10 @@ aws cognito-idp admin-add-user-to-group \
 ```
 
 Sign out and back in after changing groups so the new access token carries the
-claim.
+claim. Until the operator is in `admin`, the account can be an administrator
+in the application (the first account is) and still get no model: the gateway
+answers a token in no permitted group with 403 `insufficient_scope`
+([Review registration and groups](#4-review-registration-and-groups)).
 
 ### 3. Confirm runtime seeding
 
@@ -546,7 +1277,10 @@ a legitimately empty regional Claude catalog is not necessarily a pipe defect.
 If enabled, follow [`METERING.md#enable-and-validate`](METERING.md#enable-and-validate).
 In particular, run the first pricing refresh before relying on USD limits and
 understand that the capture canary begins at EventBridge rather than at the Open
-WebUI filter.
+WebUI filter. The served canary sends one small request an hour to a model on
+each of its lanes (`servedCanaryLanes`; two open-weight models by default) and
+reports Failure for a lane whose model the account cannot call:
+[`METERING.md#the-served-canary`](METERING.md#the-served-canary).
 
 ## Post-deployment configuration
 
@@ -598,8 +1332,11 @@ module automatically covers them.
 - CloudFront's VPC-origin policy is HTTP-only; the ALB listener is HTTP/80 and
   targets the task on HTTP/8080.
 - Fargate, Aurora, and Redis use private-with-egress subnets.
-- NAT gateways and selected VPC endpoints provide egress. AgentCore/Mantle and
-  GHCR interactions are not proven to stay inside the VPC.
+- The tasks reach Amazon S3, Amazon ECR, CloudWatch Logs and Secrets Manager
+  through VPC endpoints and everything else through a NAT gateway
+  ([Network](#network-nat-gateways-and-vpc-endpoints)): the AgentCore gateway,
+  `bedrock-mantle`, Cognito and the image registry are reached over the
+  internet.
 - CloudFront caching is disabled for the application behavior.
 
 If end-to-end TLS or no-internet-egress is a requirement, change and review the
@@ -609,16 +1346,80 @@ architecture rather than describing the default as compliant.
 
 - Cognito Managed Login and authorization code flow provide user sessions.
 - AgentCore validates the user's access token; the gateway IAM role invokes
-  Mantle.
-- The gateway and project-provisioning roles currently require broad
-  `bedrock-mantle:*` permissions on `*` in this implementation.
-- The Fargate task role has scoped bucket/secret access plus Mantle discovery
-  permissions and log permissions.
+  Mantle. The token must come from this deployment's pool through one of the
+  gateway's app clients and, with the group check on (the default), hold one
+  of the application's role groups in `cognito:groups`: an account in no
+  permitted group is answered 403 `insufficient_scope`
+  ([Review registration and groups](#4-review-registration-and-groups)). With
+  `gatewayGroupCheck=off` the app client alone decides.
+- These five roles are each allowed the `bedrock-mantle` actions they
+  call, on the account's Mantle projects in the Region they call
+  (`arn:<partition>:bedrock-mantle:<region>:<account>:project/*`), and none
+  holds a `bedrock-mantle` action through a wildcard:
+
+  | Role | Actions |
+  |---|---|
+  | Gateway execution role | `ListModels`, `CreateInference` |
+  | Model refresher (`enableModelRefresh=true`) | `ListModels`, `CreateInference` |
+  | Pricing refresher (metering module) | `ListModels` |
+  | Projects provisioner (metering module) | `ListProjects`, `ListTagsForResource`, `CreateProject`, `TagResource`, `ArchiveProject` |
+  | Fargate task role | `ListModels` |
+
+  The two tag actions belong to the provisioner's own calls: Mantle evaluates
+  `ListTagsForResource` when projects are listed and `TagResource` when one
+  is created with tags. The task role's one Mantle call is the Claude
+  pipe's model list (`GET /v1/models`, signed with the task role, because
+  Open WebUI asks a pipe for its models with no user in the request). An
+  earlier deployment held `bedrock-mantle:*` on `*` in the first four roles
+  and `bedrock-mantle:Get*`, `bedrock-mantle:List*` and
+  `bedrock-mantle:CallWithBearerToken` on `*` in the task role; an update
+  narrows them in place. If you have added a Mantle call to one of these
+  functions or to the container, add its action to the role's statement in
+  `infra/lib/gateway-stack.ts`, `infra/lib/metering-stack.ts` or
+  `infra/lib/compute-stack.ts`: a call the role is not allowed is refused
+  at run time (403 `access_denied`, naming the action), not at deployment.
+  That holds for the Claude pipe's `SIGV4_FALLBACK` valve: it sends
+  inference with the task role, which is `bedrock-mantle:CreateInference`,
+  and the task role is not given it (nor was it before this change), so a
+  chat on that path is refused until you add the action to the task role's
+  statement. The allow names the deployment's Region, which is the pipe's
+  `MANTLE_REGION` valve as deployed: a valve changed to another Region (or
+  emptied outside `us-east-1`, the pipe's own default) lists models there,
+  which this role is refused, and the Claude lane shows a discovery error.
+- With the metering module on, the gateway role also denies inference that
+  names a service tier other than standard
+  ([METERING.md](METERING.md#the-service-tier-a-request-is-forwarded-at)).
+- The Fargate task role has scoped bucket/secret access plus the one Mantle
+  action in the table above. It holds no CloudWatch Logs action: the
+  container's output is written to the application's log group by the
+  execution role (next item), and nothing in the container calls CloudWatch
+  Logs. A deployment made
+  before this gets the smaller policy on its next deploy. If you have added
+  something to the container that writes to CloudWatch Logs with the task
+  role, grant that role the actions it needs, on its log group, before you
+  deploy.
+- The Fargate task execution role reads the three secrets the task
+  definition names (the app client's, the signing key and the database's;
+  with `redisAccessControl` at `optional` or `required` also the Redis
+  password) and no other, writes the container's log stream, and can pull the GuardDuty security agent from
+  Amazon ECR
+  ([Amazon GuardDuty Runtime Monitoring](#amazon-guardduty-runtime-monitoring)).
+  It can pull from no repository of another name.
 - AgentCore Policy and Bedrock Guardrails are not deployed by default.
 - Cognito self-sign-up is off unless the deployment passes `--self-signup`.
+- With metering, the admin API's access log holds, for each request, the
+  subject of the caller's token and the address the request came from, for
+  30 days ([Console and API](METERING.md#console-and-api)).
 - With metering, the canary app client that the gateway also trusts offers only
   the administrative password flow: signing in through it takes
   `cognito-idp:AdminInitiateAuth` on the pool, which the canary functions hold.
+  The canaries' users pass the group check through a group of their own,
+  `metering-canary`, which is no role in the application and no cost-center
+  group. Each canary puts its own user in it, so the canary functions also
+  hold `cognito-idp:AdminAddUserToGroup` on the pool. Cognito authorizes that
+  action on the pool and not on a group: those three roles could put any user
+  of the pool in any of its groups, `admin` included, as they can already set
+  any user's password.
 
 ### Data protection and retention
 
@@ -626,6 +1427,18 @@ Aurora, Redis, and S3 use encryption-at-rest settings in the stacks; Redis uses
 TLS. Do not claim all connections are TLS: the documented CloudFront/ALB/task
 hops are HTTP, and this stack does not explicitly add an Aurora SSL mode to the
 application database URL.
+
+The upload bucket has one bucket policy, which the Data stack owns: it
+refuses every request that is not made over TLS and allows nothing. A
+deployment made before this gets the policy on its next deploy, as a new
+resource on the same bucket; the bucket and its objects are untouched. If
+you have put a bucket policy on that bucket yourself, CloudFormation refuses
+to create the stack's (`The bucket policy already exists on bucket ...`), the
+Data stack's update rolls back and your policy stays: before you deploy, move
+its statements into `infra/lib/data-stack.ts`
+(`uploadBucket.addToResourcePolicy`) and delete the policy from the bucket.
+The bucket stays when the Data stack is deleted; its policy does not, so the
+bucket you keep then has none.
 
 The application's distribution writes a CloudFront standard access log to a
 private S3 bucket in the Compute stack (output `EdgeAccessLogBucket`, prefix
@@ -636,8 +1449,8 @@ The query string of the sign-in callback carries the one-time authorization
 code. Objects expire after 90 days. Treat the bucket as personal data, and
 decide who may read it.
 
-Aurora keeps automated backups for 7 days and the Redis node is snapshotted
-daily, unless the deployment sets otherwise
+Aurora keeps automated backups for 7 days, and the Redis node is not
+snapshotted, unless the deployment sets otherwise
 ([Data layer: backups and failover](#data-layer-backups-and-failover)).
 Nothing in the sample tests a restore.
 
@@ -647,12 +1460,17 @@ What the sample does not do in the data layer, and you decide:
   right in the database; there is no separate role with only the rights the
   application needs.
 - **No secret is rotated.** The database password and the other generated
-  secrets keep the value they were created with until you change them.
+  secrets keep the value they were created with until you change them. The
+  Redis password, where there is one, changes when you raise
+  `redisPasswordSerial`.
 - **No customer managed key.** Aurora, Redis, the upload bucket and the
   secrets are encrypted with keys AWS manages for the service: you do not
   control their key policy and cannot disable them.
-- **No Redis AUTH token.** Redis does not authenticate its clients; its
-  security group admits only the application's tasks.
+- **Redis asks for a password only when you set it to.** By default it
+  does not authenticate its clients; its security group admits only the
+  application's tasks. `redisAccessControl=required` makes it ask
+  ([Redis access control](#redis-access-control)); the values before
+  `required` protect nothing.
 - **No access log on the upload bucket.** There is no record of who read or
   wrote which uploaded object, unless you turn on S3 server access logging or
   CloudTrail data events.
@@ -673,6 +1491,8 @@ Before any use outside a disposable evaluation environment:
 - keep self-registration off, or govern it;
 - narrow permissions where the current service authorization surface permits;
 - define backups, restore tests, retention, deletion, and privacy handling;
+- turn on [termination protection](#stacks-termination-protection) for the
+  stacks;
 - test Bedrock throttling, gateway/interceptor failure, database failover,
   Redis loss/eviction, task scale-out, WebSocket behavior, and metering gaps;
 - configure model safety controls appropriate to the use case;
@@ -680,6 +1500,62 @@ Before any use outside a disposable evaluation environment:
 - establish alerts, runbooks, incident response, and cost ownership.
 
 The sample's alarms and defaults are starting evidence, not certification.
+
+### Amazon GuardDuty Runtime Monitoring
+
+The sample does not turn GuardDuty on and adds no agent. Where the account or
+its organization has Runtime Monitoring on and GuardDuty manages the security
+agent for Fargate (automated agent configuration, or a cluster tagged
+`GuardDutyManaged`:`true`), GuardDuty adds the agent as a sidecar container to
+the tasks of each new service deployment, and the image is pulled with the
+task execution role. The Open WebUI image is not in Amazon ECR, so this pull is the role's
+only Amazon ECR permission:
+
+| Action | Resource | Why |
+|---|---|---|
+| `ecr:GetAuthorizationToken` | `*` | The action takes no resource. |
+| `ecr:BatchCheckLayerAvailability`, `ecr:GetDownloadUrlForLayer`, `ecr:BatchGetImage` | `arn:<partition>:ecr:<region>:*:repository/aws-guardduty-agent-fargate` | See below. |
+
+The agent's repository has this name in every Region and is in an AWS account
+that differs by Region. The account is a wildcard so that a Region AWS adds
+later needs no change here. It also matches a repository of this name in any
+other account, which the role can pull only if that account's repository
+policy allows it and a task definition names the image.
+
+Without the pull the task still runs, but without the agent: the sidecar
+stops with `CannotPullContainerError`, and the cluster's Runtime Monitoring
+coverage reads Unhealthy.
+
+- **No new task is forced.** A deployment that takes this grant as an update
+  keeps its running tasks, which have no agent until they are next replaced.
+  To replace them now:
+
+  ```bash
+  aws ecs update-service --cluster open-webui-cluster \
+    --service "$(aws cloudformation describe-stacks --stack-name OpenWebUI-Compute \
+      --query "Stacks[0].Outputs[?OutputKey=='ServiceName'].OutputValue" --output text \
+      --profile YOUR_PROFILE --region us-east-1)" \
+    --force-new-deployment --profile YOUR_PROFILE --region us-east-1
+  ```
+
+  For a named environment the stack is `OpenWebUI-Dev-Compute` or
+  `OpenWebUI-Prod-Compute` and the cluster is `dev-open-webui-cluster` or
+  `prod-open-webui-cluster`.
+- **Telemetry needs no grant, and must not be denied.** The agent sends what
+  it collects with `guardduty:SendSecurityTelemetry` as the task execution
+  role. No policy of the sample allows or denies that action. A service
+  control policy, or a permissions boundary on the role, that denies it or
+  does not allow it stops the telemetry, and the coverage reads Unhealthy
+  although the agent runs.
+- **Network.** The sample changes nothing for the agent. The tasks reach
+  Amazon ECR through the VPC's two Amazon ECR interface endpoints and the
+  image layers through its Amazon S3 gateway endpoint, and the task security
+  group allows all outbound traffic. GuardDuty sets up the agent's connection
+  for the telemetry itself: a link-local address, or a `guardduty-data` VPC
+  endpoint that it creates.
+
+GuardDuty's requirements are in
+[Prerequisites for AWS Fargate (Amazon ECS only) support](https://docs.aws.amazon.com/guardduty/latest/ug/prereq-runtime-monitoring-ecs-support.html).
 
 ## Operations
 
@@ -693,6 +1569,20 @@ aws logs tail /ecs/open-webui --follow \
 Use the Lambda log groups for gateway listing/admission, target provisioning,
 pricing, settlement, canaries, and admin API failures. Avoid copying access
 tokens or sensitive chat content into tickets or public issues.
+
+Each function writes to the log group `/aws/lambda/<function name>`, and the
+stacks set 30 days of retention on every one of them. With metering on,
+that includes the functions the AWS CDK adds for the stacks' custom
+resources: the provider framework function in the Gateway stack, the
+function that copies the console's files and the one that empties the
+console's buckets when they are deleted. One function in each stack that has functions
+is outside that: the one that sets the retention sets 1 day on its own group.
+A deployment creates a group that does not exist yet, and sets the retention
+on one that Lambda created earlier without changing its events. The
+functions' log groups are not stack resources, so they stay, with their
+retention, when a stack is removed (see [Cleanup](#cleanup)). The
+application's group, `/ecs/open-webui`, is a resource of the Compute stack,
+keeps 30 days and is deleted with that stack.
 
 ### Service health
 
@@ -719,7 +1609,7 @@ quiet.
 | `owui-open-webui-database-connections` | The Aurora writer held 80 % or more of an estimate of its connection limit for 15 minutes: 200 connections for each ACU of the maximum capacity (1,280 at 8 ACU, 640 at 4). | Look for tasks that hold connections. A higher maximum capacity raises the limit once the writer has restarted. |
 | `owui-open-webui-cache-memory` | The Redis node used 80 % or more of its memory for 15 minutes. | Move to a larger node type. |
 | `owui-open-webui-cache-cpu` | The Redis node used 45 % or more of its CPU for 15 minutes: 90 % of the one core Redis runs commands on, of the two a `cache.t3.micro` has. | Move to a larger node type. |
-| `owui-open-webui-no-healthy-hosts` | No healthy task behind the load balancer for 15 minutes. | It rolls an ECS deployment back and never notifies ([below](#compute-stack-fails-with-ecs-deployment-alarm-detected)). |
+| `owui-open-webui-no-healthy-hosts` | No healthy task behind the load balancer for 15 minutes (longer where `healthCheckGraceSeconds` is over 600: the grace in minutes plus 5). | It rolls an ECS deployment back and never notifies ([below](#compute-stack-fails-with-ecs-deployment-alarm-detected)). |
 
 With `redisFailover=on` each Redis node has its own pair, named
 `…-cache-memory-node-1`, `…-cache-cpu-node-2` and so on. The thresholds are
@@ -766,8 +1656,8 @@ A changed setting in `.env`, a changed flag and a new image are all deployed
 the same way:
 
 ```bash
-./deploy.sh --skip-bootstrap --profile YOUR_PROFILE --region us-east-1
-# retain --metering, --self-signup, --waf and --environment when the deployment uses them
+./deploy.sh --profile YOUR_PROFILE --region us-east-1
+# retain --metering, --self-signup, --waf, --no-gateway-group-check and --environment when the deployment uses them
 ```
 
 `cdk deploy` registers the new task definition and rolls the service. There is
@@ -776,6 +1666,44 @@ removed, because what they changed was undone by the next `cdk deploy`.
 
 The image stays at the pinned digest. To change it, follow the
 [upgrade runbook](UPGRADE_RUNBOOK.md) and record the resulting digest.
+
+### From a deployment that an earlier `deploy.sh` made
+
+Earlier versions of `deploy.sh` copied the Cognito app client's secret into
+the Compute stack's `open-webui/cognito-client-secret` after `cdk deploy` and
+registered a task definition of their own that reads it. This version's
+Compute stack deletes that secret and the execution role's read of it. A task
+definition that still names the secret then cannot start a task: ECS reads the
+secret when it provisions one.
+
+Before you deploy this version, read what the service runs:
+
+```bash
+CLUSTER=open-webui-cluster   # dev-open-webui-cluster, prod-open-webui-cluster
+SERVICE=$(aws ecs list-services --cluster "$CLUSTER" \
+  --query 'serviceArns[0]' --output text)
+TASK_DEFINITION=$(aws ecs describe-services --cluster "$CLUSTER" \
+  --services "$SERVICE" --query 'services[0].taskDefinition' --output text)
+aws ecs describe-task-definition --task-definition "$TASK_DEFINITION" \
+  --query "taskDefinition.containerDefinitions[].secrets[?name=='OAUTH_CLIENT_SECRET'].valueFrom" \
+  --output text
+```
+
+- The answer names `app-client-secret`: deploy this version.
+- The answer names `cognito-client-secret`: deploy the commit before this
+  change first (the last one whose `infra/lib/compute-stack.ts` declares
+  `CognitoClientSecret`). Its Compute stack registers a task definition that
+  reads the Auth stack's secret and moves the service to it, and it keeps the
+  old secret meanwhile. When the service is steady and the command above names
+  `app-client-secret`, deploy this version.
+
+After this version an ECS rollback to a task definition revision that names
+`cognito-client-secret` no longer starts. Roll back to a revision that names
+`app-client-secret`, or deploy an earlier commit whose task definition reads
+`app-client-secret`; the deploy registers a revision of its own. The secret is
+deleted with the stack update; nothing of the deployment reads it by then, and
+the app client's secret itself stays in the Auth stack's secret and in
+Cognito.
 
 ## Troubleshooting
 
@@ -833,7 +1761,9 @@ deleted while it is still transitioning. When an unrelated resource fails the
 create, CloudFormation cancels the in-flight VPC origin, the distribution's
 create fails with "a crud operation is in progress or failed for the specified
 vpcorigin resource", and the rollback's delete of the origin is refused. The
-stack ends in `ROLLBACK_FAILED`.
+stack ends in `ROLLBACK_FAILED`. (With
+[`terminationProtection`](#stacks-termination-protection) on, turn the
+protection off for the stack before the `delete-stack` below.)
 
 A stack whose *initial* create rolled back cannot be updated or continued, and
 `./deploy.sh` has no recovery for this state — it will fail again. Confirm the
@@ -875,11 +1805,23 @@ refreshed. Do not depend on account creation order.
 
 ### No models appear
 
-1. Check the seeder output in `/ecs/open-webui` logs.
-2. Confirm `gw`, `gwr`, and the global Claude pipe are present.
-3. Confirm the capability snapshot matches the target region/account.
-4. Check gateway interceptor logs for model-list flavor/path handling.
-5. For Claude, check direct catalog discovery, task-role permissions, and
+1. For one account and not the others: check its Cognito groups. The gateway
+   answers a token in no permitted group with HTTP 403, `insufficient_scope`
+   in the body and in `WWW-Authenticate`
+   (`Bearer error="insufficient_scope", error_description="Authorization denied"`),
+   so the two gateway connections list nothing. The Claude models can still
+   be listed, because the pipe reads the catalog with the task role, and each
+   request to one fails with the same 403. The account can be an
+   administrator in the application and still be that case
+   ([Review registration and groups](#4-review-registration-and-groups)). Add
+   it to a permitted group; its models come back when its access token is
+   refreshed, 60 minutes at most, or at a new sign-in (verify the refresh on
+   the Open WebUI version you run, as that section says).
+2. Check the seeder output in `/ecs/open-webui` logs.
+3. Confirm `gw`, `gwr`, and the global Claude pipe are present.
+4. Confirm the capability snapshot matches the target region/account.
+5. Check gateway interceptor logs for model-list flavor/path handling.
+6. For Claude, check direct catalog discovery, task-role permissions, and
    regional `anthropic.*` availability.
 
 ### A listed model fails
@@ -889,11 +1831,18 @@ listing. Run the probe with deployment credentials, capture the exact service
 response, and update/redeploy the snapshot or refresh the target. Do not solve
 it by advertising every catalog model in every lane.
 
+A 403 with `insufficient_scope` is not the model: the gateway refused the
+caller, whose token holds none of the permitted groups. An account taken out
+of its groups while a session is open is that case from its next token
+refresh on (see "No models appear", point 1).
+
 ### Claude asks for SSO
 
 The pipe did not find a usable OAuth session and `SIGV4_FALLBACK` is off. Use
 Cognito sign-in. Enabling fallback switches to a shared Fargate task-role call
-and loses per-user gateway attribution.
+and loses per-user gateway attribution; the task role as deployed is refused
+that call until you add `bedrock-mantle:CreateInference` to it
+([Identity and permissions](#identity-and-permissions)).
 
 ### Application returns 5xx/504
 
@@ -952,6 +1901,8 @@ intend to remove. From the repository root, prepare a clean clone for synthesis:
 
 ```bash
 npm --prefix infra ci
+# Only when the deployment has the model refresher on: its packages.
+scripts/vendor-gateway-packages.sh --refresher
 # Required when the stack list includes OpenWebUI-Metering:
 npm --prefix console ci
 npm --prefix console run build
@@ -980,6 +1931,20 @@ CDK_DEFAULT_ACCOUNT="$ACCOUNT" CDK_DEFAULT_REGION="$REGION" AWS_REGION="$REGION"
     --profile "$PROFILE"
 ```
 
+A deployment with [`terminationProtection`](#stacks-termination-protection)
+on refuses the deletion. Turn the protection off first, for each stack, which
+changes nothing else:
+
+```bash
+aws cloudformation update-termination-protection \
+    --no-enable-termination-protection \
+    --stack-name OpenWebUI-Compute \
+    --profile "$PROFILE"
+```
+
+A deploy with the setting `off` does the same, and also rolls out whatever
+else differs between the checkout and the deployment.
+
 Read the region-bound change prompt and confirm every named stack; do not use
 forced/noninteractive deletion in an environment you have not independently
 verified.
@@ -987,15 +1952,16 @@ verified.
 After stack removal, inventory and deliberately handle:
 
 - retained Aurora clusters/snapshots and deletion protection;
-- retained Cognito user pools/users;
+- retained Cognito user pools/users (the pool has deletion protection on);
 - retained or non-empty S3 buckets and object versions, the uploads bucket
-  and the distribution's access-log bucket among them (both are retained);
+  and the distribution's access-log bucket among them (both are retained;
+  the uploads bucket keeps earlier versions of an object for 35 days);
 - Secrets Manager secrets and recovery windows;
 - CloudWatch log groups, alarms, dashboards, and SNS subscriptions;
 - any Mantle Projects: archived ones, and active ones the provisioner did not
   archive (see [Team attribution](METERING.md#team-attribution));
-- the metering table, which is retained when its stack is deleted, and its
-  backups (see [The table outlives the stack](METERING.md#the-table-outlives-the-stack));
+- the metering table, which is retained when its stack is deleted and has
+  deletion protection on, and its backups (see [The table outlives the stack](METERING.md#the-table-outlives-the-stack));
   and
 - NAT, endpoints, ENIs, or network resources blocked by retained dependencies.
 

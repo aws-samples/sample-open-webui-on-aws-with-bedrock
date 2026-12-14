@@ -41,6 +41,10 @@ dropped without a trace:
                   model was called in that Region (docs/METERING.md, "What the
                   reconciliation compares").
 
+A ledger row marked `synthetic` (the capture canary's hourly event, settled
+with no model call behind it) is on neither side: the report counts such rows
+and their tokens apart (`synthetic`).
+
 The ledger's model is the id the request named, without its routing scope; the
 bill's is the model without a version suffix. A ledger id that is not billed
 under its own name is compared under the first of its aliases
@@ -108,12 +112,20 @@ def _ledger_sums(day: str) -> dict:
         "ExpressionAttributeValues": {":pk": {"S": f"LEDGER#{day}"}},
     }
     unsettled_usd = 0.0
+    synthetic = {"rows": 0, "tokens": 0}
     while True:
         page = ddb.query(**kwargs)
         for it in page.get("Items", []):
             state = it.get("state", {}).get("S", "")
             model = it.get("model", {}).get("S", "unknown")
-            if state in ("SETTLED", "SETTLED_AT_ESTIMATE"):
+            if it.get("synthetic", {}).get("BOOL"):
+                # the capture canary's event: settled, and no model was
+                # called, so the bill cannot hold it. Counted apart.
+                synthetic["rows"] += 1
+                synthetic["tokens"] += (
+                    int(it.get("tokens_in", {}).get("N", "0")) + int(it.get("tokens_out", {}).get("N", "0"))
+                )
+            elif state in ("SETTLED", "SETTLED_AT_ESTIMATE"):
                 agg = sums.setdefault(model, _no_tokens())
                 # tokens_in is the whole input; the two cache counts are parts
                 # of it (never more than it, whatever a row says)
@@ -130,7 +142,7 @@ def _ledger_sums(day: str) -> dict:
         if not lek:
             break
         kwargs["ExclusiveStartKey"] = lek
-    return {"models": sums, "unsettled_usd": unsettled_usd}
+    return {"models": sums, "unsettled_usd": unsettled_usd, "synthetic": synthetic}
 
 
 def _account_of(context) -> str:
@@ -259,6 +271,8 @@ def handler(event, context):
         _metric("ReconciliationDriftPct", abs(agg_drift), {"Model": "ALL"}, "Percent")
     # Usage types of the endpoint that were not compared, by kind.
     report["left_out"] = bill["left_out"]
+    # Ledger rows that were not compared: the capture canary's events.
+    report["synthetic"] = ledger["synthetic"]
     _metric("UnsettledEstimateUSD", report["unsettled_usd"])
     log.info(json.dumps(report))
     return report
