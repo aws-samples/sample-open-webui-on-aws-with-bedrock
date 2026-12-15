@@ -1769,22 +1769,48 @@ gateway made as this sample makes it (below).
   `store: true`: 200. A `GET` and a `DELETE` of the response through the
   gateway: 400 each time, and the interceptor was not called. Chat
   Completions on `bedrock-mantle` took `store: false` from one model of
-  each of nine providers. Not measured: a gateway with the metering module
-  (its interceptor's code leaves `store` as it is), and other Regions.
-- **Not covered by the default:** two parts of the sample send Responses
-  requests of their own, with no `store` and no person's text in them.
-  Each such request that a model answers is kept for the 30 days like any
-  other.
-  1. The metering module's served canary sends one Responses request an
-     hour; its input is the one word `canary`.
+  each of nine providers. Not measured: other Regions.
+
+  Two more measurements the same day, for the sample's own senders
+  (below), neither with the one model or the gateway of the first.
+  Straight at `bedrock-mantle`, with the refresher's request, each of the
+  64 models the catalog listed: on both Chat Completions paths every one
+  was answered with the same status with `store: false` as without it
+  (46 models with 200 on a path); on the Responses paths 20 answered 200
+  with `store: false`, and none of the others answered 200 without it
+  (one was refused for its rate limit both ways and is not decided). And
+  through a gateway with the metering module's interceptor, which writes
+  the request body again: the served canary's two requests were answered
+  200 with `store: false`, and the Responses one was then not there to
+  read back (404). Not measured: a metering deployment with a project
+  map.
+- **Not covered by the default:** the requests Open WebUI makes with
+  neither set of defaults (**What the defaults do not reach**, above). The two
+  parts of the sample whose own requests a model answers are not reached
+  by the default either, since they do not go through Open WebUI; each
+  says `store: false` itself, on Chat Completions and on Responses, so
+  nothing they send is kept this way. Neither sends a person's text.
+  1. The metering module's served canary, once an hour on each lane it is
+     given; its input is the one word `canary`.
   2. The scheduled model refresher, where it is turned on
-     (`ENABLE_MODEL_REFRESH=true`, off by default), sends at each run
-     (every 24 hours unless `MODEL_REFRESH_RATE_HOURS` says otherwise) one
-     request with the input `hi` to each model of the catalog on each of
-     the two Responses paths, straight to `bedrock-mantle` as the
-     refresher's own role and not through the gateway.
-     `scripts/probe-model-capabilities.py` sends the same requests, as
-     whoever runs it, each time it is run.
+     (`ENABLE_MODEL_REFRESH=true`, off by default), at each run (every 24
+     hours unless `MODEL_REFRESH_RATE_HOURS` says otherwise): one request
+     with the input `hi` to each model of the catalog on each path of the
+     two lanes, straight to `bedrock-mantle` as the refresher's own role
+     and not through the gateway. `scripts/probe-model-capabilities.py`
+     sends the same requests, as whoever runs it, each time it is run.
+
+  Their requests to Anthropic Messages have no `store` and keep nothing
+  this way. A deployment from before they said `store: false` sent the
+  Responses ones without it: each that a model answered is kept for its
+  30 days in the account that sent it (the deployment's, or for the
+  script the account of whoever ran it), in the Project the request ran
+  in. No more are added once the deployment is updated to this version:
+  the canary is the metering stack's and the refresher the gateway
+  stack's, so both stacks; and for the script, once it is run from this
+  version. Those already there go when their 30 days end. Deleting one
+  sooner takes its id, and the refresher and the script keep none; the
+  canary's is the `response_id` of its usage event.
 
 Aurora keeps automated backups for 7 days, and the Redis node is not
 snapshotted, unless the deployment sets otherwise

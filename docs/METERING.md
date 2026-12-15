@@ -1314,8 +1314,12 @@ as its own user, as the block canary does, and calls the gateway's address
 with that user's token, once on each lane it is given, asking for the fewest
 output tokens the lane takes (`max_tokens` 1 on `chat/completions` and
 `messages`, `max_output_tokens` 16 on `responses`, the least that API takes).
-It does not go through the application, the pipe or the filter, and no person's
-sign-in is involved.
+On `chat/completions` and `responses` the request says `store: false`, as a
+chat of the deployment does by its default, so Amazon Bedrock does not keep
+the canary's hourly Responses request for 30 days
+([what it keeps otherwise](AWS_DEPLOYMENT_GUIDE.md#gwr-store)); `messages`
+has no such field. It does not go through the application, the pipe or the
+filter, and no person's sign-in is involved.
 
 A run reports `ServedCanaryOK` only when every lane it called answered 200
 with a model's reply: a chat completion with a choice, a response that is

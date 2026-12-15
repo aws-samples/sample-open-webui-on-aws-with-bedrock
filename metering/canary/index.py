@@ -355,13 +355,22 @@ SERVED_LIMIT_USD = "100"
 SERVED_TIMEOUT_S = 30
 
 
+# The two OpenAI lanes say `store: false`, as a chat of the deployment does by
+# its default: without it Amazon Bedrock keeps each answered Responses request
+# for 30 days in the deployment's account, and the canary would leave one an
+# hour. The Messages lane has no such field.
 def _served_chat(model: str) -> dict:
-    return {"model": model, "messages": [{"role": "user", "content": "canary"}], "max_tokens": 1}
+    return {
+        "model": model,
+        "messages": [{"role": "user", "content": "canary"}],
+        "max_tokens": 1,
+        "store": False,
+    }
 
 
 def _served_responses(model: str) -> dict:
     # 16 is the least the Responses API takes for max_output_tokens.
-    return {"model": model, "input": "canary", "max_output_tokens": 16}
+    return {"model": model, "input": "canary", "max_output_tokens": 16, "store": False}
 
 
 def _served_messages(model: str) -> dict:
