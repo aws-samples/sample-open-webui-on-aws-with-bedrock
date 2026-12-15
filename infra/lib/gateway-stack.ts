@@ -32,6 +32,13 @@ export interface GatewayStackProps extends cdk.StackProps {
    */
   metering?: boolean;
   /**
+   * The step that takes the module out of a deployment that has the Metering
+   * stack (`-c metering=detach`, docs/METERING.md "De-wire the module"): the
+   * stack is what it is without metering, and keeps the canary app client
+   * with the export of its id, which the deployed Metering stack still reads.
+   */
+  meteringDetach?: boolean;
+  /**
    * The gateway's group check (lib/gateway-settings.ts): the groups of which a
    * token's `cognito:groups` must hold one. Absent ⇒ no claim rule: the
    * authorizer checks the issuer and the app client alone.
@@ -118,7 +125,10 @@ export class GatewayStack extends cdk.Stack {
     // 5 minutes and auto-rolls-back on errors (docs/METERING.md).
     let interceptorInvokeArn: string;
     let interceptor: lambda.Function;
-    if (props.metering) {
+    // Made with metering on, and kept by the detach step: there the gateway
+    // no longer admits it (AllowedClients below), and it stays only because
+    // its id is an export the deployed Metering stack reads.
+    if (props.metering || props.meteringDetach) {
       // Canary app client: the metering canaries authenticate as REAL pool
       // users (the main app client is SRP+secret, unusable headlessly). Added
       // to the gateway's AllowedClients below so canary JWTs pass inbound auth
@@ -143,7 +153,12 @@ export class GatewayStack extends cdk.Stack {
         disableOAuth: true,
         accessTokenValidity: cdk.Duration.minutes(60),
       });
-
+      if (!props.metering) {
+        // The name CDK gave the reference when the Metering stack read it.
+        this.exportValue(this.canaryClient.userPoolClientId);
+      }
+    }
+    if (props.metering) {
       // The canaries' group: what their users pass the gateway's group check
       // through. A group of its own, in the check's list only: not a role of
       // the application (OAUTH_ALLOWED_ROLES) and not a cost-center group
@@ -375,7 +390,7 @@ export class GatewayStack extends cdk.Stack {
         AuthorizerConfiguration: {
           CustomJWTAuthorizer: {
             DiscoveryUrl: discoveryUrl,
-            AllowedClients: this.canaryClient
+            AllowedClients: props.metering && this.canaryClient
               ? [props.userPoolClient.userPoolClientId, this.canaryClient.userPoolClientId]
               : [props.userPoolClient.userPoolClientId],
             // The group check: one claim rule, in the shape the service was

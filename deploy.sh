@@ -111,6 +111,12 @@ Options:
                         Region and the script found no exclusion for the
                         deployment's VPC (default: stop before anything is made)
   --metering           Enable the opt-in metering/quota module (docs/METERING.md)
+  --metering-detach    The first of the three steps that take the metering module
+                        out of a deployment made with --metering: everything is
+                        deployed as without metering, and the Auth and Gateway
+                        stacks keep what the Metering stack still reads. Then
+                        delete the Metering stack, then deploy without either
+                        option (docs/METERING.md, "De-wire the module")
   --metering-mode MODE  Metering decision mode: enforce (default) or observe
   --metering-gsi-phase N
                         Metering upgrade phase: 1 adds only the first console GSI
@@ -173,6 +179,7 @@ while [[ $# -gt 0 ]]; do
       err "Edit .env and run ./deploy.sh; cdk deploy rolls the service to the new settings."
       exit 1;;
     --metering)      METERING=on; CLI_SET+=" METERING"; shift;;
+    --metering-detach) METERING=detach; CLI_SET+=" METERING"; shift;;
     --metering-mode) METERING_MODE="$2"; CLI_SET+=" METERING_MODE"; shift 2;;
     --metering-gsi-phase) METERING_GSI_PHASE="$2"; CLI_SET+=" METERING_GSI_PHASE"; shift 2;;
     --self-signup)   SELF_SIGNUP=on; CLI_SET+=" SELF_SIGNUP"; shift;;
@@ -190,6 +197,7 @@ done
 # (ENVIRONMENT=dev there would otherwise choose the stacks).
 FLAGS_ONLY=" ENVIRONMENT APP_HOST IMAGE_LATEST ENV_FILE ENV_FILE_GIVEN ENV_FILE_IMAGE FORCE_CDK_BOOTSTRAP NETWORK_ONLY IGNORE_VPC_BPA "
 ENV_FILE_IMAGE=""
+ENV_FILE_METERING=""
 load_env_file() {
   if [[ -f "$ENV_FILE" ]]; then
     info "Loading configuration from $ENV_FILE"
@@ -203,6 +211,7 @@ load_env_file() {
       value=$(echo "$value" | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")
       [[ "$FLAGS_ONLY" == *" $key "* ]] && continue
       [[ "$key" == "OPEN_WEBUI_IMAGE" ]] && ENV_FILE_IMAGE="$value"
+      [[ "$key" == "METERING" ]] && ENV_FILE_METERING="$value"
       # CLI flags win over .env for the variables they set
       [[ " $CLI_SET " == *" $key "* ]] && continue
       export "$key=$value" 2>/dev/null || true
@@ -227,6 +236,14 @@ load_env_file
 AWS_PROFILE="${AWS_PROFILE:-${AWS_DEPLOY_PROFILE:-}}"
 AWS_REGION="${AWS_REGION:-${BEDROCK_REGION:-us-east-1}}"
 METERING="${METERING:-off}"
+# The deploy after --metering-detach names no metering option: with METERING=on
+# still in the file it would wire the module again, onto a deployment whose
+# Metering stack has just been deleted.
+if [[ "$METERING" == "detach" && "$ENV_FILE_METERING" == "on" ]]; then
+  err "$ENV_FILE sets METERING=on, and this run takes the module out (--metering-detach)."
+  err "Take that line out of the file first: the deploy that ends the three steps reads it."
+  exit 1
+fi
 METERING_MODE="${METERING_MODE:-enforce}"
 METERING_GSI_PHASE="${METERING_GSI_PHASE:-}"
 SELF_SIGNUP="${SELF_SIGNUP:-off}"
@@ -283,8 +300,8 @@ if [[ -n "$GATEWAY_GROUP_CHECK" && "$GATEWAY_GROUP_CHECK" != "on" && "$GATEWAY_G
   err "GATEWAY_GROUP_CHECK must be 'on' or 'off' (got '$GATEWAY_GROUP_CHECK')."
   exit 1
 fi
-if [[ "$METERING" != "on" && "$METERING" != "off" ]]; then
-  err "METERING must be 'on' or 'off' (got '$METERING')."
+if [[ "$METERING" != "on" && "$METERING" != "off" && "$METERING" != "detach" ]]; then
+  err "METERING must be 'on', 'off' or 'detach' (got '$METERING')."
   exit 1
 fi
 if [[ "$METERING_MODE" != "enforce" && "$METERING_MODE" != "observe" ]]; then
@@ -740,6 +757,9 @@ else
 fi
 echo -e "  Fargate CPU:    ${BOLD}$FARGATE_CPU${NC}"
 echo -e "  Fargate Memory: ${BOLD}${FARGATE_MEMORY} MiB${NC}"
+if [[ "$METERING" == "detach" && "$NETWORK_ONLY" != "true" ]]; then
+  echo -e "  Metering:       ${BOLD}detach: step 1 of 3 of taking the module out (${STACK_PREFIX}Metering is not touched)${NC}"
+fi
 echo -e "  Self sign-up:   ${BOLD}$SELF_SIGNUP${NC}"
 echo -e "  Web ACL (WAF):  ${BOLD}$WAF${NC}"
 if [[ "$SERVICE_STOPPED" == "on" && "$NETWORK_ONLY" != "true" ]]; then
@@ -906,6 +926,8 @@ if [[ "$NETWORK_ONLY" == "true" ]]; then
   info "Deploying ${STACK_PREFIX}Network alone (--network-only)."
 elif [[ "$METERING" == "on" ]]; then
   info "Deploying the five base stacks plus opt-in Metering (CDK resolves dependencies)."
+elif [[ "$METERING" == "detach" ]]; then
+  info "Deploying the five base stacks without metering; Auth and Gateway keep what ${STACK_PREFIX}Metering reads (--metering-detach)."
 else
   info "Deploying the five base stacks (CDK resolves dependencies)."
 fi
@@ -1168,6 +1190,10 @@ QUICK_REDEPLOY=$(printf '%q ' ./deploy.sh "${QUICK_COMMON[@]}" "${QUICK_TOPOLOGY
 QUICK_UPGRADE=$(printf '%q ' ./deploy.sh --image-latest "${QUICK_COMMON[@]}" "${QUICK_TOPOLOGY[@]}")
 echo -e "    Redeploy (settings in .env, same image):  ${BOLD}${QUICK_REDEPLOY% }${NC}"
 echo -e "    Upgrade to the newest release:            ${BOLD}${QUICK_UPGRADE% }${NC}"
+if [[ "$METERING" == "detach" ]]; then
+  echo -e "    Metering, step 2 of 3: delete ${STACK_PREFIX}Metering (docs/METERING.md, \"De-wire the module\")."
+  echo -e "    Metering, step 3 of 3: then the Redeploy command above, which names no metering option (and no METERING in .env)."
+fi
 if [[ -n "$EFFECTIVE_DOMAIN" ]]; then
   echo -e "    DNS CNAME:        ${BOLD}$EFFECTIVE_DOMAIN → $CF_DOMAIN${NC}"
 fi

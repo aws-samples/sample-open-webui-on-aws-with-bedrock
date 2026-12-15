@@ -358,7 +358,9 @@ one the image pins in `backend/requirements.txt`:
   `adminApiRateLimit` and `adminApiBurstLimit` (keys of
   `infra/deploy.config.json`, or `-c` with bare CDK) change that, and the
   API writes a line for each request to a log group
-  ([Console and API](METERING.md#console-and-api)).
+  ([Console and API](METERING.md#console-and-api)). A deployment that has
+  the module does not lose it by a deploy without the option:
+  [De-wire the module](METERING.md#de-wire-the-module) has the three steps.
 - **Scheduled model refresh:** set `ENABLE_MODEL_REFRESH=true` in `.env` and,
   optionally, `MODEL_REFRESH_RATE_HOURS=24`. With `--metering`, read
   [the model list with the scheduled refresher](METERING.md#the-model-list-with-the-scheduled-refresher)
