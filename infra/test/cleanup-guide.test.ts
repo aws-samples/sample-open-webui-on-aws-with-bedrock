@@ -923,10 +923,20 @@ describe('the guide\'s Cleanup section', () => {
         .toEqual([['Delete', 'object', undefined]]);
       const canaryEnv = functions.map(([, r]) => r.Properties.Environment?.Variables).filter((v) => v?.USERNAME);
       for (const v of canaryEnv) expect(JSON.stringify(v.PASSWORD_SECRET_ARN)).toMatch(/^\{"Ref":"CanaryPassword\w+"\}$/);
-      // A canary sets a password only for a user it creates (metering/tests/test_canary_auth.py
-      // holds the function to it), so the text sends the reader to delete them before metering returns.
-      expect(flat).toContain('Delete the users before a later deploy with `--metering`');
-      expect(flat).toContain('`NotAuthorizedException`');
+      // A canary sets its user's password from the secret at every run, for a user it finds as
+      // for one it creates (metering/tests/test_canary_auth.py holds the function to it), so the
+      // users of an earlier deployment may stay: the text asks for no deletion before metering
+      // returns. The canaries' role holds the call on the pool (sign-in-surface.test.ts).
+      expect(flat).toContain('Deleting them is tidying, not a condition of a later deploy with `--metering`');
+      expect(flat).toContain('each canary sets its user\'s password from the new secret at every run');
+      expect(flat).not.toContain('Delete the users before a later deploy');
+      expect(flat).not.toContain('`NotAuthorizedException`');
+      // Nor does any other passage: "The table outlives the stack" asked for it, and the
+      // canaries' own passage said the password is set only when the user is made.
+      const whole = METERING.replace(/\s+/g, ' ');
+      expect(whole).not.toContain('Delete the canaries\' users');
+      expect(whole).not.toContain('which it sets only then');
+      expect(whole).toContain('with the stack\'s generated password, which it sets at every run');
 
       // The filter: the name and ID the seeder writes, and the two names the filter reads from the
       // task's environment, which only a task with metering has.

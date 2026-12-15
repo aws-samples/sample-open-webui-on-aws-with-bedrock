@@ -1261,10 +1261,12 @@ says that this user's events have no model call behind them
 ([what each canary leaves in the books](#what-each-canary-leaves-in-the-books)).
 
 Each canary signs in as a user of the pool that it makes itself, with the
-stack's generated password, which it sets only then
+stack's generated password, which it sets at every run
 (`metering-block-canary@example.invalid`,
 `metering-capture-canary@example.invalid`,
-`metering-served-canary@example.invalid`). At every run it also puts that
+`metering-served-canary@example.invalid`), so a user left in the pool by an
+earlier Metering stack signs in with the new stack's password. At every run
+it also puts that
 user in the Cognito group `metering-canary`, which the Gateway stack makes
 with the canary app client. The gateway's group check lets that group through
 ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#4-review-registration-and-groups));
@@ -1796,9 +1798,7 @@ next deploy, as an update in place; the table and its data are not touched.
 
 Because the name is fixed, a Metering stack created later in the same account
 and Region does not adopt a retained table. Take an on-demand backup of the
-retained table before you deploy metering again. (Delete the canaries' users
-of the earlier deployment before that deploy too:
-[De-wire the module](#de-wire-the-module), "What the three steps leave".)
+retained table before you deploy metering again.
 CloudFormation refuses to
 create a table whose name exists and rolls the stack creation back; it is
 documented to delete on rollback only what that operation created, which the
@@ -1953,11 +1953,12 @@ stack owns them:
   ```
 
   "User does not exist" for one of the three means that canary never ran;
-  the loop goes on to the next. Delete the users before a later deploy with
-  `--metering`. That deploy generates a new password, and a canary sets the
-  password only of a user it creates: with the old users still in the pool,
-  every run of all three canaries fails at the sign-in
-  (`NotAuthorizedException`) and their alarms go to `ALARM`.
+  the loop goes on to the next. Deleting them is tidying, not a condition of
+  a later deploy with `--metering`. That deploy generates a new password, and
+  each canary sets its user's password from the new secret at every run,
+  for a user it finds in the pool as for one it creates: with the old users
+  still in the pool, each canary's first run gives its user the new password
+  and signs in with it.
 - **The filter `Usage Metering`** (function ID `metering`) in Open WebUI's
   database, active and global, as the seeder wrote it. The tasks that step 1
   starts no longer run the seeder and no longer have `METERING_BUS` and
