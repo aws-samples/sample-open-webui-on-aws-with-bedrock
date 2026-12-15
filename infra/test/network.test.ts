@@ -73,7 +73,55 @@ function endpointServices(t: Template): Record<string, string> {
 
 describe('the network, as deployed by default', () => {
   let net: Template;
-  beforeAll(() => { net = network(ARGS); }, TIMEOUT);
+  let compute: Template;
+  beforeAll(() => {
+    const s = synthesize(ARGS);
+    if (s.status !== 0) throw new Error(s.output);
+    net = s.templates['OpenWebUI-Network'];
+    compute = s.templates['OpenWebUI-Compute'];
+  }, TIMEOUT);
+
+  test('the private subnets the stack names, and deploy.sh finds by their tag, are the load balancer\'s', () => {
+    // Under VPC Block Public Access these are the subnets to have excluded (the guide, "VPC Block
+    // Public Access"): deploy.sh looks for them by the tag, and --network-only prints the output.
+    const tagged = resourcesOfType(net, 'AWS::EC2::Subnet')
+      .filter((subnet) => (subnet.resource.Properties.Tags as Array<{ Key: string; Value: string }>)
+        .some((tag) => tag.Key === 'aws-cdk:subnet-type' && tag.Value === 'Private'))
+      .map((subnet) => subnet.id).sort();
+    expect(tagged).toHaveLength(NETWORK_AVAILABILITY_ZONES);
+    const script = fs.readFileSync(path.join(INFRA_DIR, '..', 'deploy.sh'), 'utf-8');
+    expect(script).toContain('"Name=tag:aws-cdk:subnet-type,Values=Private"');
+
+    const output = (net.Outputs as Record<string, any>).PrivateSubnetIds.Value;
+    expect(output['Fn::Join'][0]).toBe(',');
+    expect(output['Fn::Join'][1].map((part: any) => part.Ref).sort()).toEqual(tagged);
+
+    // The one load balancer, internal, the target of the CloudFront VPC origin: its subnets are
+    // read from the network stack's exports.
+    const exported: Record<string, string> = {};
+    for (const o of Object.values(net.Outputs as Record<string, any>)) {
+      if (typeof o.Export?.Name === 'string' && typeof o.Value?.Ref === 'string') exported[o.Export.Name] = o.Value.Ref;
+    }
+    const balancers = resourcesOfType(compute, 'AWS::ElasticLoadBalancingV2::LoadBalancer');
+    expect(balancers).toHaveLength(1);
+    expect(balancers[0].resource.Properties.Scheme).toBe('internal');
+    const placed = (balancers[0].resource.Properties.Subnets as any[]).map((subnet) => exported[subnet['Fn::ImportValue']]).sort();
+    expect(placed).toEqual(tagged);
+    const origins = resourcesOfType(compute, 'AWS::CloudFront::VpcOrigin');
+    expect(origins).toHaveLength(1);
+    expect(origins[0].resource.Properties.VpcOriginEndpointConfig.Arn).toEqual({ Ref: balancers[0].id });
+
+    // And they have no route to the internet gateway: an exclusion of them opens no path the
+    // subnets themselves have.
+    for (const subnet of tagged) {
+      const tables = resourcesOfType(net, 'AWS::EC2::SubnetRouteTableAssociation')
+        .filter((a) => a.resource.Properties.SubnetId.Ref === subnet).map((a) => a.resource.Properties.RouteTableId.Ref);
+      expect(tables).toHaveLength(1);
+      const routes = resourcesOfType(net, 'AWS::EC2::Route').filter((r) => r.resource.Properties.RouteTableId.Ref === tables[0]);
+      expect(routes.length).toBeGreaterThan(0);
+      for (const route of routes) expect(route.resource.Properties.GatewayId).toBeUndefined();
+    }
+  });
 
   test('the default is one NAT gateway for each of the two Availability Zones', () => {
     expect(NETWORK_AVAILABILITY_ZONES).toBe(2);

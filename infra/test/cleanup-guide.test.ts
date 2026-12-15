@@ -17,6 +17,12 @@
  * taken from the templates of the real application (three syntheses: with metering, without, and
  * with `metering=detach`, the step between the two; the named environment once more). `npx`,
  * `npm` and `cdk` are stand-ins that fail: the section may not need them.
+ *
+ * Two things the section removes are in no stack: the exclusions from VPC Block
+ * Public Access, and the interface endpoint and security group that Amazon
+ * GuardDuty makes in the VPC for its Runtime Monitoring agent. The stand-in keeps
+ * them too, and fails the network stack's deletion while the endpoint or the group
+ * is there, as measured in one run (us-east-1, 2026-12-15).
  */
 import { spawnSync } from 'child_process';
 import * as fs from 'fs';
@@ -42,6 +48,11 @@ const blockWith = (text: string) => {
 // The values the guide's first block sets, as written.
 const PROFILE = 'YOUR_PROFILE';
 const REGION = 'YOUR_DEPLOYMENT_REGION';
+// What the stand-in's account holds outside the stacks.
+const FAKE_VPC = 'vpc-0a1b2c3d4e5f60718';
+const FAKE_ENDPOINT = 'vpce-0123456789abcdef0';
+const FAKE_GROUP = 'sg-0fedcba9876543210';
+const FAKE_SUBNETS = ['subnet-0aaaaaaaaaaaaaaa1', 'subnet-0bbbbbbbbbbbbbbb2', 'subnet-0ccccccccccccccc3', 'subnet-0ddddddddddddddd4'];
 
 /**
  * Stands for the AWS CLI. A stack is a file named after it that holds its
@@ -69,8 +80,19 @@ if [ "$service $operation" = "cloudformation wait" ]; then
   exit 255
 fi
 stack=""; profile=""; region=""; query=""; output=""; unprotect=""
+filters=""; maxresults=""; exclusion=""; endpoint=""; group=""
 while [ $# -gt 0 ]; do
   case "$1" in
+    --filters)
+      shift
+      while [ $# -gt 0 ]; do
+        case "$1" in --*) break;; esac
+        filters="$filters$1 "; shift
+      done;;
+    --max-results) maxresults="$2"; shift 2;;
+    --exclusion-id) exclusion="$2"; shift 2;;
+    --vpc-endpoint-ids) endpoint="$2"; shift 2;;
+    --group-id) group="$2"; shift 2;;
     --stack-name) stack="$2"; shift 2;;
     --profile) profile="$2"; shift 2;;
     --region) region="$2"; shift 2;;
@@ -85,8 +107,80 @@ if [ "$service $operation" = "sts get-caller-identity" ]; then
   [ "$query $output" = "Account text" ] || refuse "not the guide's query"
   echo 111111111111; exit 0
 fi
-[ "$service" = cloudformation ] || refuse "unexpected service"
 [ "$region" = "${REGION}" ] || refuse "not the guide's region"
+if [ "$service" = ec2 ]; then
+  [ -z "$stack$unprotect" ] || refuse "a CloudFormation option on an Amazon EC2 call"
+  # The guide's two filters: a VPC, and GuardDuty's tag. Another VPC holds nothing.
+  inVpc() {
+    case "$1" in
+      "Name=vpc-id,Values=${FAKE_VPC} Name=tag:GuardDutyManaged,Values=true ") ;;
+      "Name=vpc-id,Values="*" Name=tag:GuardDutyManaged,Values=true ") exit 0;;
+      *) refuse "not the guide's filters";;
+    esac
+  }
+  case "$operation" in
+    describe-vpcs)
+      [ "$query $output" = 'Vpcs[0].VpcId text' ] || refuse "not the guide's query"
+      network=$(printf '%s' "$filters" | sed -n 's/^Name=tag:aws:cloudformation:stack-name,Values=\\(.*Network\\) $/\\1/p')
+      [ -n "$network" ] || refuse "not the guide's filter"
+      # As the CLI: a query that finds nothing prints None.
+      if [ -e "$FAKE_STACKS/$network" ]; then echo ${FAKE_VPC}; else echo None; fi;;
+    describe-subnets)
+      [ "$query $output" = 'Subnets[].[SubnetId,VpcId] text' ] || refuse "not the guide's query"
+      network=$(printf '%s' "$filters" | sed -n 's/^Name=tag:aws:cloudformation:stack-name,Values=\\(.*Network\\) $/\\1/p')
+      [ -n "$network" ] || refuse "not the guide's filter"
+      # The subnets are the network stack's: gone with it.
+      [ -e "$FAKE_STACKS/$network" ] || exit 0
+      for subnet in ${FAKE_SUBNETS.join(' ')}; do printf '%s\\t${FAKE_VPC}\\n' "$subnet"; done;;
+    describe-vpc-endpoints)
+      inVpc "$filters"
+      [ "$query $output" = 'VpcEndpoints[].[VpcEndpointId,ServiceName,State] text' ] || refuse "not the guide's query"
+      [ -e "$FAKE_EC2/endpoint" ] || exit 0
+      printf '${FAKE_ENDPOINT}\\tcom.amazonaws.us-east-1.guardduty-data\\t%s\\n' "$(cat "$FAKE_EC2/endpoint")"
+      # Measured: the endpoint reads deleting for a while, and is then no longer listed.
+      [ "$(cat "$FAKE_EC2/endpoint")" = deleting ] && rm "$FAKE_EC2/endpoint"
+      exit 0;;
+    describe-security-groups)
+      inVpc "$filters"
+      [ "$query $output" = 'SecurityGroups[].[GroupId,GroupName] text' ] || refuse "not the guide's query"
+      [ -e "$FAKE_EC2/group" ] || exit 0
+      printf '${FAKE_GROUP}\\tGuardDutyManagedSecurityGroup-${FAKE_VPC}\\n';;
+    delete-vpc-endpoints)
+      if [ "$endpoint" != ${FAKE_ENDPOINT} ] || [ ! -e "$FAKE_EC2/endpoint" ]; then
+        echo "An error occurred (InvalidVpcEndpointId.NotFound) when calling the DeleteVpcEndpoints operation: The Vpc Endpoint Id '$endpoint' does not exist" >&2
+        exit 254
+      fi
+      echo deleting > "$FAKE_EC2/endpoint";;
+    delete-security-group)
+      if [ "$group" != ${FAKE_GROUP} ] || [ ! -e "$FAKE_EC2/group" ]; then
+        echo "An error occurred (InvalidGroup.NotFound) when calling the DeleteSecurityGroup operation: The security group '$group' does not exist" >&2
+        exit 254
+      fi
+      # As the service: a group an endpoint's network interfaces still use is not deleted.
+      if [ -e "$FAKE_EC2/endpoint" ]; then
+        echo "An error occurred (DependencyViolation) when calling the DeleteSecurityGroup operation: resource $group has a dependent object" >&2
+        exit 254
+      fi
+      rm "$FAKE_EC2/group";;
+    describe-vpc-block-public-access-exclusions)
+      [ "$maxresults" = 100 ] || refuse "not the guide's page size"
+      [ "$query $output" = 'VpcBlockPublicAccessExclusions[].[ExclusionId,ResourceArn,State] text' ] || refuse "not the guide's query"
+      cat "$FAKE_EC2/exclusions" 2>/dev/null
+      exit 0;;
+    delete-vpc-block-public-access-exclusion)
+      if ! awk -F'\\t' -v id="$exclusion" '$1 == id && $3 == "create-complete" { found = 1 } END { exit !found }' "$FAKE_EC2/exclusions" 2>/dev/null; then
+        echo "An error occurred (InvalidVpcBlockPublicAccessExclusionId.NotFound) when calling the DeleteVpcBlockPublicAccessExclusion operation: '$exclusion' does not exist" >&2
+        exit 254
+      fi
+      # Measured: a deleted exclusion is still listed, as delete-complete.
+      awk -F'\\t' -v OFS='\\t' -v id="$exclusion" '$1 == id { $3 = "delete-complete" } { print }' "$FAKE_EC2/exclusions" > "$FAKE_EC2/exclusions.new"
+      mv "$FAKE_EC2/exclusions.new" "$FAKE_EC2/exclusions";;
+    *) refuse "unexpected operation";;
+  esac
+  exit 0
+fi
+[ "$service" = cloudformation ] || refuse "unexpected service"
+[ -z "$filters$maxresults$exclusion$endpoint$group" ] || refuse "an Amazon EC2 option on a CloudFormation call"
 missing() {
   echo "An error occurred (ValidationError) when calling the $1 operation: Stack with id $stack does not exist" >&2
   exit 254
@@ -126,11 +220,20 @@ case "$operation" in
     # A stack with a resource that cannot be deleted ends in DELETE_FAILED.
     status=DELETE_IN_PROGRESS
     grep -qx "$stack" "$FAKE_FAILING" 2>/dev/null && status=DELETE_FAILED
+    # Measured: the network stack's private subnets are not deleted while GuardDuty's endpoint
+    # or its security group is in the VPC.
+    case "$stack" in
+      *Network) if [ -e "$FAKE_EC2/endpoint" ] || [ -e "$FAKE_EC2/group" ]; then status=DELETE_FAILED; fi;;
+    esac
     echo "$status" > "$FAKE_STACKS/$stack";;
   describe-stack-events)
     [ -e "$FAKE_STACKS/$stack" ] || missing DescribeStackEvents
     [ "$query $output" = 'StackEvents[?ResourceStatus==\`DELETE_FAILED\`].[LogicalResourceId,ResourceStatusReason] text' ] || refuse "not the guide's query"
-    [ "$(cat "$FAKE_STACKS/$stack")" = DELETE_FAILED ] && printf 'AuroraSecurityGroup75F699F6\\tresource sg-0 has a dependent object\\n'
+    [ "$(cat "$FAKE_STACKS/$stack")" = DELETE_FAILED ] || exit 0
+    case "$stack" in
+      *Network) printf "VpcPrivateSubnet1Subnet536B997A\\tThe subnet 'subnet-0a' has dependencies and cannot be deleted.\\n";;
+      *) printf 'AuroraSecurityGroup75F699F6\\tresource sg-0 has a dependent object\\n';;
+    esac
     exit 0;;
   update-termination-protection)
     # As the CLI: one of --enable-termination-protection and --no-enable-termination-protection is required.
@@ -155,13 +258,25 @@ interface Account {
  * (a stack's line: `stack:reader reader`).
  */
 function account(stacks: Record<string, string>, readers: Record<string, string[]>,
-  options: { failing?: string[]; protectedStacks?: string[]; denied?: string[] } = {}): Account {
+  options: { failing?: string[]; protectedStacks?: string[]; denied?: string[];
+    /** Amazon GuardDuty's endpoint and security group are in the VPC. */
+    guardDuty?: boolean;
+    /** Exclusions from VPC Block Public Access: id, ARN and state of each. */
+    exclusions?: string[][] } = {}): Account {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cleanup-guide-'));
   const bin = path.join(dir, 'bin');
   const stackDir = path.join(dir, 'stacks');
   const reasons = path.join(dir, 'reasons');
   const cwd = path.join(dir, 'empty');
-  for (const d of [bin, stackDir, reasons, cwd]) fs.mkdirSync(d);
+  const ec2 = path.join(dir, 'ec2');
+  for (const d of [bin, stackDir, reasons, cwd, ec2]) fs.mkdirSync(d);
+  if (options.guardDuty) {
+    fs.writeFileSync(path.join(ec2, 'endpoint'), 'available\n');
+    fs.writeFileSync(path.join(ec2, 'group'), '');
+  }
+  if (options.exclusions) {
+    fs.writeFileSync(path.join(ec2, 'exclusions'), options.exclusions.map((e) => `${e.join('\t')}\n`).join(''));
+  }
   fs.writeFileSync(path.join(bin, 'aws'), FAKE_AWS, { mode: 0o755 });
   for (const name of ['npx', 'npm', 'cdk']) fs.writeFileSync(path.join(bin, name), FAILS(name), { mode: 0o755 });
   for (const [name, status] of Object.entries(stacks)) fs.writeFileSync(path.join(stackDir, name), `${status}\n`);
@@ -188,6 +303,7 @@ function account(stacks: Record<string, string>, readers: Record<string, string[
           PATH: `${bin}:${process.env.PATH}`, HOME: cwd,
           FAKE_LOG: log, FAKE_STACKS: stackDir, FAKE_REASONS: reasons, FAKE_READERS: path.join(dir, 'readers'),
           FAKE_FAILING: path.join(dir, 'failing'), FAKE_DENIED: path.join(dir, 'denied'), FAKE_PROTECTED: path.join(dir, 'protected'),
+          FAKE_EC2: ec2,
         },
       });
       return { out: `${r.stdout}\n${r.stderr}`, calls: fs.readFileSync(log, 'utf-8').split('\n').filter(Boolean) };
@@ -368,6 +484,126 @@ describe('the guide\'s Cleanup section', () => {
     expect(deleted(again.calls)).toEqual(['OpenWebUI-Data', 'OpenWebUI-Network']);
   });
 
+  test('Metering stopped on a concurrent update of a function: nothing changed, the loop again removes it', () => {
+    const a = an({ ...COMPLETE, 'OpenWebUI-Metering': 'CREATE_COMPLETE' }, readers, { failing: ['OpenWebUI-Metering'] });
+    const first = a.run(all, ['OpenWebUI-Compute', 'OpenWebUI-Metering', ...ORDER.slice(1)]);
+    expect(deleted(first.calls)).toEqual(['OpenWebUI-Compute', 'OpenWebUI-Metering']);
+    expect(a.stacks()['OpenWebUI-Metering']).toBe('DELETE_FAILED');
+    // What the service did at the second ask in the measured run: the same delete went through.
+    fs.writeFileSync(path.join(a.dir, 'failing'), '');
+    const again = a.run(all, ['OpenWebUI-Metering', ...ORDER.slice(1)]);
+    expect(again.out).toContain('OpenWebUI-Metering\tDELETE_FAILED');
+    expect(a.stacks()).toEqual({});
+    // The section says so, with the service's words, and asks for nothing else.
+    const bullet = /\n- \*\*`OpenWebUI-Metering` on one `AWS::Lambda::Permission`\*\*([\s\S]*?)\n- \*\*/.exec(SECTION)?.[1] ?? '';
+    expect(bullet).toContain('The function\n  could not be updated due to a concurrent update operation');
+    expect(bullet).toContain('409');
+    expect(bullet).toContain('run the loop again');
+    expect(bullet).not.toContain('```');
+  });
+
+  test('Network stopped on GuardDuty\'s endpoint and group: the section\'s reads and two deletes, then the loop', () => {
+    const reads = blockWith('describe-vpc-endpoints');
+    const dropEndpoint = blockWith('delete-vpc-endpoints').replace('vpce-XXXXXXXXXXXXXXXXX', FAKE_ENDPOINT);
+    const dropGroup = blockWith('delete-security-group').replace('sg-XXXXXXXXXXXXXXXXX', FAKE_GROUP);
+    expect(dropEndpoint).toContain(`ENDPOINT=${FAKE_ENDPOINT}\n`);
+    expect(dropGroup).toContain(`GROUP=${FAKE_GROUP}\n`);
+
+    const a = an(COMPLETE, readers, { guardDuty: true });
+    const stopped = a.run(`${all}\n${blockWith('describe-stack-events')}\n${reads}\n`, ORDER);
+    expect(a.stacks()).toEqual({ 'OpenWebUI-Network': 'DELETE_FAILED' });
+    // How the reader sees it: the text of the event, as the section quotes it.
+    expect(stopped.out).toContain("The subnet 'subnet-0a' has dependencies and cannot be deleted");
+    expect(SECTION).toContain("\"The subnet\n  'subnet-…' has dependencies and cannot be deleted\"");
+    // The reads find the two by GuardDuty's tag, in the VPC of this deployment's network stack.
+    expect(stopped.out).toContain(`${FAKE_ENDPOINT}\tcom.amazonaws.us-east-1.guardduty-data\tavailable`);
+    expect(stopped.out).toContain(`${FAKE_GROUP}\tGuardDutyManagedSecurityGroup-${FAKE_VPC}`);
+    expect(stopped.out).not.toContain('fake aws');
+
+    // The group before the endpoint is gone: refused, and the stack still does not delete.
+    const early = a.run(`${inventory}\n${loop.split('\n')[0]}\n${dropEndpoint}\n${dropGroup}\n`);
+    expect(early.out).toContain('DependencyViolation');
+    expect(a.run(all, ['OpenWebUI-Network']).out).toContain('OpenWebUI-Network\tDELETE_FAILED');
+    expect(a.stacks()).toEqual({ 'OpenWebUI-Network': 'DELETE_FAILED' });
+
+    // As the section says: read until the endpoint is no longer listed, then the group, then the loop.
+    const prefix = `${inventory}\n${loop.split('\n')[0]}\n`;
+    expect(a.run(`${prefix}${reads}\n`).out).toContain(`${FAKE_ENDPOINT}\tcom.amazonaws.us-east-1.guardduty-data\tdeleting`);
+    const gone = a.run(`${prefix}${reads}\n${dropGroup}\n${loop}\n`, ['OpenWebUI-Network']);
+    expect(gone.out).not.toContain(FAKE_ENDPOINT);
+    expect(gone.out).not.toMatch(/DependencyViolation|NotFound/);
+    expect(gone.out).not.toContain('fake aws');
+    expect(a.stacks()).toEqual({});
+    // Every call of the three blocks names the guide's profile and Region (the stand-in refuses another).
+    for (const block of [reads, dropEndpoint, dropGroup]) {
+      for (const command of block.split(/\n(?=\S)/).filter((c) => c.includes('aws '))) {
+        expect(command).toContain('--profile "$PROFILE" --region "$REGION"');
+      }
+    }
+  });
+
+  test('a named environment: the reads look in its own network stack\'s VPC', () => {
+    const reads = blockWith('describe-vpc-endpoints');
+    const a = an({ 'OpenWebUI-Dev-Network': 'DELETE_FAILED' }, devReaders, { guardDuty: true });
+    const dev = a.run(`${inventory}\nSTACK_PREFIX=OpenWebUI-Dev-\n${reads}\n`);
+    expect(dev.calls.find((c) => c.includes('describe-vpcs'))).toContain('Values=OpenWebUI-Dev-Network ');
+    expect(dev.out).toContain(FAKE_ENDPOINT);
+    // The default prefix finds no VPC there, and so neither of the two.
+    const other = a.run(`${inventory}\nSTACK_PREFIX=OpenWebUI-\n${reads}\n`);
+    expect(other.out).not.toContain(FAKE_ENDPOINT);
+    expect(other.out).not.toContain('fake aws');
+  });
+
+  test('exclusions from VPC Block Public Access: after Compute, before Network, each deleted by its id', () => {
+    const listing = blockWith('describe-vpc-block-public-access-exclusions');
+    const drop = blockWith('delete-vpc-block-public-access-exclusion');
+    // Two of the deployment's subnets and one of another VPC, as a Region's list holds them.
+    const ids = ['vpcbpa-exclude-0aaaaaaaaaaaaaaa1', 'vpcbpa-exclude-0bbbbbbbbbbbbbbb2'];
+    const other = 'vpcbpa-exclude-0eeeeeeeeeeeeeee5';
+    const exclusions = [
+      ...ids.map((id, i) => [id, `arn:aws:ec2:us-east-1:111111111111:subnet/${FAKE_SUBNETS[i]}`, 'create-complete']),
+      [other, 'arn:aws:ec2:us-east-1:111111111111:subnet/subnet-0ffffffffffffffff', 'create-complete'],
+    ];
+    const a = an(COMPLETE, readers, { exclusions });
+    // The reader is told before the loop, and any answer but the stack's name at Network stops it there.
+    expect(SECTION.indexOf('read "Exclusions from VPC Block Public Access" below the loop')).toBeGreaterThan(0);
+    expect(SECTION.indexOf('read "Exclusions from VPC Block Public Access" below the loop')).toBeLessThan(SECTION.indexOf(loop.split('\n')[1]));
+    expect(SECTION).toContain('answer the loop\'s question for `OpenWebUI-Network` with anything\nbut its name');
+    // The loop and the listing in one shell, as the reader has them: the loop's prefix names the stack.
+    const first = a.run(`${all}\n${listing}\n`, [...ORDER.slice(0, 4), 'not yet']);
+    expect(a.stacks()).toEqual({ 'OpenWebUI-Network': 'CREATE_COMPLETE' });
+    expect(deleted(first.calls)).toEqual(ORDER.slice(0, 4));
+    expect(first.out).not.toContain('fake aws');
+    // What tells this deployment's exclusions from another's: its subnets, with their VPC.
+    for (const subnet of FAKE_SUBNETS) expect(first.out).toContain(`${subnet}\t${FAKE_VPC}`);
+    const mine = first.out.split('\n').filter((line) => line.startsWith('vpcbpa-exclude-'))
+      .filter((line) => FAKE_SUBNETS.some((subnet) => line.split('\t')[1].endsWith(`/${subnet}`)))
+      .map((line) => line.split('\t')[0]);
+    expect(mine).toEqual(ids);
+    const prefix = `${inventory}\n${loop.split('\n')[0]}\n`;
+    for (const id of mine) {
+      const r = a.run(`${prefix}${drop.replace('vpcbpa-exclude-XXXXXXXXXXXXXXXXX', id)}\n`);
+      expect(r.out).not.toContain('An error occurred');
+      expect(r.out).not.toContain('fake aws');
+    }
+    // Listed again: the deployment's two read delete-complete, the other one stands.
+    const after = a.run(`${prefix}${listing}\n`).out;
+    expect(after.match(/delete-complete/g)).toHaveLength(2);
+    expect(after).toContain(`${other}\tarn:aws:ec2:us-east-1:111111111111:subnet/subnet-0ffffffffffffffff\tcreate-complete`);
+    expect(SECTION).toContain('List them again until each reads `delete-complete`');
+    a.run(all, ['OpenWebUI-Network']);
+    expect(a.stacks()).toEqual({});
+    // The section gives the order as what one run did, and says what it did not measure.
+    expect(SECTION).toContain('Whether `OpenWebUI-Network` deletes while\nan exclusion of its subnets or VPC still stands is not measured.');
+    expect(SECTION).toContain('Do not delete them while\n`OpenWebUI-Compute` stands');
+  });
+
+  test('a public sample: the section gives no account, no resource of the measured run', () => {
+    expect(SECTION).not.toMatch(/\b\d{12}\b/);
+    expect(SECTION).not.toMatch(/\b(vpc|subnet|vpce|sg|vpcbpa-exclude)-[0-9a-f]{8,}\b/);
+    expect(SECTION).not.toMatch(/github\.com\/(?!aws-samples\/)/);
+  });
+
   test('a protected stack is refused and the loop stops; the section\'s command turns the protection off', () => {
     const a = an(COMPLETE, readers, { protectedStacks: Object.keys(COMPLETE) });
     const r = a.run(`${all}\n${blockWith('update-termination-protection')}\n`, ORDER);
@@ -400,7 +636,7 @@ describe('the guide\'s Cleanup section', () => {
   });
 
   test('no command of the section builds the application, and the section says what it needs', () => {
-    expect(BLOCKS).toHaveLength(4);
+    expect(BLOCKS).toHaveLength(9);
     // Every fenced block of the section is one of those: none in another language is left out.
     expect(SECTION.match(/^ *```/gm)).toHaveLength(2 * BLOCKS.length);
     for (const block of BLOCKS) {
@@ -430,6 +666,16 @@ describe('the guide\'s Cleanup section', () => {
       'cloudformation:DeleteStack', 'cloudformation:DescribeStackEvents', 'cloudformation:DescribeStacks',
       'cloudformation:ListStacks', 'cloudformation:UpdateTerminationProtection',
     ]);
+    // What is in no stack is removed with Amazon EC2's own calls: the exclusions, and GuardDuty's
+    // endpoint and group.
+    const ec2 = [...new Set(BLOCKS.flatMap((block) => [...block.matchAll(/aws ec2 ([a-z-]+)/g)].map((m) => m[1])))]
+      .map((operation) => `ec2:${operation.split('-').map((w) => w[0].toUpperCase() + w.slice(1)).join('')}`);
+    expect(ec2.sort()).toEqual([
+      'ec2:DeleteSecurityGroup', 'ec2:DeleteVpcBlockPublicAccessExclusion', 'ec2:DeleteVpcEndpoints',
+      'ec2:DescribeSecurityGroups', 'ec2:DescribeSubnets', 'ec2:DescribeVpcBlockPublicAccessExclusions',
+      'ec2:DescribeVpcEndpoints', 'ec2:DescribeVpcs',
+    ]);
+    for (const permission of ec2) needed.add(permission);
     // Each is a row of the section's table, and the section names no other permission as needed.
     const rows = [...SECTION.matchAll(/^\| `([a-z0-9-]+:[A-Za-z0-9*]+)` \|/gm)].map((m) => m[1]);
     expect(rows.sort()).toEqual([...needed].sort());
@@ -439,7 +685,7 @@ describe('the guide\'s Cleanup section', () => {
     // No command of the section names a role: CloudFormation uses the one the stack was given.
     for (const block of BLOCKS) expect(block).not.toContain('--role-arn');
     // The only other service the section calls needs no permission.
-    expect(BLOCKS.flatMap((block) => [...block.matchAll(/aws (?!cloudformation )(\S+ \S+)/g)].map((m) => m[1])))
+    expect(BLOCKS.flatMap((block) => [...block.matchAll(/aws (?!cloudformation |ec2 )(\S+ \S+)/g)].map((m) => m[1])))
       .toEqual(['sts get-caller-identity']);
   });
 

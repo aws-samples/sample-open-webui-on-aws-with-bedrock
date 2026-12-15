@@ -142,5 +142,13 @@ export class NetworkStack extends cdk.Stack {
       value: this.vpc.vpcId,
       description: 'VPC ID',
     });
+    // The subnets the internal load balancer is placed in (lib/compute-stack.ts).
+    // Where VPC Block Public Access is on, these are what an exclusion has to
+    // name before CloudFront accepts a VPC origin on that load balancer;
+    // `deploy.sh --network-only` prints them.
+    new cdk.CfnOutput(this, 'PrivateSubnetIds', {
+      value: cdk.Fn.join(',', this.vpc.privateSubnets.map((subnet) => subnet.subnetId)),
+      description: 'The private subnets, where the internal load balancer is',
+    });
   }
 }

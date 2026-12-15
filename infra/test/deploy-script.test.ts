@@ -58,13 +58,19 @@ case "$*" in
       unknown) echo "aws: error: argument operation: Invalid choice, valid choices are:" >&2; exit 252;;
       *)       printf '%s\t%s\n' "\${STUB_VPC_BPA:-off}" "\${STUB_VPC_BPA_EXCLUSIONS:-allowed}";;
     esac;;
-  # The network stack's VPC ("None": no such stack) and a finished allow-bidirectional exclusion on it.
+  # The network stack's VPC ("None": no such stack), its private subnets (one line, as --output text
+  # gives a list) and the Region's allow-bidirectional exclusions (a line each: id, ARN, State).
   *"ec2 describe-vpcs"*)
     [ "\${STUB_VPC:-None}" = denied ] && { echo "An error occurred (UnauthorizedOperation) when calling the DescribeVpcs operation" >&2; exit 254; }
     echo "\${STUB_VPC:-None}";;
   *"ec2 describe-vpc-block-public-access-exclusions"*)
-    [ "\${STUB_VPC_EXCLUSION:-None}" = denied ] && { echo "An error occurred (UnauthorizedOperation) when calling the DescribeVpcBlockPublicAccessExclusions operation" >&2; exit 254; }
-    echo "\${STUB_VPC_EXCLUSION:-None}";;
+    [ "\${STUB_EXCLUSIONS:-}" = denied ] && { echo "An error occurred (UnauthorizedOperation) when calling the DescribeVpcBlockPublicAccessExclusions operation" >&2; exit 254; }
+    [ -n "\${STUB_EXCLUSIONS:-}" ] && echo "$STUB_EXCLUSIONS"
+    exit 0;;
+  *"ec2 describe-subnets"*)
+    [ "\${STUB_SUBNETS:-}" = denied ] && { echo "An error occurred (UnauthorizedOperation) when calling the DescribeSubnets operation" >&2; exit 254; }
+    [ -n "\${STUB_SUBNETS:-}" ] && echo "$STUB_SUBNETS"
+    exit 0;;
   *) echo "unexpected aws call: $*" >&2; exit 97;;
 esac
 `,
@@ -1272,6 +1278,14 @@ describe('deploy.sh reads VPC Block Public Access before it makes anything', () 
     expect(r.calls.filter((c) => /cloudformation (create|update|delete)|ecr |s3 /.test(c))).toEqual([]);
     expect(fs.existsSync(path.join(r.dir, 'infra', 'deploy.config.json'))).toBe(false);
   };
+  const subnetReads = (r: Run) => r.calls.filter((c) => c.includes('describe-subnets'));
+  // The two private subnets of the network stack, and a line of the exclusions' read.
+  const SUBNETS = ['subnet-0aaaaaaaaaaaaaaa1', 'subnet-0bbbbbbbbbbbbbbb2'];
+  const exclusion = (id: string, of: string, state = 'create-complete') =>
+    `${id}\tarn:aws:ec2:us-east-1:111111111111:${of.startsWith('vpc-') ? 'vpc' : 'subnet'}/${of}\t${state}`;
+  const BOTH = SUBNETS.map((subnet, i) => exclusion(`vpcbpa-exclude-0123456789abcde${i}0`, subnet));
+  /** The block is on, the network stack is there: its VPC and its two private subnets. */
+  const on = { STUB_VPC_BPA: 'block-ingress', STUB_VPC: VPC, STUB_SUBNETS: SUBNETS.join('\t') };
   const ERROR_TEXT = "You can't update an endpoint group that has endpoints in a subnet with Block Public Access enabled";
 
   test('off: one read, in the deployment\'s Region, before anything else is made, and the deploy goes on', () => {
@@ -1306,8 +1320,14 @@ describe('deploy.sh reads VPC Block Public Access before it makes anything', () 
     expect(r.out).toContain('--internet-gateway-exclusion-mode allow-bidirectional');
     expect(r.out).toContain('--ignore-vpc-block-public-access');
     expect(r.out).not.toContain('Deployment Summary');
-    // With no VPC there is no exclusion to look for.
+    // The command the steps give: each private subnet under block-ingress, as measured; the VPC under
+    // block-bidirectional, where the NAT gateways in the public subnets are blocked too (AWS's statement).
+    expect(r.out).toContain(mode === 'block-ingress' ? '--subnet-id <a private subnet>' : '--vpc-id <the VPC>');
+    expect(r.out).not.toContain(mode === 'block-ingress' ? '--vpc-id' : '--subnet-id');
+    expect(r.out).toContain('prints the VPC and');
+    // With no VPC there is no exclusion or subnet to look for.
     expect(exclusionReads(r)).toEqual([]);
+    expect(subnetReads(r)).toEqual([]);
   });
 
   test('on, and the account may not make exclusions: says so, and offers no exclusion', () => {
@@ -1320,53 +1340,243 @@ describe('deploy.sh reads VPC Block Public Access before it makes anything', () 
     expect(r.out).not.toContain('with --network-only added');
   });
 
-  test('on, the network stack is there and its VPC is not excluded: stops and names the VPC in the command', () => {
-    const r = run({ config: saved, extraEnv: { STUB_VPC_BPA: 'block-ingress', STUB_VPC: VPC } });
+  test('block-ingress, the network stack is there and nothing is excluded: stops and names each private subnet in a command', () => {
+    const r = run({ config: saved, extraEnv: on });
     expect(r.status).toBe(1);
     expect(deploys(r)).toEqual([]);
     expect(r.calls.filter((c) => c.includes('describe-vpcs'))[0]).toContain('Name=tag:aws:cloudformation:stack-name,Values=OpenWebUI-Network');
+    // One read of the exclusions, whatever they name: the script matches them to the VPC and the subnets.
     expect(exclusionReads(r)).toHaveLength(1);
-    expect(exclusionReads(r)[0]).toContain(`:vpc/${VPC}'`);
     expect(exclusionReads(r)[0]).toContain("InternetGatewayExclusionMode=='allow-bidirectional'");
-    expect(exclusionReads(r)[0]).toContain("State=='create-complete'");
-    expect(r.out).toContain(`The deployment's VPC ${VPC} holds no finished allow-bidirectional exclusion`);
-    expect(r.out).toContain(`--vpc-id ${VPC} --internet-gateway-exclusion-mode allow-bidirectional`);
+    expect(exclusionReads(r)[0]).toContain('[ExclusionId,ResourceArn,State]');
+    // The private subnets of this deployment's network stack, in its VPC.
+    expect(subnetReads(r)).toHaveLength(1);
+    for (const filter of [`Name=vpc-id,Values=${VPC}`, 'Name=tag:aws:cloudformation:stack-name,Values=OpenWebUI-Network',
+      'Name=tag:aws-cdk:subnet-type,Values=Private']) {
+      expect(subnetReads(r)[0]).toContain(filter);
+    }
+    expect(r.out).toContain(`The deployment's VPC ${VPC} holds no finished allow-bidirectional exclusion, and of its private subnets`);
+    expect(r.out).toContain(`(${SUBNETS.join(' ')}) these hold none either: ${SUBNETS.join(' ')}.`);
+    for (const subnet of SUBNETS) {
+      expect(r.out).toContain(`--subnet-id ${subnet} --internet-gateway-exclusion-mode allow-bidirectional`);
+    }
+    expect(r.out).not.toContain('--vpc-id');
     expect(r.out).not.toContain('with --network-only added');
   });
 
-  test('on, and the deployment\'s VPC is excluded: goes on, and says the exclusion is AWS\'s statement, not measured', () => {
-    const r = run({ config: saved, extraEnv: { STUB_VPC_BPA: 'block-ingress', STUB_VPC: VPC, STUB_VPC_EXCLUSION: EXCLUSION } });
+  test('each private subnet is excluded, the VPC is not: goes on without a flag, and says what one run measured', () => {
+    // What the measured run had: two exclusions, one for each private subnet. Others in the Region do not matter.
+    const r = run({
+      config: saved,
+      extraEnv: { ...on, STUB_EXCLUSIONS: [exclusion('vpcbpa-exclude-0ccccccccccccccc3', 'subnet-0dddddddddddddd04'), ...BOTH].join('\n') },
+    });
     expect(r.status).toBe(0);
-    expect(r.out).toContain(`The deployment's VPC ${VPC} is excluded from it (${EXCLUSION}, allow-bidirectional)`);
-    expect(r.out).toContain('has not measured it');
+    expect(r.out).toContain(`Each private subnet of the deployment's VPC ${VPC} is excluded from it (allow-bidirectional: ${SUBNETS.join(' ')}): going on.`);
+    // The same run, with the same dates, as the guide gives it; and not as a run of this check.
+    expect(r.out).toContain('Measured in one run of this sample (us-east-1, 2026-12-14 to 15, block-ingress)');
+    expect(r.out).toContain('made its exclusions beside the deploy, not after this check');
+    expect(r.out).not.toContain('--ignore-vpc-block-public-access');
     expect(deploys(r)).toHaveLength(1);
     expect(deploys(r)[0]).toContain('--all');
   });
 
-  test('a named environment looks for its own network stack', () => {
-    const r = run({
-      args: ['--environment', 'dev'], config: { devOpenWebuiImage: DIGEST, devAppHost: HOST },
-      stubOutputs: outputs('OpenWebUI-Dev-'), extraEnv: { STUB_VPC_BPA: 'block-ingress', STUB_VPC: VPC, STUB_VPC_EXCLUSION: EXCLUSION },
-    });
-    expect(r.status).toBe(0);
-    expect(r.calls.filter((c) => c.includes('describe-vpcs'))[0]).toContain('Values=OpenWebUI-Dev-Network');
+  test('one private subnet of the two is excluded: stops, and the command names the other alone', () => {
+    const r = run({ config: saved, extraEnv: { ...on, STUB_EXCLUSIONS: BOTH[0] } });
+    expect(r.status).toBe(1);
+    expect(deploys(r)).toEqual([]);
+    expect(r.out).toContain(`these hold none either: ${SUBNETS[1]}.`);
+    expect(r.out).toContain(`--subnet-id ${SUBNETS[1]} --internet-gateway-exclusion-mode`);
+    expect(r.out).not.toContain(`--subnet-id ${SUBNETS[0]}`);
   });
 
-  test('on, and the exclusions cannot be read: stops and says which reads were refused', () => {
-    const refused: Record<string, string>[] = [{ STUB_VPC: 'denied' }, { STUB_VPC: VPC, STUB_VPC_EXCLUSION: 'denied' }];
-    for (const env of refused) {
-      const r = run({ config: saved, extraEnv: { STUB_VPC_BPA: 'block-bidirectional', ...env } });
+  test('an exclusion of another VPC\'s subnet, or of a public subnet here, is not one of the load balancer\'s', () => {
+    const r = run({
+      config: saved,
+      extraEnv: { ...on, STUB_EXCLUSIONS: [exclusion(EXCLUSION, 'subnet-0eeeeeeeeeeeeeee5'), exclusion('vpcbpa-exclude-0ccccccccccccccc3', 'vpc-0fffffffffffffff6')].join('\n') },
+    });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain(`these hold none either: ${SUBNETS.join(' ')}.`);
+  });
+
+  test('the deployment\'s VPC is excluded: goes on, and says that this is AWS\'s statement, not measured', () => {
+    const r = run({ config: saved, extraEnv: { ...on, STUB_EXCLUSIONS: exclusion(EXCLUSION, VPC) } });
+    expect(r.status).toBe(0);
+    expect(r.out).toContain(`The deployment's VPC ${VPC} is excluded from it (${EXCLUSION}, allow-bidirectional)`);
+    expect(r.out).toContain('has not measured it');
+    // The VPC's exclusion covers its subnets: they are not read.
+    expect(subnetReads(r)).toEqual([]);
+    expect(deploys(r)).toHaveLength(1);
+    expect(deploys(r)[0]).toContain('--all');
+  });
+
+  test.each(['create-in-progress', 'update-in-progress'])('the VPC\'s exclusion is still being made (%s): says so with its id, prints no create command, and stops', (state) => {
+    const r = run({ config: saved, extraEnv: { ...on, STUB_EXCLUSIONS: exclusion(EXCLUSION, VPC, state) } });
+    expect(r.status).toBe(1);
+    expect(deploys(r)).toEqual([]);
+    expect(r.out).toContain(`An exclusion this check accepts is still being made: ${EXCLUSION} (${state}) of the VPC ${VPC}.`);
+    expect(r.out).not.toContain('create-vpc-block-public-access-exclusion');
+    expect(r.out).not.toContain('holds no finished');
+    expect(r.out).toContain('Run this command again as it is once the State below reads create-complete');
+    expect(r.out).toContain(`--exclusion-ids ${EXCLUSION} `);
+    expect(r.out).toContain('To deploy as things are: --ignore-vpc-block-public-access');
+    const go = run({ config: saved, args: ['--ignore-vpc-block-public-access'], extraEnv: { ...on, STUB_EXCLUSIONS: exclusion(EXCLUSION, VPC, state) } });
+    expect(go.status).toBe(0);
+    expect(go.out).toContain(`still being made: ${EXCLUSION} (${state})`);
+    expect(deploys(go)).toHaveLength(1);
+  });
+
+  test.each(['create-in-progress', 'update-in-progress'])('a private subnet\'s exclusion is still being made (%s): says so with its id, prints no create command, and stops', (state) => {
+    const second = 'vpcbpa-exclude-0bbbbbbbbbbbbbbb2';
+    const listing = [BOTH[0], exclusion(second, SUBNETS[1], state)].join('\n');
+    const r = run({ config: saved, extraEnv: { ...on, STUB_EXCLUSIONS: listing } });
+    expect(r.status).toBe(1);
+    expect(deploys(r)).toEqual([]);
+    expect(r.out).toContain(`An exclusion this check accepts is still being made: ${second} (${state}) of the subnet ${SUBNETS[1]}.`);
+    expect(r.out).not.toContain('create-vpc-block-public-access-exclusion');
+    expect(r.out).toContain(`--exclusion-ids ${second} `);
+    // Both still being made: both ids, in the one read the script gives.
+    const both = run({
+      config: saved,
+      extraEnv: { ...on, STUB_EXCLUSIONS: [exclusion(EXCLUSION, SUBNETS[0], state), exclusion(second, SUBNETS[1], state)].join('\n') },
+    });
+    expect(both.status).toBe(1);
+    expect(both.out).toContain(`--exclusion-ids ${EXCLUSION} ${second} `);
+    expect(both.out).not.toContain('create-vpc-block-public-access-exclusion');
+    const go = run({ config: saved, args: ['--ignore-vpc-block-public-access'], extraEnv: { ...on, STUB_EXCLUSIONS: listing } });
+    expect(go.status).toBe(0);
+    expect(deploys(go)).toHaveLength(1);
+  });
+
+  test('one private subnet\'s exclusion is being made and the other has none: the command is for the other alone', () => {
+    const r = run({ config: saved, extraEnv: { ...on, STUB_EXCLUSIONS: exclusion(EXCLUSION, SUBNETS[0], 'create-in-progress') } });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain(`these hold none either: ${SUBNETS[1]}.`);
+    expect(r.out).toContain(`Still being made: ${EXCLUSION} (create-in-progress) of the subnet ${SUBNETS[0]}.`);
+    expect(r.out).toContain(`--subnet-id ${SUBNETS[1]} --internet-gateway-exclusion-mode`);
+    expect(r.out).not.toContain(`--subnet-id ${SUBNETS[0]}`);
+  });
+
+  test.each(['create-failed', 'update-failed', 'delete-in-progress', 'delete-complete', 'disable-in-progress', 'disable-complete'])(
+    'an exclusion that failed or is going (%s) counts as none: the message and the commands of no exclusion', (state) => {
+      const listing = [exclusion(EXCLUSION, VPC, state), ...SUBNETS.map((subnet, i) => exclusion(`vpcbpa-exclude-0aaaaaaaaaaaaaaa${i}`, subnet, state))].join('\n');
+      const r = run({ config: saved, extraEnv: { ...on, STUB_EXCLUSIONS: listing } });
       expect(r.status).toBe(1);
       expect(deploys(r)).toEqual([]);
-      expect(r.out).toContain('could not be read (ec2:DescribeVpcs,');
+      expect(r.out).toContain(`these hold none either: ${SUBNETS.join(' ')}.`);
+      expect(r.out).not.toContain('still being made');
+      expect(r.out).not.toContain('Still being made');
+      for (const subnet of SUBNETS) expect(r.out).toContain(`--subnet-id ${subnet} --internet-gateway-exclusion-mode allow-bidirectional`);
+    });
+
+  test('a finished exclusion beside a failed one of the same subnet is the one that counts', () => {
+    const listing = [exclusion('vpcbpa-exclude-0ccccccccccccccc3', SUBNETS[0], 'delete-complete'), ...BOTH].join('\n');
+    expect(run({ config: saved, extraEnv: { ...on, STUB_EXCLUSIONS: listing } }).status).toBe(0);
+  });
+
+  test('the states the script tells apart are those of the Amazon EC2 API reference', () => {
+    // VpcBlockPublicAccessExclusion, "state" (API version 2016-11-15).
+    const states = ['create-in-progress', 'create-complete', 'create-failed', 'update-in-progress', 'update-complete',
+      'update-failed', 'delete-in-progress', 'delete-complete', 'disable-in-progress', 'disable-complete'];
+    expect(script.replace(/\n# /g, ' ')).toContain(states.join(' | '));
+    expect(script).toContain('create-complete|update-complete) echo "done $id"');
+    expect(script).toContain('create-in-progress|update-in-progress)');
+    const r = run({ config: saved, extraEnv: { ...on, STUB_EXCLUSIONS: BOTH.map((line) => line.replace('create-complete', 'update-complete')).join('\n') } });
+    expect(r.status).toBe(0);
+  });
+
+  test('block-bidirectional: the command is the VPC\'s, with AWS\'s reason; excluded private subnets go on with a warning', () => {
+    const bidirectional = { ...on, STUB_VPC_BPA: 'block-bidirectional' };
+    const r = run({ config: saved, extraEnv: bidirectional });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain(`--vpc-id ${VPC} --internet-gateway-exclusion-mode allow-bidirectional`);
+    expect(r.out).not.toContain('--subnet-id');
+    expect(r.out).toContain('block-bidirectional also blocks the NAT');
+    expect(r.out).toContain('This sample has measured neither under block-bidirectional');
+    const excluded = run({ config: saved, extraEnv: { ...bidirectional, STUB_EXCLUSIONS: BOTH.join('\n') } });
+    expect(excluded.status).toBe(0);
+    expect(excluded.out).toContain('Not measured under block-bidirectional');
+    expect(excluded.out).not.toContain('Measured in one run');
+    expect(deploys(excluded)).toHaveLength(1);
+  });
+
+  test('no private subnet of the network stack is found in its VPC: says so, and the command is the VPC\'s', () => {
+    const r = run({ config: saved, extraEnv: { ...on, STUB_SUBNETS: '' } });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain('no private subnet of');
+    expect(r.out).toContain('OpenWebUI-Network was found in it (tag aws-cdk:subnet-type = Private)');
+    expect(r.out).toContain(`--vpc-id ${VPC} --internet-gateway-exclusion-mode allow-bidirectional`);
+  });
+
+  test('a named environment looks for its own network stack and its subnets', () => {
+    const named = { args: ['--environment', 'dev'], config: { devOpenWebuiImage: DIGEST, devAppHost: HOST }, stubOutputs: outputs('OpenWebUI-Dev-') };
+    const r = run({ ...named, extraEnv: { ...on, STUB_EXCLUSIONS: BOTH.join('\n') } });
+    expect(r.status).toBe(0);
+    expect(r.calls.filter((c) => c.includes('describe-vpcs'))[0]).toContain('Values=OpenWebUI-Dev-Network');
+    expect(subnetReads(r)[0]).toContain('Name=tag:aws:cloudformation:stack-name,Values=OpenWebUI-Dev-Network');
+  });
+
+  test('on, and the VPC, the exclusions or the subnets cannot be read: stops and names the action that was refused', () => {
+    const refused: [string, Record<string, string>][] = [
+      ['ec2:DescribeVpcs', { STUB_VPC: 'denied' }],
+      ['ec2:DescribeVpcBlockPublicAccessExclusions', { STUB_VPC: VPC, STUB_EXCLUSIONS: 'denied' }],
+      ['ec2:DescribeSubnets', { STUB_VPC: VPC, STUB_SUBNETS: 'denied' }],
+    ];
+    for (const [action, env] of refused) {
+      const r = run({ config: saved, extraEnv: { STUB_VPC_BPA: 'block-ingress', ...env } });
+      expect(r.status).toBe(1);
+      expect(deploys(r)).toEqual([]);
+      expect(r.out).toContain(`could not be read (${action} refused;`);
+      expect(r.out).toContain('ec2:DescribeVpcs, ec2:DescribeSubnets and ec2:DescribeVpcBlockPublicAccessExclusions');
       // What it offers is a way out of this state, not steps that end at the same stop.
       expect(r.out).toContain('as an identity that may read them');
       expect(r.out).not.toContain('Run this command again as it is');
+      expect(r.out).toContain('--subnet-id <a private subnet');
       expect(r.out).toContain('--ignore-vpc-block-public-access');
-      const go = run({ config: saved, args: ['--ignore-vpc-block-public-access'], extraEnv: { STUB_VPC_BPA: 'block-bidirectional', ...env } });
+      const go = run({ config: saved, args: ['--ignore-vpc-block-public-access'], extraEnv: { STUB_VPC_BPA: 'block-ingress', ...env } });
       expect(go.status).toBe(0);
       expect(deploys(go)).toHaveLength(1);
     }
+    // The subnets are not needed, and so not missed, where the VPC itself is excluded.
+    const covered = run({ config: saved, extraEnv: { ...on, STUB_SUBNETS: 'denied', STUB_EXCLUSIONS: exclusion(EXCLUSION, VPC) } });
+    expect(covered.status).toBe(0);
+  });
+
+  test('a read is refused where the VPC is known: the command names it, and nothing sends the reader to --network-only', () => {
+    const r = run({ config: saved, extraEnv: { ...on, STUB_SUBNETS: 'denied' } });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain(`--subnet-id <a private subnet of ${VPC}>`);
+    expect(r.out).not.toContain('--network-only makes it');
+    // Under block-bidirectional the command is the VPC's, with its id and AWS's reason.
+    const bidirectional = run({ config: saved, extraEnv: { ...on, STUB_VPC_BPA: 'block-bidirectional', STUB_EXCLUSIONS: 'denied' } });
+    expect(bidirectional.status).toBe(1);
+    expect(bidirectional.out).toContain(`--vpc-id ${VPC} --internet-gateway-exclusion-mode allow-bidirectional`);
+    expect(bidirectional.out).toContain('block-bidirectional also blocks the NAT');
+    // No VPC could be read at all: the placeholder, and the way to make the network.
+    const unknown = run({ config: saved, extraEnv: { STUB_VPC_BPA: 'block-bidirectional', STUB_VPC: 'denied' } });
+    expect(unknown.out).toContain('--vpc-id <the VPC>');
+    expect(unknown.out).toContain('--network-only makes it');
+    // An account that may not make exclusions is not given the command to make one.
+    const forbidden = run({ config: saved, extraEnv: { ...on, STUB_SUBNETS: 'denied', STUB_VPC_BPA_EXCLUSIONS: 'not-allowed' } });
+    expect(forbidden.status).toBe(1);
+    expect(forbidden.out).toContain('ExclusionsAllowed: not-allowed');
+    expect(forbidden.out).not.toContain('create-vpc-block-public-access-exclusion');
+  });
+
+  test('the VPC\'s exclusion is being made and the subnets cannot be read: still the wait, with its id, and no create command', () => {
+    const pending = exclusion(EXCLUSION, VPC, 'create-in-progress');
+    const r = run({ config: saved, extraEnv: { ...on, STUB_SUBNETS: 'denied', STUB_EXCLUSIONS: pending } });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain(`An exclusion this check accepts is still being made: ${EXCLUSION} (create-in-progress) of the VPC ${VPC}.`);
+    expect(r.out).not.toContain('create-vpc-block-public-access-exclusion');
+    expect(r.out).toContain(`--exclusion-ids ${EXCLUSION} `);
+    // The same where the account may make no more exclusions: one is on its way already.
+    const forbidden = run({ config: saved, extraEnv: { ...on, STUB_VPC_BPA_EXCLUSIONS: 'not-allowed', STUB_EXCLUSIONS: pending } });
+    expect(forbidden.status).toBe(1);
+    expect(forbidden.out).toContain('still being made');
+    // And the finished exclusions of both private subnets are enough beside it.
+    const covered = run({ config: saved, extraEnv: { ...on, STUB_EXCLUSIONS: [pending, ...BOTH].join('\n') } });
+    expect(covered.status).toBe(0);
+    expect(covered.out).toContain('Each private subnet of the deployment\'s VPC');
   });
 
   test('--network-only where the account may not make exclusions: goes on and says the VPC cannot be excluded', () => {
@@ -1411,10 +1621,10 @@ describe('deploy.sh reads VPC Block Public Access before it makes anything', () 
     expect(deploys(r)).toHaveLength(1);
   });
 
-  test('--network-only under the block: deploys the network stack alone, once, with the deploy\'s input, and names the VPC', () => {
+  test('--network-only under the block: deploys the network stack alone, once, with the deploy\'s input, and names the VPC and its private subnets', () => {
     const r = run({
       args: ['--network-only', '--image', DIGEST], extraEnv: { STUB_VPC_BPA: 'block-ingress' },
-      stubOutputs: JSON.stringify({ 'OpenWebUI-Network': { VpcId: VPC } }),
+      stubOutputs: JSON.stringify({ 'OpenWebUI-Network': { VpcId: VPC, PrivateSubnetIds: SUBNETS.join(',') } }),
     });
     expect(r.status).toBe(0);
     expect(deploys(r)).toHaveLength(1);
@@ -1423,13 +1633,25 @@ describe('deploy.sh reads VPC Block Public Access before it makes anything', () 
     expect(deploys(r)[0]).toContain(`-c openWebuiImage=${DIGEST}`);
     expect(deploys(r)[0]).toContain('-c appHostPending=true');
     expect(r.out).toContain(VPC);
+    // The subnets to have excluded, beside the VPC: from the stack's own output.
+    expect(r.out).toMatch(new RegExp(`Private subnets:.*${SUBNETS.join(',')}`));
+    expect(r.out).toContain('have each of these private subnets');
     expect(r.out).toContain('Then run the same command without --network-only');
     expect(r.out).not.toContain('Deployment Complete');
     // No address was made, so none is saved, and the block is not asked about twice.
     expect(r.config.appHost).toBeUndefined();
     expect(r.calls.filter((c) => c.includes('describe-vpcs'))).toEqual([]);
+    expect(subnetReads(r)).toEqual([]);
     const at = r.calls.indexOf(deploys(r)[0]);
     expect(r.calls.slice(at + 1).filter((c) => c.startsWith('aws '))).toEqual([]);
+    // Under block-bidirectional the ending asks for what the stop asked for: the VPC.
+    const bidirectional = run({
+      args: ['--network-only', '--image', DIGEST], extraEnv: { STUB_VPC_BPA: 'block-bidirectional' },
+      stubOutputs: JSON.stringify({ 'OpenWebUI-Network': { VpcId: VPC, PrivateSubnetIds: SUBNETS.join(',') } }),
+    });
+    expect(bidirectional.status).toBe(0);
+    expect(bidirectional.out).toContain('have the VPC excluded');
+    expect(bidirectional.out).not.toContain('have each of these private subnets');
   });
 
   test('--network-only with a named environment deploys that environment\'s network stack', () => {
@@ -1449,9 +1671,12 @@ describe('deploy.sh reads VPC Block Public Access before it makes anything', () 
     expect(r.out).not.toContain('Network deployed');
   });
 
-  test('the network stack the script names has the VpcId output it prints, and depends on no other stack', () => {
+  test('the network stack the script names has the two outputs it prints, and depends on no other stack', () => {
+    // That PrivateSubnetIds names the load balancer's subnets is held by test/network.test.ts.
     const network = fs.readFileSync(path.join(REPO, 'infra', 'lib', 'network-stack.ts'), 'utf-8');
     expect(network).toMatch(/new cdk\.CfnOutput\(this, 'VpcId'/);
+    expect(network).toMatch(/new cdk\.CfnOutput\(this, 'PrivateSubnetIds'/);
+    expect(script).toContain('"${STACK_PREFIX}Network" "PrivateSubnetIds"');
     const app = fs.readFileSync(path.join(REPO, 'infra', 'bin', 'app.ts'), 'utf-8');
     expect(app).toContain('new NetworkStack(app, `${prefix}Network`');
     expect(app).not.toMatch(/networkStack\.addDependency/);
@@ -1469,10 +1694,37 @@ describe('deploy.sh reads VPC Block Public Access before it makes anything', () 
       expect(guide).toContain(`\`${flag}\``);
       expect(help).toMatch(new RegExp(`^  ${flag}( |$)`, 'm'));
     }
-    for (const action of ['ec2:DescribeVpcBlockPublicAccessOptions', 'ec2:DescribeVpcs', 'ec2:DescribeVpcBlockPublicAccessExclusions']) {
-      expect(guide).toContain(action);
+    const section = /\n### VPC Block Public Access\n([\s\S]*?)\n### /.exec(guide)?.[1] ?? '';
+    for (const action of ['ec2:DescribeVpcBlockPublicAccessOptions', 'ec2:DescribeVpcs', 'ec2:DescribeSubnets',
+      'ec2:DescribeVpcBlockPublicAccessExclusions']) {
+      expect(section).toContain(`\`${action}\``);
     }
     expect(guide).toContain('--internet-gateway-exclusion-mode allow-bidirectional');
+    // The steps give the exclusion that was measured, one for each private subnet, found as the script
+    // finds them; the whole VPC is the other way, and AWS's statement.
+    const steps = section.slice(0, section.indexOf('**An exclusion for the whole VPC**'));
+    expect(steps).toContain('--subnet-id subnet-XXXXXXXXXXXXXXXXX');
+    expect(steps).not.toContain('--vpc-id');
+    expect(steps).toContain('"Name=tag:aws-cdk:subnet-type,Values=Private"');
+    expect(script).toContain('"Name=tag:aws-cdk:subnet-type,Values=Private"');
+    expect(section).toContain('`--vpc-id vpc-XXXXXXXXXXXXXXXXX`');
+    const sectionFlat = section.replace(/\s+/g, ' ');
+    expect(sectionFlat).toContain("That is AWS's statement: it is not measured with this sample");
+    // What one run measured, and what it did not exercise.
+    expect(sectionFlat).toContain('Measured, in one run (us-east-1, 2026-12-14 to 15, `block-ingress`');
+    expect(sectionFlat).toContain('two `allow-bidirectional` exclusions, one for each private subnet of `OpenWebUI-Network`');
+    expect(sectionFlat).toContain('What that run did not exercise');
+    expect(sectionFlat).toContain('Not measured: `block-bidirectional`');
+    expect(sectionFlat).toContain('Not measured: an `allow-egress` exclusion');
+    // The states the guide names for an exclusion still being made are the script's.
+    for (const state of ['create-in-progress', 'update-in-progress']) expect(section).toContain(`\`${state}\``);
+    // A public sample: no account, no resource of the run, no link to where it was recorded.
+    expect(section).not.toMatch(/\b\d{12}\b/);
+    expect(section).not.toMatch(/\b(vpc|subnet|vpcbpa-exclude)-[0-9a-f]{8,}\b/);
+    const guardDuty = /\n### Amazon GuardDuty Runtime Monitoring\n([\s\S]*?)\n### /.exec(guide)?.[1] ?? '';
+    expect(guardDuty.replace(/\s+/g, ' ')).toContain('**Measured**, in one run (us-east-1, 2026-12-15');
+    expect(guardDuty).not.toMatch(/\b\d{12}\b/);
+    expect(guardDuty).not.toMatch(/\b(vpc|subnet|vpce|sg)-[0-9a-f]{8,}\b/);
     // The section the script's messages send the reader to.
     expect(guide).toMatch(/^### VPC Block Public Access$/m);
     expect(script).toContain('docs/AWS_DEPLOYMENT_GUIDE.md, "VPC Block Public Access"');
