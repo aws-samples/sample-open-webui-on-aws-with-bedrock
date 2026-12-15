@@ -517,6 +517,14 @@ def _charge(
         "source": {"S": detail.get("source", "FILTER")},
         "ttl": {"N": str(ts + 15 * 30 * 24 * 3600)},  # ~15 months
     }
+    # The workspace model the reply came through (Open WebUI: a name and
+    # settings on a base model), where the filter (1.6.0 and later) names it.
+    # The row's `model`, its price and its estimate are the base model's, the
+    # one that was called; this says which workspace model the person picked.
+    # A name its maker chose: kept short, never a key and never priced.
+    picked = detail.get("workspace_model")
+    if isinstance(picked, str) and picked:
+        ledger_item["workspace_model"] = {"S": picked[:256]}
     # the rate each cache count of this row was charged at
     if tcached:
         ledger_item["rate_cache_read"] = {"N": str(rread or 0)}

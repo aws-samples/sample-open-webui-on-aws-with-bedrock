@@ -116,8 +116,12 @@ explicit attention:
 - global filter inlet/outlet hooks and persisted assistant-message usage shape;
 - the names the metering filter reads for a router model (`owned_by: "router"`
   on its record, `model_id` in the metadata the outlet is given naming the
-  model that was called, `selected_model_id` given to the inlet, and the
-  inlet and outlet of one turn running in one process);
+  model that was called, `selected_model_id` and the chosen model's record
+  given to the inlet, and the inlet and outlet of one turn running in one
+  process);
+- what the metering filter reads for a workspace model: `info.base_model_id`
+  on the record both hooks are given as `__model__`, and the connection being
+  called with that base model's id;
 - streaming, tool, image, and usage conventions used by the Claude pipe; and
 - Python/boto3 availability used by the runtime bootstrap.
 
