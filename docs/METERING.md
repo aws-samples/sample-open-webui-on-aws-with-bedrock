@@ -401,9 +401,30 @@ When metering is enabled, the Compute stack delivers and seeds
 [`pipe/metering_filter.py`](../pipe/metering_filter.py). It is a global Open
 WebUI filter with two fail-soft hooks:
 
-- **inlet:** reads the user's counter for a rate-limited soft-limit warning;
+- **inlet:** reads the user's counter for a rate-limited soft-limit warning
+  and, from filter 1.5.0, keeps a router model's choice for the outlet
+  (below);
 - **outlet:** reads normalized usage persisted on the latest assistant message
   and emits one EventBridge usage event.
+  From filter 1.5.0 a reply through a router model (**Admin Panel → Settings
+  → Models**: a model that passes each chat to one of several) is sent under
+  the model the router chose, the one that was called: that model's price,
+  and its admission estimate settled. Open WebUI (v0.14.0) hands the outlet
+  the router's id and record, not the chosen model's. The outlet reads the
+  id of the model that was called from its own metadata (`model_id`). The
+  inlet of the same turn is given the choice as `selected_model_id` and
+  keeps it in the task's memory for the outlet: up to 4,096 turns at once,
+  the oldest dropped first. The outlet uses what was kept only where its
+  metadata names no other model than the router. Nothing is kept for a call
+  with no message id (one not made from a chat), a turn whose choice was
+  dropped, or a reply whose usage reaches a task other than the one that
+  took the request. Where neither the metadata nor the inlet names the
+  model, an Open WebUI that no longer gives it under these names, the event
+  is sent under the router's id with one warning line (`a reply through a
+  router model whose choice the outlet was not given`). A router's id has no
+  price, so such a reply is an unpriced record at USD 0 and raises
+  `<prefix>open-webui-metering-unpriced-model`. A filter before 1.5.0 sent every
+  reply through a router so.
 
 Neither hook holds Open WebUI's event loop: each AWS call runs in a worker
 thread of the filter's own (four for events, two for the counter read, apart
@@ -1659,7 +1680,10 @@ so the ledger row lands on that day. A line of filter 1.2.0 or later carries its
 with its cache writes, [priced as such](#how-each-token-count-is-priced)): a `message` sum
 whose message has since been continued and settled is already inside that
 later charge, and adds nothing. A line of filter 1.1.0 has no `usage_scope`
-and is settled whole. As with a redrive, in the default
+and is settled whole. A line whose `model` is a router's id
+(filter 1.5.0 writes one only where it was not told which model was called,
+an earlier filter for every reply through a router) is settled as an
+unpriced record. As with a redrive, in the default
 `refund` mode the sweeper has refunded the reservation and the replayed usage
 is the only debit; in `settle` mode the sweeper has already debited the
 estimate, so compare the swept rows of the period first.
