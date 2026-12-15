@@ -1327,6 +1327,16 @@ with a model's reply: a chat completion with a choice, a response that is
 message. Anything else is `ServedCanaryFailure`, and the lanes after a failed
 one are still called.
 
+The served canary is part of the module and goes when the module is taken
+out. A deployment that wants the same question asked without the module, or
+while it is being taken out, turns on the
+[served check](AWS_DEPLOYMENT_GUIDE.md#the-served-check) (`servedCheck=on`):
+a function of the Gateway stack with its own user, client and group, which
+calls the same lanes and needs no table and no bus. The two can run side by
+side; turn the check on, and see it report OK, before the first step of
+[De-wire the module](#de-wire-the-module) if the deployment should not be
+without such a check in between.
+
 **Which lanes, which models.** `servedCanaryLanes` (CDK context or
 `infra/deploy.config.json`, `devServedCanaryLanes`/`prodServedCanaryLanes` for
 a named environment; no shell flag) is a JSON object of lane to model id.
@@ -1438,6 +1448,14 @@ cost about $0.00003 an hour, $0.02 a month ([costs](COSTS.md#optional-metering-m
 | Block | Its user's policy row and counter (`used_usd` set over the limit). In ENFORCE the gateway refuses its one request before admission: no estimate, no event, no ledger row. In OBSERVE the request is admitted and forwarded (the canary reports Failure): an estimate that no event closes, which the sweeper refunds | Nothing in ENFORCE. In OBSERVE what the sweeper does with any unclosed estimate | Nothing in ENFORCE; in OBSERVE one call an hour |
 | Capture | Its user's policy row, with `synthetic` true; one usage event of 1,000 input and 100 output tokens that no model call stands behind. The debit function settles it: the idempotency row, a ledger row (`source` `CANARY`, `synthetic` true, `usd` 0, `usd_list` what the tokens would cost), and the user's counter (`req_count` and the token counts move, `used_usd` does not) | Nothing: not in `SettledUSD` or `SettledCalls`, on no group's counter, not on the ledger side of the reconciliation (reported apart, under `synthetic`); the console shows the row as "canary, not spend" | Nothing: no model is called |
 | Served | Its user's policy row; for each lane an admission estimate, a real call, and the usage event of the reply. The debit function settles the estimate and writes a ledger row (`source` `CANARY`, no `synthetic`) | All of it: `SettledUSD`, `SettledCalls`, the user's counter, the group `unassigned`, the ledger side of the reconciliation | The same calls, at the same token counts ([the served canary](#the-served-canary)) |
+
+The opt-in served check of the Gateway stack
+([deployment guide](AWS_DEPLOYMENT_GUIDE.md#the-served-check)) is no canary
+of the module and settles nothing. Where it is on beside the module, each of
+its requests leaves an admission estimate that no event closes, which the
+sweeper refunds: no ledger row, nothing counted as spend, and the bill holds
+its calls (one an hour on each lane, 1 to 16 output tokens), on the billed
+side of the reconciliation only.
 
 **What marks the capture canary's event.** Not a field of the event. At
 every run, before it sends the event, the capture canary writes `synthetic`
@@ -1890,7 +1908,9 @@ Its canaries fail at every run, because step 1 deleted the group they put
 their user in and the gateway no longer admits their app client, so their
 alarms ([Assurance and failure posture](#assurance-and-failure-posture)) go
 to `ALARM` and notify until the stack is deleted: do step 2 right after
-step 1. Inside step 1 the Gateway
+step 1. The [served check](AWS_DEPLOYMENT_GUIDE.md#the-served-check)
+(`servedCheck=on`), where the deployment has it, is admitted by the gateway
+in every step and keeps reporting. Inside step 1 the Gateway
 stack is updated before the Compute stack, so until the new tasks are running
 the old ones still carry the metering environment while the gateway no longer
 enforces a quota.

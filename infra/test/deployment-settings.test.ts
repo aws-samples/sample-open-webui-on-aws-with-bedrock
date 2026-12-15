@@ -276,6 +276,20 @@ describe('the pool\'s settings', () => {
       .toThrow('passwordMinLength must be 24 or less with metering=on');
     expect(checkedAuthSettings({ passwordMinLength: 25 }, { metering: false }).passwordMinLength).toBe(25);
   });
+
+  test('with the served check on, the pool is one its user can sign in to with a password of 24', () => {
+    const check = { metering: false, servedCheck: true };
+    expect(checkedAuthSettings({ passwordMinLength: 24 }, check).passwordMinLength).toBe(24);
+    expect(() => checkedAuthSettings({ passwordMinLength: 25 }, check))
+      .toThrow('passwordMinLength must be 24 or less with servedCheck=on, the length of the served check\'s password, got 25.');
+    expect(() => checkedAuthSettings({ mfa: 'required' }, check))
+      .toThrow('mfa must be optional with servedCheck=on');
+    // With metering on as well, the module's message comes first, as before.
+    expect(() => checkedAuthSettings({ mfa: 'required' }, { metering: true, servedCheck: true }))
+      .toThrow('mfa must be optional with metering=on');
+    expect(checkedAuthSettings({ passwordMinLength: 25, mfa: 'required' }, { metering: false, servedCheck: false }))
+      .toEqual({ passwordMinLength: 25, mfa: 'required' });
+  });
 });
 
 describe('the admin API\'s limits', () => {

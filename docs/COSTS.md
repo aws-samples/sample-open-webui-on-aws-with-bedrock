@@ -75,6 +75,15 @@ Verify that a model is actually available through the deployment's Mantle
 catalog and intended lane before using it in a forecast. The checked-in
 capability matrix is a snapshot, not a current catalog promise.
 
+## Optional served check cost
+
+`servedCheck=on` ([the served check](AWS_DEPLOYMENT_GUIDE.md#the-served-check))
+adds an hourly Lambda function that calls a model: one request an hour on
+each of its lanes with 1 to 16 output tokens (2 an hour with the default
+lanes, 3 with all three), one secret, two custom metrics and two alarms. As
+with the metering module's served canary below, the metrics, the alarms and
+the secret cost more than the calls.
+
 ## Optional metering-module cost
 
 `./deploy.sh --metering` adds or activates:

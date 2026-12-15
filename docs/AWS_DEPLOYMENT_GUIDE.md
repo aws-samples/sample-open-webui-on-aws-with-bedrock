@@ -1200,8 +1200,8 @@ was.
 
 | Setting | Default | Values | What it does |
 |---|---|---|---|
-| `passwordMinLength` | `8` | `8` to `99`; with metering on, to `24` | The least number of characters of a password. The other rules stay: a lower-case letter, an upper-case letter and a digit. |
-| `mfa` | `optional` | `optional`, `required`; with metering on, `optional` only | `optional`: a person may add an authenticator app (TOTP) as a second factor. `required`: every person signs in with one. |
+| `passwordMinLength` | `8` | `8` to `99`; with metering on or `servedCheck=on`, to `24` | The least number of characters of a password. The other rules stay: a lower-case letter, an upper-case letter and a digit. |
+| `mfa` | `optional` | `optional`, `required`; with metering on or `servedCheck=on`, `optional` only | `optional`: a person may add an authenticator app (TOTP) as a second factor. `required`: every person signs in with one. |
 
 Know what each does to a pool that has people in it before you change it:
 
@@ -1222,7 +1222,8 @@ Know what each does to a pool that has people in it before you change it:
   account in a test deployment first.
 - **With metering on**, the module's canaries sign in to the pool with a
   password of 24 characters and nothing else, so `mfa=required` and a
-  minimum above `24` are refused at synthesis.
+  minimum above `24` are refused at synthesis. The same holds with
+  `servedCheck=on`, for the user of [the served check](#the-served-check).
 
 People sign in to the application through one app client of the pool,
 `open-webui-app`, and by default that client offers the pool's own directory
@@ -1523,7 +1524,9 @@ understand that the capture canary begins at EventBridge rather than at the Open
 WebUI filter. The served canary sends one small request an hour to a model on
 each of its lanes (`servedCanaryLanes`; two open-weight models by default) and
 reports Failure for a lane whose model the account cannot call:
-[`METERING.md#the-served-canary`](METERING.md#the-served-canary).
+[`METERING.md#the-served-canary`](METERING.md#the-served-canary). A deployment
+without metering gets the same question asked by the opt-in
+[served check](#the-served-check).
 
 ## Post-deployment configuration
 
@@ -1591,8 +1594,9 @@ architecture rather than describing the default as compliant.
 - AgentCore validates the user's access token; the gateway IAM role invokes
   Mantle. The token must come from this deployment's pool through one of the
   gateway's app clients and, with the group check on (the default), hold one
-  of the application's role groups in `cognito:groups`: an account in no
-  permitted group is answered 403 `insufficient_scope`
+  of the application's role groups in `cognito:groups` (or the group of the
+  metering canaries or of the served check, where the deployment has them):
+  an account in no permitted group is answered 403 `insufficient_scope`
   ([Review registration and groups](#4-review-registration-and-groups)). With
   `gatewayGroupCheck=off` the app client alone decides.
 - These five roles are each allowed the `bedrock-mantle` actions they
@@ -1663,6 +1667,14 @@ architecture rather than describing the default as compliant.
   action on the pool and not on a group: those three roles could put any user
   of the pool in any of its groups, `admin` included, as they can already set
   any user's password.
+- With `servedCheck=on`, the same holds for [the served check](#the-served-check)
+  on a deployment with or without metering: its app client, which the gateway
+  also trusts, offers only the administrative password flow; its user passes
+  the group check through a group of its own, `served-check`; and its
+  function's role holds `AdminGetUser`, `AdminCreateUser`,
+  `AdminSetUserPassword`, `AdminAddUserToGroup` and `AdminInitiateAuth` on the
+  pool, so that one role could set any user's password and put any user in
+  any group. Leave the check off where no function should hold that.
 - With metering, the console's app client, which the gateway does not trust,
   has no secret and names one flow, the refresh of a token it issued: a
   person signs in through it by Managed Login (authorization code with PKCE)
@@ -1973,7 +1985,7 @@ Check:
 Every deployment has these CloudWatch alarms. The names of a deployment made
 with `--environment` start with `dev-` or `prod-` instead of `owui-`. None is
 in `ALARM` while its metric has no data, so an idle or paused deployment is
-quiet.
+quiet. The opt-in [served check](#the-served-check) adds two of its own.
 
 | Alarm | In `ALARM` when | What to do |
 |---|---|---|
@@ -2022,6 +2034,99 @@ out keeps the old target.
 - What the functions publish themselves stays where it was: the model
   refresher's report on its own topic (`ModelRefreshTopicArn`) and the
   metering module's quota warnings on the metering alerts topic.
+
+### The served check
+
+A deployment without the metering module has nothing that asks, on a
+schedule, whether a model answers: the alarms above read the application,
+the database and the cache. The served check does. It is off unless asked
+for, because each run calls a model.
+
+**What it is.** With `servedCheck=on` the Gateway stack makes a function,
+`open-webui-served-check` (`dev-…` or `prod-…` with `--environment`), that
+runs once an hour. A run signs in as a user of the check's own and sends one
+request to the gateway's inference address on each lane it is given, asking
+for the fewest output tokens the lane takes (`max_tokens` 1 on
+`chat/completions` and `messages`; `max_output_tokens` 16 on `responses`,
+with `store: false` so the response is not kept). It holds every answer to
+200 with a model's reply. It does not go through the application, and no
+person's sign-in is involved. The gateway admits it with metering off, on,
+and during `--metering-detach`.
+
+**What it costs.** One request an hour on each lane: 2 an hour with the
+default lanes, 3 with all three, each a few input tokens and at most 16
+output tokens, billed by Amazon Bedrock at the model's price. Beside that:
+24 invocations a day of a 256 MB function, one secret, two alarms and two
+custom metrics. With metering on, the module admits the check's user like
+any other in no cost-center group, but nothing settles its requests: the
+check sends no usage event, so each request leaves an estimate that the
+sweeper refunds (one more on `SweptEstimates` for each lane of each run).
+The check's calls are then billed by Amazon Bedrock and are in no ledger
+row: they add a few tokens an hour to the billed side of the nightly
+reconciliation, which the module's own served canary does not
+([what each canary leaves in the books](METERING.md#what-each-canary-leaves-in-the-books)).
+With metering on, the served canary already asks the same question; the
+check is for a deployment without the module, and for the steps of taking
+it out.
+
+**Turn it on.** Like `alarmNotification` it has no `deploy.sh` flag: give
+`"servedCheck": "on"` in `infra/deploy.config.json` (`devServedCheck`,
+`prodServedCheck` for a deployment made with `--environment`) or, with bare
+CDK, `-c servedCheck=on`, and deploy. Any value but `on` or `off` stops the
+synthesis. The lanes and their models are `servedCanaryLanes`, the setting
+the metering module's served canary reads
+([`METERING.md`](METERING.md#the-served-canary) says how to choose them):
+unset, `chat/completions` and `responses` on two open-weight models. A lane
+whose model the account cannot call fails every run. With the check on,
+`mfa=required` and a `passwordMinLength` above 24 stop the synthesis: the
+check's user signs in with a password alone, of 24 characters.
+With the check on and the gateway's group check on, an
+`OAUTH_ALLOWED_ROLES` that names `served-check` stops the synthesis too: the
+name is the check's.
+`servedCheck=off`, or the key taken out, and a deploy remove what the check
+made except two things: its user, which stays in the pool, in no group, with
+a password nothing holds any more (delete `served-check@example.invalid`
+there if you want it gone), and the function's log group, which keeps its
+30 days. Turned on again, the check sets the user's password to the new
+secret's at its first run and goes on.
+
+**Who the check is.** The Gateway stack makes an app client `served-check`,
+a group `served-check` and a generated password
+(`open-webui/served-check-password` in AWS Secrets Manager); with
+`--environment` the client and the secret carry the prefix
+(`dev-served-check`, `open-webui/dev-served-check-password`) and the group
+and the user do not. The function makes the user
+`served-check@example.invalid` in the pool's own directory at its first run
+and, at every run, sets its password to the secret's and puts it in that
+group. The gateway admits the client, and,
+where the gateway's group check is on, the group. The client offers one
+sign-in flow, `ADMIN_USER_PASSWORD_AUTH`, which Cognito serves only to a
+caller with `cognito-idp:AdminInitiateAuth` on the pool: nobody signs in
+through it with a password alone. The group is no role of the application
+(`OAUTH_ALLOWED_ROLES`), so the user cannot open Open WebUI, and no
+cost-center group. The function's role may find or make users of the pool,
+set a password, add to a group and sign in (Cognito authorizes these on the
+pool, not on one user), read the one secret and write the check's metrics.
+It holds no Amazon Bedrock permission.
+
+**What a run reports.** One of two metrics in the namespace
+`OpenWebUI/ServedCheck`: `ServedCheckOK`, or `ServedCheckFailure` when a
+lane was refused, gave no answer (a wait of 30 seconds, a refused
+connection, an answer cut short), or answered with something that is not a
+model's reply, and also when the run did not get as far as a lane (its
+password, its user, its group or its sign-in failed). A failed run also
+ends in an error, so the function's own `Errors` metric counts it, and it
+is not retried: the next hour's run is the next reading. A run that the
+function's two-minute time-out ends writes neither metric; `Errors` counts
+it, and the second alarm below sees two such hours.
+
+| Alarm | In `ALARM` when | What to do |
+|---|---|---|
+| `owui-open-webui-served-check` | A run reported `ServedCheckFailure` in the last hour. | Read the function's log (`/aws/lambda/open-webui-served-check`): each failed lane has one line, `SERVED CHECK FAILED: lane=… status=… code=… body=…`. 401 or 403 `insufficient_scope` is the gateway's authorizer; 403 or 404 with a model-side code is a model the account or the gateway's role cannot call; `status=none` is no answer (a time-out, a refused connection, an answer cut short). People's requests on that lane probably fail the same way. A run with no such line and `served check could not complete its run` with a traceback failed before any lane: the secret, the pool (the user, the group `served-check`, the sign-in) or the lanes' setting. |
+| `owui-open-webui-served-check-silent` | No run reported either metric in two consecutive hours. It is in `ALARM` on a new deployment until the first runs have reported. | The check is not running, or fails before it can write its metric: read the function's log and its schedule. |
+
+Both notify `alarmNotification` like the alarms above, and nobody where it
+is not set.
 
 ### Update
 

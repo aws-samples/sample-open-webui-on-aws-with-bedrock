@@ -8,7 +8,10 @@
  */
 import { absent } from './data-settings';
 
-/** The length of the password the metering canaries' user is given (lib/metering-stack.ts). */
+/**
+ * The length of the password the metering canaries' user is given
+ * (lib/metering-stack.ts), and the served check's (lib/gateway-stack.ts).
+ */
 export const CANARY_PASSWORD_LENGTH = 24;
 
 export interface AuthSettings {
@@ -38,7 +41,7 @@ export const PASSWORD_MIN_LENGTH_RANGE = { min: AUTH_SETTING_DEFAULTS.passwordMi
 
 export function checkedAuthSettings(
   raw: { passwordMinLength?: unknown; mfa?: unknown },
-  options: { metering: boolean },
+  options: { metering: boolean; servedCheck?: boolean },
 ): AuthSettings {
   const settings: AuthSettings = {
     passwordMinLength: passwordMinLength(raw.passwordMinLength),
@@ -56,6 +59,19 @@ export function checkedAuthSettings(
     throw new Error(
       `passwordMinLength must be ${CANARY_PASSWORD_LENGTH} or less with metering=on, the length of the `
       + `metering canaries' password, got ${JSON.stringify(raw.passwordMinLength)}.`,
+    );
+  }
+  // The served check's user signs in the same way (lib/gateway-stack.ts).
+  if (options.servedCheck && settings.mfa === 'required') {
+    throw new Error(
+      'mfa must be optional with servedCheck=on: the served check signs in with a password alone, '
+      + 'and a pool that requires a second factor refuses it.',
+    );
+  }
+  if (options.servedCheck && settings.passwordMinLength > CANARY_PASSWORD_LENGTH) {
+    throw new Error(
+      `passwordMinLength must be ${CANARY_PASSWORD_LENGTH} or less with servedCheck=on, the length of the `
+      + `served check's password, got ${JSON.stringify(raw.passwordMinLength)}.`,
     );
   }
   return settings;

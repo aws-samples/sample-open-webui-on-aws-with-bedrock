@@ -20,6 +20,7 @@ import { checkedAuthSettings } from '../lib/auth-settings';
 import { checkedAdminApiSettings } from '../lib/admin-api-settings';
 import { checkedAppClientIdentityProviders } from '../lib/app-client-settings';
 import { checkedServedCanaryLanes } from '../lib/served-canary-settings';
+import { checkedServedCheck } from '../lib/served-check-settings';
 import { NotifyAlarms, alarmTopicArn, checkedAlarmNotification } from '../lib/alarm-notification';
 import { EnvironmentConfig, getDevConfig, getProdConfig } from '../lib/environment-config';
 
@@ -227,12 +228,17 @@ const dataStack = new DataStack(app, `${prefix}Data`, {
 });
 dataStack.addDependency(networkStack);
 
+// The served check (lib/served-check-settings.ts), opt-in and off unless
+// asked for: a scheduled request on each lane of the gateway, made by the
+// Gateway stack, with the metering module or without it.
+const servedCheck = checkedServedCheck(getDataSetting('servedCheck'));
+
 // Auth Stack. `passwordMinLength` and `mfa` (lib/auth-settings.ts) are this
 // deployment's own, read like the data layer's settings; neither given, the
 // pool is what it was.
 const authSettings = checkedAuthSettings(
   { passwordMinLength: getDataSetting('passwordMinLength'), mfa: getDataSetting('mfa') },
-  { metering: meteringEnabled },
+  { metering: meteringEnabled, servedCheck },
 );
 const authStack = new AuthStack(app, `${prefix}Auth`, {
   env,
@@ -272,7 +278,12 @@ const gatewayStack = new GatewayStack(app, `${prefix}Gateway`, {
   environmentPrefix: envConfig?.environment,
   metering: meteringEnabled,
   meteringDetach,
-  permittedGroups: gatewaySettings.groupCheck ? permittedGroups(meteringEnabled) : undefined,
+  permittedGroups: gatewaySettings.groupCheck ? permittedGroups(meteringEnabled, undefined, servedCheck) : undefined,
+  // The check's lanes are the served canary's setting, read only when one of
+  // the two is asked for.
+  servedCheck: servedCheck
+    ? { lanes: checkedServedCanaryLanes(getDataSetting('servedCanaryLanes')) }
+    : undefined,
 });
 gatewayStack.addDependency(authStack);
 if (!effectiveAppUrl) {

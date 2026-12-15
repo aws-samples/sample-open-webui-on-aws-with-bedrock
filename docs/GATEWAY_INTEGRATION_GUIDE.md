@@ -49,7 +49,9 @@ system topology.
    the deployment's Cognito discovery metadata and allowed app client and,
    with the group check on (the default, `gatewayGroupCheck`), accepts only a
    token whose `cognito:groups` holds one of the application's role groups
-   (`OAUTH_ALLOWED_ROLES`); any other is answered 403 `insufficient_scope`.
+   (`OAUTH_ALLOWED_ROLES`) or, where the deployment has them, the group of
+   the metering canaries or of the served check; any other is answered 403
+   `insufficient_scope`.
 5. The gateway execution role signs the outbound Mantle request. This role—not
    a Cognito user IAM principal—is the AWS caller at that boundary.
 6. The Claude pipe performs one material exception: its model-discovery hook has
