@@ -870,6 +870,165 @@ describe('the guide\'s Cleanup section', () => {
       expect(DEWIRE).toContain('OpenWebUI-Dev-Metering');
     }, 480_000);
 
+    test('what the three steps leave: the canaries\' users, the filter and the functions\' log groups, as the section names them', () => {
+      const flat = DEWIRE.replace(/\s+/g, ' ');
+      const metering = withMetering['OpenWebUI-Metering'];
+      const functions = Object.entries(metering.Resources).filter(([, r]) => r.Type === 'AWS::Lambda::Function');
+
+      // The users: the names the Metering stack gives its canaries, each named in the text
+      // and each deleted by the section's block, in the pool the reader names, and no other.
+      const users = functions.map(([, r]) => r.Properties.Environment?.Variables?.USERNAME)
+        .filter((name): name is string => typeof name === 'string').sort();
+      expect(users).toEqual(['block', 'capture', 'served'].map((mode) => `metering-${mode}-canary@example.invalid`));
+      for (const user of users) expect(DEWIRE).toContain(`\`${user}\``);
+      const blocks = DEWIRE_BLOCKS.filter((b) => b.includes('admin-delete-user'));
+      expect(blocks.length).toBe(1);
+      const [block] = blocks;
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-dewire-users-'));
+      try {
+        fs.writeFileSync(path.join(dir, 'aws'), '#!/bin/bash\nprintf \'%s\\n\' "$*" >> "$FAKE_LOG"\n', { mode: 0o755 });
+        const log = path.join(dir, 'log');
+        const r = spawnSync('bash', ['-c', block], {
+          encoding: 'utf-8', timeout: 60_000, env: { PATH: `${dir}:${process.env.PATH}`, FAKE_LOG: log },
+        });
+        expect(r.status).toBe(0);
+        expect(fs.readFileSync(log, 'utf-8').split('\n').filter(Boolean).sort()).toEqual(users.map((user) =>
+          `cognito-idp admin-delete-user --profile YOUR_PROFILE --region YOUR_DEPLOYMENT_REGION --user-pool-id YOUR_USER_POOL_ID --username ${user}`));
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+      expect(flat).toContain('Delete them after step 2');
+      expect(flat).toContain('`cognito-idp:AdminDeleteUser`');
+      // The pool's ID is an output of the Auth stack under the name the text gives.
+      expect(flat).toContain('the Auth stack\'s `UserPoolId` output');
+      expect(JSON.stringify(withoutMetering['OpenWebUI-Auth'].Outputs?.UserPoolId?.Value)).toMatch(/^\{"Ref":"OpenWebUIUserPool\w+"\}$/);
+      // Nothing in any stack is one of these users or their memberships: the canaries make them
+      // by API (metering/canary/index.py), which is why no deletion of a stack removes them.
+      for (const app of [withMetering, detach]) {
+        for (const t of Object.values(app)) {
+          expect(Object.values(t.Resources).map((r) => r.Type).filter((type) => /UserPoolUser/.test(type))).toEqual([]);
+        }
+      }
+      // Their group is of the Gateway stack with metering on, and gone from step 1 on.
+      const groups = (t: Template) => Object.values(t.Resources)
+        .filter((r) => r.Type === 'AWS::Cognito::UserPoolGroup').map((r) => r.Properties.GroupName);
+      expect(groups(withMetering['OpenWebUI-Gateway'])).toContain('metering-canary');
+      expect(groups(detach['OpenWebUI-Gateway'])).not.toContain('metering-canary');
+      expect(flat).toContain('the group `metering-canary` is deleted');
+      // Their password is a secret of the Metering stack, generated with it and gone with it
+      // (no policy keeps it): a Metering stack made later has another password.
+      const secret = Object.values(metering.Resources)
+        .filter((r) => r.Type === 'AWS::SecretsManager::Secret' && r.Properties.Name === 'open-webui/metering-canary-password');
+      expect(secret.map((r) => [r.DeletionPolicy, typeof r.Properties.GenerateSecretString, r.Properties.SecretString]))
+        .toEqual([['Delete', 'object', undefined]]);
+      const canaryEnv = functions.map(([, r]) => r.Properties.Environment?.Variables).filter((v) => v?.USERNAME);
+      for (const v of canaryEnv) expect(JSON.stringify(v.PASSWORD_SECRET_ARN)).toMatch(/^\{"Ref":"CanaryPassword\w+"\}$/);
+      // A canary sets a password only for a user it creates (metering/tests/test_canary_auth.py
+      // holds the function to it), so the text sends the reader to delete them before metering returns.
+      expect(flat).toContain('Delete the users before a later deploy with `--metering`');
+      expect(flat).toContain('`NotAuthorizedException`');
+
+      // The filter: the name and ID the seeder writes, and the two names the filter reads from the
+      // task's environment, which only a task with metering has.
+      const seeder = fs.readFileSync(path.join(REPO, 'pipe', 'metering_seed.py'), 'utf-8');
+      const filter = fs.readFileSync(path.join(REPO, 'pipe', 'metering_filter.py'), 'utf-8');
+      expect(seeder).toContain('FUNCTION_ID = "metering"');
+      expect(seeder).toContain('"Usage Metering"');
+      expect(flat).toContain('**The filter `Usage Metering`** (function ID `metering`)');
+      const taskEnv = (app: Record<string, Template>) => JSON.stringify(Object.values(app['OpenWebUI-Compute'].Resources)
+        .filter((r) => r.Type === 'AWS::ECS::TaskDefinition').map((r) => r.Properties.ContainerDefinitions));
+      for (const name of ['METERING_BUS', 'METERING_TABLE']) {
+        expect(filter).toContain(`default=os.environ.get("${name}", "")`);
+        expect(DEWIRE).toContain(`\`${name}\``);
+        expect(taskEnv(withMetering)).toContain(`"Name":"${name}"`);
+        expect(taskEnv(detach)).not.toContain(name);
+      }
+      expect(taskEnv(withMetering)).toContain('metering_seed.py');
+      expect(taskEnv(detach)).not.toContain('metering_seed.py');
+      expect(filter).toContain('METERING_USAGE_DROP');
+      expect(DEWIRE).toContain('`METERING_USAGE_DROP`');
+      expect(DEWIRE).toContain('**Admin Panel → Functions**');
+      // metering/tests/test_seeders.py holds the seeder to "content only" on a filter that exists.
+      expect(flat).toContain('changes only the code of one that exists');
+      // From step 1 the task's role holds neither grant a filter with a saved name would need.
+      const taskGrants = (app: Record<string, Template>) => JSON.stringify(Object.values(app['OpenWebUI-Compute'].Resources)
+        .filter((r) => r.Type === 'AWS::IAM::Policy').map((r) => r.Properties.PolicyDocument.Statement));
+      expect(taskGrants(withMetering)).toContain('events:PutEvents');
+      expect(taskGrants(detach)).not.toContain('events:PutEvents');
+      expect(taskGrants(withMetering)).toMatch(/dynamodb:GetItem.*OpenWebUI-Metering:ExportsOutputRefMeteringTable/);
+      expect(taskGrants(detach)).not.toMatch(/dynamodb:GetItem|OpenWebUI-Metering/);
+      expect(filter).toContain('metering_filter: {where} failed (chat unaffected)');
+      expect(DEWIRE).toContain('`metering_filter: inlet failed`');
+
+      // The log groups: every function the steps delete has 30 days, by a resource that keeps
+      // the group when it is deleted. Those are the Metering stack's, and the Gateway stack's
+      // that a deploy without metering does not have. In each stack the one function without
+      // it is the CDK's own that sets the retention (the deployment guide says what it sets).
+      const lambdas = (t: Template) => Object.entries(t.Resources).filter(([, r]) => r.Type === 'AWS::Lambda::Function');
+      const kept = (t: Template) => Object.values(t.Resources).filter((r) => r.Type === 'Custom::LogRetention');
+      const retentionOf = (t: Template, id: string) => kept(t)
+        .filter((r) => JSON.stringify(r.Properties.LogGroupName) === JSON.stringify({ 'Fn::Join': ['', ['/aws/lambda/', { Ref: id }]] }));
+      const setter = (id: string) => id.startsWith('LogRetention');
+      const gatewayOnly = lambdas(withMetering['OpenWebUI-Gateway'])
+        .filter(([id]) => !detach['OpenWebUI-Gateway'].Resources[id] && !setter(id));
+      expect(gatewayOnly.map(([id]) => id.replace(/[0-9A-F]{8}$/, '')).sort())
+        .toEqual(['MeteringInterceptor', 'ProjectsProviderframeworkonEvent', 'ProjectsProvisioner']);
+      expect(gatewayOnly.map(([, r]) => r.Properties.FunctionName).filter(Boolean)).toEqual(['open-webui-gw-metering-interceptor']);
+      expect(DEWIRE).toContain('`open-webui-gw-metering-interceptor`');
+      expect(functions.filter(([id]) => setter(id)).length).toBe(1);
+      for (const [stack, deletedFunctions] of [
+        ['OpenWebUI-Metering', functions.filter(([id]) => !setter(id))], ['OpenWebUI-Gateway', gatewayOnly],
+      ] as const) {
+        for (const [id] of deletedFunctions) {
+          const r = retentionOf(withMetering[stack], id);
+          expect([id, r.length]).toEqual([id, 1]);
+          expect(r[0].Properties.RetentionInDays).toBe(30);
+          expect(r[0].Properties.RemovalPolicy).toBeUndefined();
+        }
+      }
+      expect(flat).toContain('](AWS_DEPLOYMENT_GUIDE.md#application-and-lambda-logs)');
+      expect(flat).toContain('the 30 days of retention the stacks set on them');
+    });
+
+    test('a boolean in the deploy config is refused with the message the upgrade runbook quotes, and false is still off', () => {
+      const RUNBOOK = fs.readFileSync(path.join(REPO, 'docs', 'UPGRADE_RUNBOOK.md'), 'utf-8').replace(/\s+/g, ' ');
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-metering-boolean-'));
+      const withConfig = (config: object, extra: string[] = []) => {
+        const file = path.join(dir, 'deploy.config.json');
+        fs.writeFileSync(file, JSON.stringify(config));
+        return synthesize([...OFFLINE_ARGS.map((a) => (a.startsWith('deployConfig=') ? `deployConfig=${file}` : a)), ...extra]);
+      };
+      try {
+        const refused = withConfig({ metering: true });
+        expect(refused.status).not.toBe(0);
+        expect(refused.output).toContain('metering must be on, off or detach, got true.');
+        expect(RUNBOOK).toContain('`"metering": true`');
+        expect(RUNBOOK).toContain('`metering must be on, off or detach, got true.`');
+        const context = synthesize([...OFFLINE_ARGS, '-c', 'metering=true']);
+        expect(context.status).not.toBe(0);
+        expect(context.output).toContain('metering must be on, off or detach, got "true".');
+        expect(RUNBOOK).toContain('`-c metering=true`, is refused with `got "true"`');
+        // The word in quotes is no boolean: refused, as the runbook says.
+        const word = withConfig({ metering: 'false' });
+        expect(word.status).not.toBe(0);
+        expect(word.output).toContain('metering must be on, off or detach, got "false".');
+        expect(RUNBOOK).toContain('the word in quotes, `"false"`, is refused');
+        // What the runbook says to write instead, and what it says still passes.
+        expect(RUNBOOK).toContain('`"metering": "off"`, or the key taken out, keeps the deployment as it is');
+        expect(RUNBOOK).toContain('`"metering": false` is still read as off');
+        for (const config of [{ metering: 'off' }, { metering: false }]) {
+          const off = withConfig(config);
+          expect(off.status).toBe(0);
+          expect(off.templates).toEqual(withoutMetering);
+        }
+        // deploy.sh's own value wins over the file's, so a run of the script does not meet the refusal.
+        expect(withConfig({ metering: true }, ['-c', 'metering=off']).templates).toEqual(withoutMetering);
+        expect(RUNBOOK).toContain('`deploy.sh` passes the setting itself on every run');
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }, 600_000);
+
     test('any other value of the setting is refused: a mistyped detach is not a deploy without metering', () => {
       const wrong = synthesize([...OFFLINE_ARGS, '-c', 'metering=detatch']);
       expect(wrong.status).not.toBe(0);
@@ -910,7 +1069,9 @@ describe('the guide\'s Cleanup section', () => {
     });
 
     test('the section gives the three steps with the commands that were run here', () => {
-      expect(DEWIRE_BLOCKS.map((b) => b.split('\n')[0])).toEqual(['./deploy.sh --metering-detach', 'PROFILE=YOUR_PROFILE', './deploy.sh']);
+      expect(DEWIRE_BLOCKS.map((b) => b.split('\n')[0])).toEqual([
+        './deploy.sh --metering-detach', 'PROFILE=YOUR_PROFILE', './deploy.sh', 'for mode in block capture served; do',
+      ]);
       expect(DEWIRE_BLOCKS[0]).toBe('./deploy.sh --metering-detach');
       expect(DEWIRE_BLOCKS[2]).toBe('./deploy.sh');
       expect(DEWIRE).toContain('`-c metering=detach`');

@@ -236,6 +236,24 @@ deploy does not complete while a Metering stack stands:
 [De-wire the module](METERING.md#de-wire-the-module) has the three steps
 that take the module out.
 
+From the release that has `--metering-detach`, the `metering` setting (CDK
+context, or the key in `infra/deploy.config.json`) is one of three words,
+`on`, `off` or `detach`, and the synthesis stops on any other value, before
+any stack is touched. Earlier releases read every value but `on` as off. So
+a config that holds the boolean, `"metering": true`, deployed without the
+module on those releases and is now refused with
+`metering must be on, off or detach, got true.` The same value given as
+context, `-c metering=true`, is refused with `got "true"`. Write the word in
+its place: `"metering": "off"`, or the key taken out, keeps the deployment as
+it is, without the module. `"metering": "on"` is what the boolean may have
+been meant to say, and it is a change: it adds the Metering stack and puts
+admission on the gateway ([METERING.md](METERING.md)). The boolean
+`"metering": false` is still read as off; the word in quotes, `"false"`, is
+refused like any other. `deploy.sh` passes the setting itself on every run
+(`--metering`, `--metering-detach` or `METERING` in `.env`, else `off`) and
+never writes the key, so the refusal is met only by a bare `cdk` command
+(`synth`, `diff`, `deploy`) or a pipeline that synthesizes from the file.
+
 The script prints the selected image. Compare it to the approved digest before
 accepting the deployment. The ECS service uses a circuit breaker, healthy-host
 alarm, and bake time, but those controls detect deployment health—not every

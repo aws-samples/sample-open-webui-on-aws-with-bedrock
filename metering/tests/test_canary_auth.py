@@ -67,3 +67,50 @@ def test_token_uses_the_admin_flow_on_the_pool(monkeypatch):
             },
         )
     ]
+
+
+class _Pool:
+    """A user pool that has the canary's user, or has not."""
+
+    class exceptions:  # noqa: N801 - boto3's name
+        class UserNotFoundException(Exception):
+            pass
+
+    def __init__(self, has_user):
+        self.has_user = has_user
+        self.calls = []
+
+    def admin_get_user(self, **kwargs):
+        self.calls.append("admin_get_user")
+        if not self.has_user:
+            raise self.exceptions.UserNotFoundException()
+        return {}
+
+    def admin_create_user(self, **kwargs):
+        self.calls.append("admin_create_user")
+
+    def admin_set_user_password(self, **kwargs):
+        self.calls.append(("admin_set_user_password", kwargs["Password"], kwargs["Permanent"]))
+
+
+def test_the_canary_sets_a_password_only_for_a_user_it_creates(monkeypatch):
+    """docs/METERING.md, "De-wire the module", sends the reader to delete the
+    canaries' users before metering is deployed again: a user left in the pool
+    keeps the password of the secret that went with the old Metering stack,
+    and the canary does not give it the new one."""
+    canary = _load(monkeypatch)
+    monkeypatch.setattr(canary, "_password", lambda: "new-secret-password")
+
+    there = _Pool(has_user=True)
+    monkeypatch.setattr(canary, "idp", there)
+    canary._ensure_user()
+    assert there.calls == ["admin_get_user"]
+
+    missing = _Pool(has_user=False)
+    monkeypatch.setattr(canary, "idp", missing)
+    canary._ensure_user()
+    assert missing.calls == [
+        "admin_get_user",
+        "admin_create_user",
+        ("admin_set_user_password", "new-secret-password", True),
+    ]

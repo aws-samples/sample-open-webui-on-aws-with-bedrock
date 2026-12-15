@@ -1260,7 +1260,8 @@ by their canaries). The capture canary's row also holds `synthetic`, which
 says that this user's events have no model call behind them
 ([what each canary leaves in the books](#what-each-canary-leaves-in-the-books)).
 
-Each canary signs in as a user of the pool that it makes itself
+Each canary signs in as a user of the pool that it makes itself, with the
+stack's generated password, which it sets only then
 (`metering-block-canary@example.invalid`,
 `metering-capture-canary@example.invalid`,
 `metering-served-canary@example.invalid`). At every run it also puts that
@@ -1795,7 +1796,10 @@ next deploy, as an update in place; the table and its data are not touched.
 
 Because the name is fixed, a Metering stack created later in the same account
 and Region does not adopt a retained table. Take an on-demand backup of the
-retained table before you deploy metering again. CloudFormation refuses to
+retained table before you deploy metering again. (Delete the canaries' users
+of the earlier deployment before that deploy too:
+[De-wire the module](#de-wire-the-module), "What the three steps leave".)
+CloudFormation refuses to
 create a table whose name exists and rolls the stack creation back; it is
 documented to delete on rollback only what that operation created, which the
 retained table is not. Then decide what becomes of the old table:
@@ -1920,13 +1924,73 @@ is in use by OpenWebUI-Metering", the Metering stack was last deployed from an
 earlier version of the sample that read more from the Gateway stack: deploy
 this version once with `--metering`, then start again.
 
+**What the three steps leave.** The metering table stays
+([The table outlives the stack](#the-table-outlives-the-stack)), and the
+Mantle Projects that step 1 archived stay archived
+([Team attribution](#team-attribution)). Three more things stay, because no
+stack owns them:
+
+- **The canaries' three users**, in the user pool:
+  `metering-block-canary@example.invalid`,
+  `metering-capture-canary@example.invalid` and
+  `metering-served-canary@example.invalid`. Each canary made its own with
+  calls to Cognito, so CloudFormation deletes none of them. After step 1 they
+  are in no group (the group `metering-canary` is deleted, and their
+  membership with it); after step 2 nothing holds their password, which was
+  in a secret of the Metering stack. They count as users of the pool and do
+  nothing else. Delete them after step 2 (before it, a canary's next run
+  makes its user again), with the pool's ID from the Auth stack's
+  `UserPoolId` output and a principal allowed `cognito-idp:AdminDeleteUser`
+  on the pool:
+
+  ```bash
+  for mode in block capture served; do
+    aws cognito-idp admin-delete-user \
+      --profile YOUR_PROFILE --region YOUR_DEPLOYMENT_REGION \
+      --user-pool-id YOUR_USER_POOL_ID \
+      --username "metering-$mode-canary@example.invalid"
+  done
+  ```
+
+  "User does not exist" for one of the three means that canary never ran;
+  the loop goes on to the next. Delete the users before a later deploy with
+  `--metering`. That deploy generates a new password, and a canary sets the
+  password only of a user it creates: with the old users still in the pool,
+  every run of all three canaries fails at the sign-in
+  (`NotAuthorizedException`) and their alarms go to `ALARM`.
+- **The filter `Usage Metering`** (function ID `metering`) in Open WebUI's
+  database, active and global, as the seeder wrote it. The tasks that step 1
+  starts no longer run the seeder and no longer have `METERING_BUS` and
+  `METERING_TABLE` in their environment. The filter reads both names from
+  there, so it stays loaded, sends no usage event and reads no counter. The
+  exception is a filter whose valves hold a name of their own
+  (`METERING_BUS`, `METERING_TABLE`), which the database keeps. From step 1
+  the task's role may write to no metering bus and read no metering table,
+  so such a filter logs each reply's usage event as dropped
+  (`METERING_USAGE_DROP`) and each failed read of the counter as a warning
+  (`metering_filter: inlet failed`); the chat goes on. Delete the filter in
+  **Admin Panel → Functions**. Delete it there, not only switch it off: a
+  later deploy with `--metering` creates the filter, active, when it is
+  missing, and changes only the code of one that exists, so a filter left
+  switched off stays off and the module records no usage of the application
+  until an administrator switches it on.
+- **The log groups of the functions the steps delete**
+  (`/aws/lambda/<function name>`): those of the Metering stack, and those of
+  the three functions step 1 takes out of the Gateway stack (the metering
+  interceptor, `open-webui-gw-metering-interceptor`, the Projects provisioner
+  and its provider). They are not stack resources, so they stay, with the 30
+  days of retention the stacks set on them
+  ([Application and Lambda logs](AWS_DEPLOYMENT_GUIDE.md#application-and-lambda-logs)),
+  until you delete them.
+
 > [!NOTE]
 > The order is measured on scratch stacks only: stacks that hold nothing but
 > the same exports and imports as the sample's, which CloudFormation updated
 > and deleted in this order, and refused in the others. The sample has not
 > yet run the three steps on a deployment of the application, so how a chat
 > request is answered between the steps is read from the templates, not
-> measured.
+> measured. What the steps leave is read from the templates and the code of
+> the canaries, the seeder and the filter, and is not measured either.
 
 ## Known limits
 
