@@ -2422,6 +2422,34 @@ and loses per-user gateway attribution; the task role as deployed is refused
 that call until you add `bedrock-mantle:CreateInference` to it
 ([Identity and permissions](#identity-and-permissions)).
 
+### A Claude chat reads `Claude gateway error 200` or `The reply was cut off`
+
+Both are sentences of the Claude pipe itself (from its version 1.2.0), and
+the rest is in the application's log group, `/ecs/open-webui`.
+
+- `Claude gateway error 200: the answer was not a reply of the Messages API.`
+  The gateway, or something in front of it, answered 200 with what is not a
+  reply: a page of HTML, JSON that ends early, JSON with no `content` list of
+  blocks, or a stream with no event of the Messages API in it (an object with
+  a `type`). The chat shows nothing of the answer and nothing of the address
+  the request went to. The answer's first 4,000 characters are in a log line
+  that starts `gateway_anthropic: the gateway answered 200 with no reply of
+  the Messages API` (`with no event of the Messages API` for a stream).
+- `The reply was cut off: the gateway reported an error while it was being
+  written (overloaded_error).` The stream held an `error` event after the
+  reply began. The chat keeps the text that came before it. The kind of error
+  is shown where it is one plain word; the event's message is not shown. The
+  event is in a log line that starts `gateway_anthropic: the reply was cut off
+  by an error event`. Nothing after the event is read, and the reply has no
+  token counts.
+
+A chat that is stopped or cancelled, before the gateway's first byte or
+inside a stream, leaves no session of the pipe open: the pipe closes its
+session and lets go of the answer on every way out of its own code. A stream
+that Open WebUI was handed and never began to read is not the pipe's to
+close: it stays open until the gateway ends the answer, and aiohttp then
+writes lines that start `Unclosed` to the log.
+
 ### Application returns 5xx/504
 
 Check ECS deployment stability, running tasks, ALB target health, and the

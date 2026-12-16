@@ -4,7 +4,7 @@
 title: Claude via AgentCore Gateway
 id: gateway_anthropic
 description: Anthropic Claude models (Messages-API-only on Amazon Bedrock's OpenAI-compatible endpoint) served through the AgentCore inference gateway with the logged-in user's own OAuth identity.
-version: 1.1.0
+version: 1.2.0
 license: MIT-0
 """
 
@@ -20,11 +20,12 @@ license: MIT-0
 # Configuration comes from the ECS task environment (set by the CDK compute
 # stack): GATEWAY_INFERENCE_URL and MANTLE_REGION. Valves override per install.
 
-__pipe_version__ = "1.1.0"
+__pipe_version__ = "1.2.0"
 
 import json
 import logging
 import os
+import re
 import time
 import uuid
 
@@ -39,6 +40,48 @@ log = logging.getLogger(__name__)
 
 ANTHROPIC_BEDROCK_VERSION = "bedrock-2023-05-31"
 _INPUT_SIDE_COUNTS = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+# Characters of an answer that is no reply that go to the log. None goes on the page.
+_ANSWER_LOGGED = 4000
+_NO_REPLY = "the answer was not a reply of the Messages API."
+_ERROR_TYPE = re.compile(r"[a-z_]{1,40}")
+
+
+async def _messages_answer(resp, function: str):
+    """The Messages answer of a 200, or None where the body is not one: not
+    JSON, or JSON with no `content` list of blocks. Then the body's first
+    characters go to the log. Read as text, so that no error of the HTTP
+    client's, whose text names the address the request went to, is the
+    chat's error. A body that does not come whole is the client's error as
+    before (its text names no address)."""
+    try:
+        text = await resp.text()
+    except ValueError as e:  # bytes that are not the charset the answer names
+        text = f"(the answer is not text: {e.__class__.__name__})"
+    try:
+        answer = json.loads(text)
+    except (ValueError, TypeError, RecursionError):
+        answer = None
+    content = answer.get("content") if isinstance(answer, dict) else None
+    if isinstance(content, list) and all(isinstance(block, dict) for block in content):
+        return answer
+    log.warning("%s: the gateway answered 200 with no reply of the Messages API: %s", function, text[:_ANSWER_LOGGED])
+    return None
+
+
+def _no_event(function: str, start: str) -> None:
+    """A stream that ended with no event of the Messages API in it: its first characters to the log."""
+    log.warning("%s: the gateway answered 200 with no event of the Messages API: %s", function, start[:_ANSWER_LOGGED])
+
+
+def _cut_off(function: str, gateway: str, line: str, event: dict) -> str:
+    """The stream's `error` event to the log; what the person reads after
+    the text so far. Of the event, only the kind of error (a word of the
+    Messages API, such as overloaded_error) is in it: never its message."""
+    log.warning("%s: the reply was cut off by an error event: %s", function, line[:_ANSWER_LOGGED])
+    error = event.get("error")
+    kind = error.get("type") if isinstance(error, dict) else None
+    kind = f" ({kind})" if isinstance(kind, str) and _ERROR_TYPE.fullmatch(kind) else ""
+    return f"The reply was cut off: {gateway} reported an error while it was being written{kind}."
 
 
 class Pipe:
@@ -367,11 +410,15 @@ class Pipe:
                 err = (await resp.text())[:400]
                 raise Exception(f"Claude gateway error {resp.status}: {err}")
             if not stream:
-                try:
-                    return self._openai_response(await resp.json(), model_id)
-                finally:
-                    await session.close()
-        except Exception:
+                answer = await _messages_answer(resp, "gateway_anthropic")
+                if answer is None:
+                    raise Exception(f"Claude gateway error 200: {_NO_REPLY}")
+                reply = self._openai_response(answer, model_id)
+                await session.close()
+                return reply
+        except BaseException:
+            # Every way out but a stream handed back, a cancelled chat too
+            # (asyncio.CancelledError is no Exception).
             await session.close()
             raise
 
@@ -382,18 +429,30 @@ class Pipe:
             # is cumulative and, where it holds one of them too, is the later word.
             input_usage = {}
             tool_index = -1
+            events = 0  # events of the Messages API read
+            start = ""  # the answer's first characters, kept until one is read
+            text = False  # some text of the reply was handed on
             try:
                 yield self._chunk(cid, model_id, {"role": "assistant", "content": ""})
                 async for raw_line in resp.content:
                     line = raw_line.decode("utf-8", "ignore").strip()
-                    if not line.startswith("data:"):
-                        continue
                     try:
-                        event = json.loads(line[5:].strip())
-                    except (ValueError, TypeError):
+                        event = json.loads(line[5:].strip()) if line.startswith("data:") else None
+                    except (ValueError, TypeError, RecursionError):
+                        event = None
+                    # An event of the Messages API is an object with a `type`.
+                    if not (isinstance(event, dict) and isinstance(event.get("type"), str)):
+                        if not events and len(start) < _ANSWER_LOGGED:
+                            start += line[:_ANSWER_LOGGED] + " "
                         continue
-                    etype = event.get("type", "")
+                    events += 1
+                    etype = event["type"]
 
+                    if etype == "error":
+                        # The text so far stays; then the function's own sentence.
+                        said = _cut_off("gateway_anthropic", "the gateway", line, event)
+                        yield self._chunk(cid, model_id, {"content": f"\n\n{said}" if text else said})
+                        return
                     if etype == "message_start":
                         input_usage = dict((event.get("message", {}) or {}).get("usage", {}) or {})
                     elif etype == "content_block_start":
@@ -417,6 +476,7 @@ class Pipe:
                     elif etype == "content_block_delta":
                         delta = event.get("delta", {}) or {}
                         if delta.get("type") == "text_delta" and delta.get("text"):
+                            text = True
                             yield self._chunk(cid, model_id, {"content": delta["text"]})
                         elif delta.get("type") == "thinking_delta" and delta.get("thinking"):
                             yield self._chunk(cid, model_id, {"reasoning_content": delta["thinking"]})
@@ -443,7 +503,15 @@ class Pipe:
                                 "choices": [],
                                 "usage": self._openai_usage({**input_usage, "output_tokens": usage["output_tokens"]}),
                             }
+                if not events:
+                    _no_event("gateway_anthropic", start)
+                    yield self._chunk(cid, model_id, {"content": f"Claude gateway error 200: {_NO_REPLY}"})
             finally:
-                await session.close()
+                # Also when the reader stops before the end (a chat stopped or
+                # cancelled): the answer is let go of, then the session.
+                try:
+                    resp.close()
+                finally:
+                    await session.close()
 
         return generate()
