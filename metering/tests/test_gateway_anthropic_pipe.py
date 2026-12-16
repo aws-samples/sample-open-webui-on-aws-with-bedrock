@@ -200,8 +200,35 @@ NOT_A_REPLY = "Claude gateway error 200: the answer was not a reply of the Messa
 NOTHING_OF_THE_ADDRESS = re.compile(r"https?:|example\.com|amazonaws|arn:|\d{12}")
 
 
+def _client_errors(connection_timeout=True):
+    """aiohttp's error classes that a request can end in before any answer,
+    each on the classes it has in aiohttp 3.14.5 (the HTTP client is Open
+    WebUI's own and not a test requirement). Without `connection_timeout`,
+    as an aiohttp from before that class had it."""
+
+    class ClientError(Exception): ...
+    class ClientConnectionError(ClientError): ...
+    class ClientOSError(ClientConnectionError, OSError): ...
+    class ClientConnectorError(ClientOSError): ...
+    class ClientConnectorDNSError(ClientConnectorError): ...
+    class ClientSSLError(ClientConnectorError): ...
+    class ClientConnectorSSLError(ClientSSLError): ...
+    class ServerConnectionError(ClientConnectionError): ...
+    class ServerDisconnectedError(ServerConnectionError): ...
+    class ServerTimeoutError(ServerConnectionError, asyncio.TimeoutError): ...
+    class ConnectionTimeoutError(ServerTimeoutError): ...
+    class InvalidURL(ClientError, ValueError): ...
+
+    found = {name: value for name, value in locals().items() if isinstance(value, type)}
+    if not connection_timeout:
+        del found["ConnectionTimeoutError"]
+    return types.SimpleNamespace(**found)
+
+
 class _Gateway:
     def __init__(self):
+        self.client_errors = _client_errors()
+        self.no_answer = None  # of a POST's address, the error the client raises in place of any answer
         self.answer = None  # a whole answer: an object, or the body's text as it is
         self.lines = []  # the lines of a streamed answer
         self.hang = False  # a POST is read and never answered
@@ -250,6 +277,8 @@ class _Gateway:
 
             async def post(self, url, data=None, headers=None):
                 gateway.posts.append(url)
+                if gateway.no_answer:
+                    raise gateway.no_answer(url)
                 if gateway.hang:
                     await asyncio.Event().wait()
                 return Response(url)
@@ -257,7 +286,7 @@ class _Gateway:
             async def close(self):
                 gateway.open -= 1
 
-        return types.SimpleNamespace(ClientSession=Session, ClientTimeout=lambda **k: None)
+        return types.SimpleNamespace(ClientSession=Session, ClientTimeout=lambda **k: None, **vars(gateway.client_errors))
 
 
 @pytest.fixture
@@ -461,3 +490,155 @@ def test_an_error_event_inside_a_stream_is_the_text_so_far_then_the_pipe_s_sente
     assert (gateway.open, gateway.let_go) == (0, 1)
     [line] = [r.getMessage() for r in caplog.records if "cut off" in r.getMessage()]
     assert line == f"gateway_anthropic: the reply was cut off by an error event: data: {json.dumps(error)}"
+
+
+# ── A request that gets no answer: the pipe's own sentence, with nothing of
+#    the HTTP client's error, whose text names where the request went. ─────
+
+NOT_REACHED = "Claude gateway error: the gateway could not be reached."
+NOT_IN_TIME = "Claude gateway error: the gateway did not answer in time."
+FAILED = "Claude gateway error: the request to the gateway failed."
+
+
+def _host(url):
+    return url.split("/")[2]
+
+
+# The first six with the client's text as aiohttp 3.14.5 gave it against local listeners.
+NO_ANSWER = {
+    "nothing listens on the port": (
+        lambda e, url: e.ClientConnectorError(f"Cannot connect to host {_host(url)}:443 ssl:default [Connect call failed ('192.0.2.1', 443)]"),
+        NOT_REACHED,
+    ),
+    "the name does not resolve": (
+        lambda e, url: e.ClientConnectorDNSError(f"Cannot connect to host {_host(url)}:443 ssl:default [Name or service not known]"),
+        NOT_REACHED,
+    ),
+    # The one whose text is the whole address.
+    "connect timeout": (lambda e, url: e.ConnectionTimeoutError(f"Connection timeout to host {url}"), NOT_REACHED),
+    "TLS fails": (
+        lambda e, url: e.ClientConnectorSSLError(
+            f"Cannot connect to host {_host(url)}:443 ssl:default [[SSL: WRONG_VERSION_NUMBER] wrong version number (_ssl.c:992)]"
+        ),
+        NOT_REACHED,
+    ),
+    # No text at all: Open WebUI shows its own "Error submitting message" for it.
+    "connected, no answer in time": (lambda e, url: asyncio.TimeoutError(), NOT_IN_TIME),
+    "the server closes at once": (lambda e, url: e.ServerDisconnectedError("Server disconnected"), FAILED),
+    # Not measured, and the text is made up: a timeout of the client's that is not the connection's.
+    "a timeout of the server's that is not of the connection": (
+        lambda e, url: e.ServerTimeoutError(f"Timeout on reading data from socket of {url}"),
+        NOT_IN_TIME,
+    ),
+    # A connection that was made and then lost is not one that could not be made.
+    "the connection is reset": (lambda e, url: e.ClientOSError(104, "Connection reset by peer"), FAILED),
+    "any other error of the client's": (lambda e, url: e.InvalidURL(url), FAILED),
+}
+NOTHING_OF_WHERE_IT_WENT = re.compile(r"https?:|amazonaws|example\.com|us-east-1|arn:|\d{12}|:\d|/|192\.0\.2\.1|Cannot connect|ssl")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("case", NO_ANSWER)
+def test_a_post_that_gets_no_answer_is_the_pipe_s_sentence_with_nothing_of_the_address_and_the_error_is_logged(
+    monkeypatch, gateway, caplog, case, stream
+):
+    error, sentence = NO_ANSWER[case]
+    raised_by_the_client = []
+
+    def no_answer(url):
+        raised_by_the_client.append(error(gateway.client_errors, url))
+        return raised_by_the_client[-1]
+
+    gateway.no_answer = no_answer
+    with caplog.at_level(logging.INFO), pytest.raises(Exception) as raised:
+        asyncio.run(_call(_claude(monkeypatch), stream))
+    assert type(raised.value) is Exception
+    assert str(raised.value) == sentence
+    assert not NOTHING_OF_WHERE_IT_WENT.search(str(raised.value))
+    # Nor does the chat's error hold the client's, for a caller that prints an error with what led to it.
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert gateway.open == 0
+    # The request did go to the address that must not be shown.
+    assert gateway.posts == [f"{GATEWAY_URL}/v1/messages"]
+    [theirs] = raised_by_the_client
+    [record] = [r for r in caplog.records if "got no answer" in r.getMessage()]
+    assert record.getMessage() == f"gateway_anthropic: the request got no answer: {type(theirs).__name__}: {theirs}"
+    assert record.levelno == logging.WARNING
+    assert "a-token" not in caplog.text
+
+
+def test_with_an_aiohttp_that_has_no_class_for_a_connect_timeout_a_timeout_is_still_the_pipe_s_sentence(monkeypatch, gateway):
+    gateway.client_errors = _client_errors(connection_timeout=False)
+    monkeypatch.setattr(gp, "aiohttp", gateway.aiohttp())
+    gateway.no_answer = lambda url: gateway.client_errors.ServerTimeoutError(f"Connection timeout to host {url}")
+    with pytest.raises(Exception) as raised:
+        asyncio.run(_call(_claude(monkeypatch), False))
+    assert str(raised.value) == NOT_IN_TIME
+    assert gateway.open == 0
+
+
+@pytest.mark.parametrize("theirs", [RuntimeError("not the HTTP client's"), ConnectionResetError(104, "not the HTTP client's")])
+def test_an_error_of_the_post_that_is_neither_the_client_s_nor_a_timeout_is_raised_as_it_is_and_the_session_is_closed(monkeypatch, gateway, theirs):
+    def no_answer(url):
+        raise theirs
+
+    gateway.no_answer = no_answer
+    with pytest.raises(type(theirs)) as raised:
+        asyncio.run(_call(_claude(monkeypatch), False))
+    assert raised.value is theirs
+    assert gateway.open == 0
+
+
+MANTLE_MODELS = "https://bedrock-mantle.us-east-1.api.aws/v1/models"
+
+
+def _requests_error(name, text):
+    """An error of requests by its name and text (requests is the pipe's own and a double here)."""
+    return type(name, (OSError,), {})(text)
+
+
+class _Refused:
+    def raise_for_status(self):
+        raise _requests_error("HTTPError", f"403 Client Error: Forbidden for url: {MANTLE_MODELS}")
+
+
+@pytest.mark.parametrize(
+    "get, shown",
+    [
+        (
+            lambda url, **k: (_ for _ in ()).throw(
+                _requests_error(
+                    "ConnectionError",
+                    "HTTPSConnectionPool(host='bedrock-mantle.us-east-1.api.aws', port=443): Max retries exceeded with url: /v1/models",
+                )
+            ),
+            "ConnectionError",
+        ),
+        (lambda url, **k: _Refused(), "HTTPError"),
+    ],
+)
+def test_a_discovery_that_fails_names_the_class_of_the_error_and_its_text_goes_to_the_log(monkeypatch, caplog, get, shown):
+    asked = []
+
+    def got(url, **k):
+        asked.append(url)
+        return get(url, **k)
+
+    credentials = types.SimpleNamespace(get_credentials=lambda: types.SimpleNamespace(get_frozen_credentials=lambda: None))
+    monkeypatch.setattr(gp, "boto3", types.SimpleNamespace(Session=lambda: credentials))
+    monkeypatch.setattr(gp, "AWSRequest", lambda **k: types.SimpleNamespace(headers={}))
+    monkeypatch.setattr(gp, "SigV4Auth", lambda *a: types.SimpleNamespace(add_auth=lambda request: None))
+    monkeypatch.setattr(gp, "requests", types.SimpleNamespace(get=got))
+    with caplog.at_level(logging.INFO):
+        listed = gp.Pipe().pipes()
+    assert asked == [MANTLE_MODELS]
+    assert listed == [{"id": "error", "name": f"Claude gateway discovery failed ({shown})"}]
+    assert not NOTHING_OF_WHERE_IT_WENT.search(listed[0]["name"])
+    [line] = [r.getMessage() for r in caplog.records if "discovery failed" in r.getMessage()]
+    assert line.startswith("gateway_anthropic: discovery failed: ") and "bedrock-mantle.us-east-1.api.aws" in line
+
+
+def test_the_pipe_says_its_version_twice_and_the_same():
+    source = (ROOT / "pipe" / "gateway_anthropic_pipe.py").read_text()
+    assert "\nversion: 1.2.1\n" in source and '\n__pipe_version__ = "1.2.1"\n' in source
+

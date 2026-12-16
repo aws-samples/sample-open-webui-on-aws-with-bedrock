@@ -4,7 +4,7 @@
 title: Claude via AgentCore Gateway
 id: gateway_anthropic
 description: Anthropic Claude models (Messages-API-only on Amazon Bedrock's OpenAI-compatible endpoint) served through the AgentCore inference gateway with the logged-in user's own OAuth identity.
-version: 1.2.0
+version: 1.2.1
 license: MIT-0
 """
 
@@ -20,8 +20,9 @@ license: MIT-0
 # Configuration comes from the ECS task environment (set by the CDK compute
 # stack): GATEWAY_INFERENCE_URL and MANTLE_REGION. Valves override per install.
 
-__pipe_version__ = "1.2.0"
+__pipe_version__ = "1.2.1"
 
+import asyncio
 import json
 import logging
 import os
@@ -82,6 +83,25 @@ def _cut_off(function: str, gateway: str, line: str, event: dict) -> str:
     kind = error.get("type") if isinstance(error, dict) else None
     kind = f" ({kind})" if isinstance(kind, str) and _ERROR_TYPE.fullmatch(kind) else ""
     return f"The reply was cut off: {gateway} reported an error while it was being written{kind}."
+
+
+def _no_answer(function: str, error: BaseException) -> str:
+    """An error of the request itself, before any answer: the HTTP client's
+    (no connection, a name that does not resolve, TLS, a connection that
+    ends) or a time limit. Its class and text go to the log; the text can
+    name the address the request went to, whole or in part. What the person
+    reads is one of three sentences of this file's with nothing of the
+    error in it, and so no host, port, path, id or Region."""
+    log.warning("%s: the request got no answer: %s: %s", function, error.__class__.__name__, error)
+    # A connection that was not made in time is one that was not made.
+    not_made = (aiohttp.ClientConnectorError, getattr(aiohttp, "ConnectionTimeoutError", ()))
+    if isinstance(error, not_made):
+        return "the gateway could not be reached."
+    if isinstance(error, asyncio.TimeoutError):
+        return "the gateway did not answer in time."
+    # Anything else of the client's: a connection that ends, an answer that
+    # is not HTTP, an answer that points elsewhere too many times.
+    return "the request to the gateway failed."
 
 
 class Pipe:
@@ -145,8 +165,10 @@ class Pipe:
                     out.append({"id": mid, "name": name})
             return out
         except Exception as e:
+            # The error's text names the address asked (bedrock-mantle's host,
+            # with the Region): it goes to the log, and the list shows its class.
             log.exception(f"gateway_anthropic: discovery failed: {e}")
-            return [{"id": "error", "name": f"Claude gateway discovery error: {e}"}]
+            return [{"id": "error", "name": f"Claude gateway discovery failed ({e.__class__.__name__})"}]
 
     # ------------------------------------------------------------------ #
     # auth — the user's own OAuth access token, refreshed by Open WebUI
@@ -405,7 +427,15 @@ class Pipe:
 
         session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=600, connect=15))
         try:
-            resp = await session.post(url, data=data, headers=headers)
+            no_answer = None
+            try:
+                resp = await session.post(url, data=data, headers=headers)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                no_answer = _no_answer("gateway_anthropic", e)
+            if no_answer:
+                # Raised here and not where the client's error was caught, so
+                # that the chat's error does not hold that error either.
+                raise Exception(f"Claude gateway error: {no_answer}")
             if resp.status != 200:
                 err = (await resp.text())[:400]
                 raise Exception(f"Claude gateway error {resp.status}: {err}")

@@ -350,7 +350,12 @@ contract—including what ENFORCE refuses and what OBSERVE forwards—is owned b
 
 The pipe reads Mantle directly with the Fargate task role for discovery. Check
 its task-role permissions, region, egress, and ECS logs. An empty result can be
-a valid regional catalog result.
+a valid regional catalog result. When discovery fails, the lane holds one entry
+named `Claude gateway discovery failed (…)` with the class of the error
+(`ConnectionError`, `HTTPError`); the error's text, which names the host asked
+and its Region, is in `/ecs/open-webui` in a line that starts
+`gateway_anthropic: discovery failed:` (from version 1.2.1 of the pipe; before
+it the entry's name held that text).
 
 ### Model lists but invocation fails
 

@@ -2422,9 +2422,10 @@ and loses per-user gateway attribution; the task role as deployed is refused
 that call until you add `bedrock-mantle:CreateInference` to it
 ([Identity and permissions](#identity-and-permissions)).
 
-### A Claude chat reads `Claude gateway error 200` or `The reply was cut off`
+### A Claude chat reads `Claude gateway error` or `The reply was cut off`
 
-Both are sentences of the Claude pipe itself (from its version 1.2.0), and
+These are sentences of the Claude pipe itself (the first two from its
+version 1.2.0, the three for a request that gets no answer from 1.2.1), and
 the rest is in the application's log group, `/ecs/open-webui`.
 
 - `Claude gateway error 200: the answer was not a reply of the Messages API.`
@@ -2442,6 +2443,24 @@ the rest is in the application's log group, `/ecs/open-webui`.
   event is in a log line that starts `gateway_anthropic: the reply was cut off
   by an error event`. Nothing after the event is read, and the reply has no
   token counts.
+- When the request gets no answer at all, the chat reads one of three
+  sentences and nothing of the HTTP client's own error, whose text names
+  the host and port and, for a connection that is not made in time, the
+  whole address the request went to:
+  - `Claude gateway error: the gateway could not be reached.` No connection
+    was made: nothing listens, the name does not resolve, TLS fails, or the
+    connection is not made within 15 seconds.
+  - `Claude gateway error: the gateway did not answer in time.` A connection
+    was made and no answer began within the pipe's limit of 600 seconds.
+    Before 1.2.1 this error had no text, for which Open WebUI shows its own
+    `Error submitting message` (read in its source at v0.14.0, not run).
+  - `Claude gateway error: the request to the gateway failed.` Anything else
+    of the client's, for example a connection the other side closes at once.
+
+  The error's class and text are in a log line that starts
+  `gateway_anthropic: the request got no answer:`. A stream that is cut after
+  it began, and a body that does not come whole, are the client's errors as
+  before; their texts name no address.
 
 A chat that is stopped or cancelled, before the gateway's first byte or
 inside a stream, leaves no session of the pipe open: the pipe closes its
