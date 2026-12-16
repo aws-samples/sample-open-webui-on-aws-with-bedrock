@@ -19,6 +19,7 @@ import { checkedHealthCheckGraceSeconds, checkedServiceStopped } from '../lib/se
 import { checkedAuthSettings } from '../lib/auth-settings';
 import { checkedAdminApiSettings } from '../lib/admin-api-settings';
 import { checkedAppClientIdentityProviders } from '../lib/app-client-settings';
+import { checkedCommandLineClient } from '../lib/command-line-client-settings';
 import { checkedServedCanaryLanes } from '../lib/served-canary-settings';
 import { checkedServedCheck } from '../lib/served-check-settings';
 import { NotifyAlarms, alarmTopicArn, checkedAlarmNotification } from '../lib/alarm-notification';
@@ -201,6 +202,14 @@ const appClientIdentityProviders = checkedAppClientIdentityProviders(
   getDataSetting('appClientIdentityProviders'),
 );
 
+// A second app client for a tool that signs a person in from a terminal
+// (lib/command-line-client-settings.ts): `commandLineClientPort`, this
+// deployment's own like the settings above. Not given, there is none.
+const commandLineClient = checkedCommandLineClient(
+  getDataSetting('commandLineClientPort'),
+  appClientIdentityProviders,
+);
+
 // Network Stack. `natGateways` (lib/network-settings.ts) is this deployment's
 // own, read like the data layer's settings.
 const networkSettings = checkedNetworkSettings({ natGateways: getDataSetting('natGateways') });
@@ -251,6 +260,7 @@ const authStack = new AuthStack(app, `${prefix}Auth`, {
   cognitoDomainPrefix,
   selfSignUp,
   appClientIdentityProviders,
+  commandLineClient,
   passwordMinLength: authSettings.passwordMinLength,
   mfa: authSettings.mfa,
   environmentPrefix: envConfig?.environment,

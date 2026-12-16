@@ -5,6 +5,7 @@ import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import { Construct } from 'constructs';
 import { AUTH_SETTING_DEFAULTS, AuthSettings } from './auth-settings';
+import { CommandLineClient } from './command-line-client-settings';
 
 export interface AuthStackProps extends cdk.StackProps {
   callbackUrls?: string[];
@@ -36,6 +37,12 @@ export interface AuthStackProps extends cdk.StackProps {
    * (lib/auth-settings.ts). Not given: optional.
    */
   mfa?: AuthSettings['mfa'];
+  /**
+   * A second app client, for a tool that signs a person in from a terminal,
+   * the setting `commandLineClientPort`
+   * (lib/command-line-client-settings.ts). Not given: no such client.
+   */
+  commandLineClient?: CommandLineClient;
   /** Environment name for resource name prefixing (e.g., "dev", "prod"). Undefined for backward compat. */
   environmentPrefix?: string;
 }
@@ -46,6 +53,8 @@ export class AuthStack extends cdk.Stack {
   public readonly userPoolDomain: cognito.UserPoolDomain;
   /** The app client's secret, in Secrets Manager; the task's OAUTH_CLIENT_SECRET reads it. */
   public readonly appClientSecret: secretsmanager.Secret;
+  /** The command-line client, where the setting `commandLineClientPort` asks for one. */
+  public readonly commandLineClient?: cognito.CfnUserPoolClient;
 
   constructor(scope: Construct, id: string, props?: AuthStackProps) {
     super(scope, id, props);
@@ -146,6 +155,63 @@ export class AuthStack extends cdk.Stack {
       description: 'Cognito app client secret of Open WebUI (set by CloudFormation)',
       secretStringValue: cdk.SecretValue.resourceAttribute(cfnClient.attrClientSecret),
     });
+
+    // The command-line client (lib/command-line-client-settings.ts), only
+    // where the setting asks for it. Every property that decides who gets a
+    // token through it is written out, so that none is left to a default of
+    // Cognito or of CDK (test/command-line-client.test.ts pins the list):
+    //
+    // - no secret, and the authorization code grant alone. The tool sends a
+    //   PKCE challenge; Cognito has no property that requires one.
+    // - one callback, on the loopback interface.
+    // - the scope `openid` alone: no `aws.cognito.signin.user.admin`, so its
+    //   access token reads and changes nothing of the person's account.
+    // - the providers of the application's client, never the pool's own
+    //   directory (the settings check refuses it).
+    // - no sign-in through the API: the one explicit flow is the refresh of
+    //   a token the client issued. No SRP, no password, no admin flow.
+    // - an access token of an hour, a refresh token of a day, and a refresh
+    //   token that can be revoked.
+    //
+    // It is the L1 resource, so that each property is the one written here
+    // and none is a default of the L2 construct. With it comes an ID token,
+    // also of an hour, which carries the person's attributes as the pool
+    // has them.
+    if (props?.commandLineClient) {
+      this.commandLineClient = new cognito.CfnUserPoolClient(this, 'CommandLineClient', {
+        userPoolId: this.userPool.userPoolId,
+        clientName: `${envPrefix}open-webui-cli`,
+        generateSecret: false,
+        allowedOAuthFlowsUserPoolClient: true,
+        allowedOAuthFlows: ['code'],
+        allowedOAuthScopes: ['openid'],
+        callbackUrLs: [props.commandLineClient.callbackUrl],
+        supportedIdentityProviders: props.commandLineClient.identityProviders,
+        explicitAuthFlows: ['ALLOW_REFRESH_TOKEN_AUTH'],
+        accessTokenValidity: 60,
+        idTokenValidity: 60,
+        refreshTokenValidity: 1,
+        tokenValidityUnits: { accessToken: 'minutes', idToken: 'minutes', refreshToken: 'days' },
+        enableTokenRevocation: true,
+        preventUserExistenceErrors: 'ENABLED',
+      });
+      // The pool's domain serves the newer Managed Login, which has pages
+      // (an error, a provider's refusal) for a client only once the client
+      // has a style. Cognito's own values: the same as the application's.
+      new cognito.CfnManagedLoginBranding(this, 'CommandLineClientManagedLoginBranding', {
+        userPoolId: this.userPool.userPoolId,
+        clientId: this.commandLineClient.ref,
+        useCognitoProvidedValues: true,
+      });
+      new cdk.CfnOutput(this, 'CommandLineClientId', {
+        value: this.commandLineClient.ref,
+        description: 'Cognito app client ID of the command-line client (no secret)',
+      });
+      new cdk.CfnOutput(this, 'CommandLineClientCallbackUrl', {
+        value: props.commandLineClient.callbackUrl,
+        description: 'The one callback URL of the command-line client',
+      });
+    }
 
     // Cognito Domain for Managed Login
     this.userPoolDomain = new cognito.UserPoolDomain(this, 'OpenWebUIDomain', {

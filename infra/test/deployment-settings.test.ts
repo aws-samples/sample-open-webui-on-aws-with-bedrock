@@ -366,7 +366,7 @@ describe('the guides', () => {
   const guide = read('docs', 'AWS_DEPLOYMENT_GUIDE.md');
   const infraReadme = read('infra', 'README.md');
 
-  test.each(['passwordMinLength', 'mfa', 'adminApiRateLimit', 'adminApiBurstLimit'])(
+  test.each(['passwordMinLength', 'mfa', 'adminApiRateLimit', 'adminApiBurstLimit', 'commandLineClientPort'])(
     'the deployment guide and the infra README name the setting %s',
     (name) => {
       expect(guide).toContain(`\`${name}\``);
