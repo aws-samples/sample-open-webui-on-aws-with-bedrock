@@ -2667,7 +2667,11 @@ aws cloudformation describe-stack-events \
   could not be updated due to a concurrent update operation", status code
   409). Nothing has to be changed: run the loop again. Measured in the same
   run: the stack read `DELETE_FAILED` at the first ask and was deleted at
-  the second, about a minute after it was asked.
+  the second, about a minute after it was asked. In a later run, of the
+  module's removal alone, all 16 permissions of the admin API were refused
+  at once; what took the stack out there, and what to do where the loop
+  stops on it a second time, is in
+  [De-wire the module](METERING.md#de-wire-the-module).
 - **A stack of your own reads from one of these.** Where a stack outside this
   list imports an export of the stack, CloudFormation cancels the deletion
   and the stack keeps the status it had, so nothing is listed above. The

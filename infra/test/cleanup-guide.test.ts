@@ -1088,8 +1088,24 @@ describe('the guide\'s Cleanup section', () => {
       expect(DEWIRE).toContain('The stack is deleted only when you type its name.');
       expect(DEWIRE.replace(/\s+/g, ' ')).toContain('does not delete the metering table');
       expect(DEWIRE).toContain('](AWS_DEPLOYMENT_GUIDE.md#cleanup)');
-      // Until the three steps have run on a deployment of the application, the section says so.
-      expect(DEWIRE.replace(/\n> ?/g, ' ').replace(/\s+/g, ' ')).toContain('The order is measured on scratch stacks only');
+      // The three steps have run on a deployment of the application: the section gives what was
+      // measured there, the deletion that failed first among it, and what was not measured.
+      const flat = DEWIRE.replace(/\s+/g, ' ');
+      expect(DEWIRE).not.toContain('scratch stacks');
+      expect(flat).toContain('**Measured.** The three steps were run once, in this order, on a deployment of the application');
+      expect(flat).toContain('144 resources were deleted and 16 were refused');
+      expect(flat).toContain('The function could not be updated due to a concurrent update operation');
+      expect(flat).toContain('whether a plain second ask goes through with 16 refused is not measured');
+      expect(flat).toContain('Run the block once more with `--retain-resources` and those logical IDs');
+      expect(flat).toContain('put before the `&&` that ends its `delete-stack` command');
+      expect(deleteBlock).toMatch(/aws cloudformation delete-stack \\\n.*--stack-name "\$stack" &&\n/);
+      expect(flat).toContain('is not measured by a chat');
+      expect(flat).toContain('at each of its 12 hourly runs');
+      expect(flat).toContain('Not read after the steps: the canaries\' three users, the filter `Usage Metering`');
+      // The Cleanup bullet on the same refusal points here.
+      expect(SECTION).toContain('[De-wire the module](METERING.md#de-wire-the-module)');
+      // The read it sends the deployer to is a block of the Cleanup section.
+      expect(blockWith('describe-stack-events')).toContain('DELETE_FAILED');
       // The warning this section had while no order removed the stack is gone.
       expect(DEWIRE).not.toContain('[!WARNING]');
       expect(DEWIRE).not.toContain('that deploy does not complete');
