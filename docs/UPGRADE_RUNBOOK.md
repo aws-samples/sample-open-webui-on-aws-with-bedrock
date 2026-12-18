@@ -271,12 +271,66 @@ that time. It ran 5 minutes 22 seconds past the service's event
 For a release that must not run beside the one before it, the path is two
 deploys with the snapshot between them: stop the service, wait until the old
 tasks have ended, take the snapshot, then run the upgrade. The application is
-down from the first deploy until the new task is healthy.
+down from the first deploy until the new task is healthy: 26 minutes 44
+seconds in the one run of it.
 
-> [!NOTE]
-> This path was read from the templates and from AWS's documentation, and its
-> parts were measured on the rolling upgrade above. It has not been run from
-> end to end. Run it in the isolated environment of section 4 first.
+> [!WARNING]
+> As written, this path does not keep the old image off the database when the
+> count comes back: in the one run of it, step 6 started a task of the old
+> image beside the new one ([below](#the-path-as-run)). Read the service's
+> tasks and the log after step 6 as that section does.
+
+#### The path as run
+
+The path was run once from end to end, on 2026-12-18 (UTC), on a deployment
+of the default environment with one task and metering detached, from
+v0.14.0 to v0.14.1 (five revisions). A pipeline ran the two deploys with the
+bare CDK key `serviceStopped=on` in place of `deploy.sh --stopped`: its runs
+`da396201` (the stop) and `36952549` (the upgrade).
+
+| | Time (UTC) | |
+|---|---|---|
+| Stop: CloudFormation updates the service | 08:15:15 | |
+| The task's target is deregistered | 08:15:28 | the application is down from here |
+| The task reads `STOPPED` | 08:21:40 | 6 min 22 s after ECS began to stop it (08:15:18) |
+| The point to restore to | 08:22:00 | no task running or stopping |
+| Upgrade: CloudFormation updates the service | 08:39:55 | the count had been 0 for 24 min 40 s |
+| A task of the **old** image is created | 08:40:06 | |
+| The task of the new image is created | 08:40:15 | |
+| The old task's seeder writes to the database | 08:41:26 | |
+| The new task's migration, five revisions | 08:41:31.9 to 08:41:32.3 | 0.4 s |
+| The old task's migration step fails | 08:41:37 | `Can't locate revision identified by '7d2f4b9c1e60'`; the task exits |
+| The new task is running | 08:41:41 | |
+| The new task's target reads healthy | 08:42:12 | down for **26 min 44 s** |
+| The deployment is complete | 08:47:42 | |
+
+- **Downtime: 26 min 44 s**, from the old target's deregistration to the
+  first read of a healthy target (read every 15 seconds or so). 18 min 15 s
+  of it lay between the old task's end and the upgrade's update: the second
+  change's review and the pipeline's stages before its deploy. The new task
+  was healthy 2 min 17 s after the upgrade's update.
+- **The database's way back was a point-in-time restore, not the snapshot of
+  step 4.** The role that ran the path may not create a cluster snapshot. In
+  its place the run wrote down a time after the last task had stopped
+  (08:22:00), read the cluster's `LatestRestorableTime` past that time
+  (08:23:10) and its backup retention (7 days, so restorable until
+  2026-12-25). A snapshot does not lapse with the retention; take it where
+  you can.
+- **The old image started again.** When the upgrade's update raised the count
+  from 0 to 1 with the new task definition, ECS created a task of the
+  previous task definition 9 seconds before the new one's. Both were
+  registered with the load balancer; the old one never read healthy. Its
+  seeder wrote to the database. Its migration step ran 5 seconds after the
+  new task had migrated, failed on the revision it did not know, and the
+  task exited ([section 7](#when-the-previous-image-cannot-start-on-the-migrated-database)).
+  Had it run 5 seconds earlier, the old application would have started on
+  the old schema while the new task migrated it. Why ECS started it was not
+  found in AWS's documentation; the likely cause is that the previous
+  deployment, still active at a count of 0, takes the new count until the
+  new deployment is healthy.
+- The deployment alarm read `OK` from the stop to the end and has no state
+  change in its history. The load balancer had no request in the window, so
+  `owui-open-webui-5xx` stayed `OK` too. No scaling activity ran.
 
 **1. Record the tasks that run now.** The cluster is `open-webui-cluster`
 (`dev-open-webui-cluster`, `prod-…` for a named environment), and the service
@@ -388,7 +442,18 @@ no longer has that desired status while its process still runs and writes.
 **4. Take the snapshot** with the commands of
 [section 3](#3-protect-the-database), and wait until it is `available`. No
 task of the service is connected to the database now, so the snapshot is the
-state the old release left.
+state the old release left. If you may not create a snapshot, write down the
+time now and check that it can be restored to, as
+[the run](#the-path-as-run) did:
+
+```bash
+aws rds describe-db-clusters --db-cluster-identifier YOUR_CLUSTER_ID \
+  --profile YOUR_PROFILE --region us-east-1 \
+  --query 'DBClusters[0].[LatestRestorableTime,BackupRetentionPeriod]'
+```
+
+Go on once `LatestRestorableTime` is later than the time you wrote down.
+That time can be restored to for the retention's days and no longer.
 
 **5. Check the deployment alarm.** `owui-open-webui-no-healthy-hosts`
 (`<environment>-open-webui-no-healthy-hosts`) must read `OK`:
@@ -413,6 +478,41 @@ and go on only once it is `OK`.
 `--stopped`. It puts the count and the scaling
 minimum back with the new image, in one CloudFormation update. Then validate
 as in section 6.
+
+That one update also started a task of the old image in
+[the run](#the-path-as-run). So write down the time just before you start
+this step, and after it read every task the service has, running or stopped:
+
+```bash
+aws ecs describe-tasks --cluster open-webui-cluster \
+  --tasks $(aws ecs list-tasks --cluster open-webui-cluster \
+      --service-name YOUR_SERVICE_NAME --desired-status RUNNING \
+      --profile YOUR_PROFILE --region us-east-1 \
+      --query 'taskArns' --output text) \
+    $(aws ecs list-tasks --cluster open-webui-cluster \
+      --desired-status STOPPED \
+      --profile YOUR_PROFILE --region us-east-1 \
+      --query 'taskArns' --output text) \
+  --profile YOUR_PROFILE --region us-east-1 \
+  --query 'tasks[].[createdAt,group,taskDefinitionArn,lastStatus,taskArn]' --output text
+```
+
+The second list has no `--service-name`: with it, the stopped tasks of the
+run were not returned. So it holds every stopped task of the cluster, and
+the service's are those whose group is `service:YOUR_SERVICE_NAME`. Look
+only at those whose `createdAt` is later than the time you wrote
+down. The tasks of step 1 are in the list too, for an hour or so after they
+stopped: they were created before it, their logs show the old release
+running as it should have, and they say nothing about this step. Of the
+tasks created after it, each should name the new task definition, the
+revision the upgrade registered. For one that names an earlier revision:
+
+- **Still running:** the old release is running on the database now. Stop
+  the service again (step 2) and decide on the restore.
+- **Stopped:** read its log. One that ended on `Can't locate revision` did
+  not start the application. One whose log shows the server starting ran
+  the old release on the database during the migration: treat the database
+  as suspect and decide on the restore.
 
 #### The grace period covers the migration
 
@@ -505,7 +605,10 @@ that a later release has migrated finds a revision it does not have
 code raises that error again (`run_migrations` in
 `backend/open_webui/config.py`), so the process exits: deploying the previous
 digest onto that database gives a service whose tasks start and exit, and the
-deploy fails. This was read in the source and not run. Read the same function
+deploy fails. It was seen once: a v0.14.0 task started on a database that
+v0.14.1 had migrated five seconds before logged that error and exited
+([the run](#the-path-as-run)). For v0.11.3 it was read in the source and not
+run. Read the same function
 in the release you would go back to: one that only logs the error starts and
 runs on the newer schema, which is the mixed state this path avoids. The
 order is:
