@@ -45,11 +45,23 @@ case "$*" in
       denied)  echo "An error occurred (AccessDeniedException) when calling the GetParameter operation" >&2; exit 254;;
       *)       echo "$STUB_BOOTSTRAP";;
     esac;;
+  # The image the Compute stack has: read only when its template has the service stopped.
+  *"cloudformation describe-stacks"*AppImageUri*)
+    [ "\${STUB_DEPLOYED_IMAGE:-}" = denied ] && { echo "An error occurred (AccessDenied) when calling the DescribeStacks operation" >&2; exit 254; }
+    echo "\${STUB_DEPLOYED_IMAGE:-None}";;
   *"cloudformation describe-stacks"*)
     case "\${STUB_COMPUTE:-missing}" in
       missing) echo "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id X does not exist" >&2; exit 254;;
       denied)  echo "An error occurred (AccessDenied) when calling the DescribeStacks operation" >&2; exit 254;;
       *)       echo "$STUB_COMPUTE";;
+    esac;;
+  # The DesiredCount of the service in the Compute stack's template, as --output text gives it.
+  *"cloudformation get-template"*)
+    # 'denied' is this read's own (STUB_SERVICE_COUNT): a denied describe-stacks is the address read's test.
+    [ "\${STUB_SERVICE_COUNT:-1}" = denied ] && { echo "An error occurred (AccessDenied) when calling the GetTemplate operation" >&2; exit 254; }
+    case "\${STUB_COMPUTE:-missing}" in
+      missing) echo "An error occurred (ValidationError) when calling the GetTemplate operation: Stack with id X does not exist" >&2; exit 254;;
+      *)       echo "\${STUB_SERVICE_COUNT:-1}";;
     esac;;
   # The Region's VPC Block Public Access: the mode and whether exclusions may be made, as --output text gives them.
   *"ec2 describe-vpc-block-public-access-options"*)
@@ -142,6 +154,10 @@ function outputs(prefix: string, host = HOST): string {
 
 function run(opts: {
   args?: string[]; env?: string; config?: Record<string, any>; compute?: string; stubOutputs?: string;
+  /** The DesiredCount of the service in the deployed Compute stack's template ('0': stopped by its stack), or 'denied'. */
+  serviceCount?: string;
+  /** The Compute stack's output AppImageUri, or 'denied'. */
+  deployedImage?: string;
   /** Exit status of the stand-in `cdk deploy`. */
   deployRc?: number;
   /** Replaces scripts/resolve-owui-image.py, which asks the network for a tag's digest. */
@@ -229,6 +245,8 @@ function run(opts: {
       ...(opts.extraEnv ?? {}),
       STUB_LOG: log,
       STUB_COMPUTE: opts.compute ?? 'missing',
+      STUB_SERVICE_COUNT: opts.serviceCount ?? '1',
+      STUB_DEPLOYED_IMAGE: opts.deployedImage ?? '',
       STUB_OUTPUTS: opts.stubOutputs ?? outputs('OpenWebUI-'),
       STUB_DEPLOY_RC: String(opts.deployRc ?? 0),
       STUB_PIP_RC: String(opts.pipRc ?? 0),
@@ -473,12 +491,87 @@ describe('deploy.sh ends at cdk deploy', () => {
     ['--image', { args: ['--stopped', '--image', OTHER_DIGEST] }],
     ['--image-latest', { args: ['--stopped', '--image-latest'], resolver: RESOLVER_STUB }],
     ['OPEN_WEBUI_IMAGE in .env', { args: ['--stopped'], env: `OPEN_WEBUI_IMAGE=${OTHER_DIGEST}\n` }],
-  ])('--stopped beside another image (%s) is refused, and the pin stays', (_what, opts) => {
-    const r = run({ ...opts, config: { appHost: HOST, openWebuiImage: DIGEST } });
-    expect(r.status).not.toBe(0);
-    expect(r.out).toContain('keeps the pinned image, and this run names another');
-    expect(deploys(r)).toEqual([]);
-    expect(r.config.openWebuiImage).toBe(DIGEST);
+  ])('--stopped beside another image (%s) is refused while the service runs, and the pin stays', (_what, opts) => {
+    for (const serviceCount of ['1', '2']) {
+      const r = run({ ...opts, config: { appHost: HOST, openWebuiImage: DIGEST }, compute: HOST, serviceCount });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('keeps the pinned image while the service runs, and this run names another');
+      expect(deploys(r)).toEqual([]);
+      expect(r.config.openWebuiImage).toBe(DIGEST);
+    }
+  });
+
+  // The order of a release that forbids mixed versions: the image changes while the service is
+  // stopped, in a run that keeps it stopped; the run that starts it changes no image.
+  test('once the service is stopped, --stopped registers the new image, and a run without --stopped may not change it', () => {
+    const base = { config: { appHost: HOST, openWebuiImage: DIGEST }, compute: HOST, serviceCount: '0', deployedImage: DIGEST };
+    const under = run({ ...base, args: ['--stopped', '--image', OTHER_DIGEST] });
+    expect(under.status).toBe(0);
+    expect(under.out).toContain('the new image is registered under a count of 0');
+    expect(deploys(under)[0]).toContain('-c serviceStopped=on');
+    expect(deploys(under)[0]).toContain(`-c openWebuiImage=${OTHER_DIGEST}`);
+    expect(under.config.openWebuiImage).toBe(OTHER_DIGEST);
+    expect(under.calls.filter((c) => c.includes('cloudformation get-template'))[0]).toContain('--stack-name OpenWebUI-Compute');
+    // A run that keeps the service stopped does not need the deployed image.
+    expect(under.calls.some((c) => c.includes('AppImageUri'))).toBe(false);
+    // The start: the stack has the new image, so the count is the only change.
+    const start = run({ dir: under.dir, serviceCount: '0', compute: HOST, deployedImage: OTHER_DIGEST });
+    expect(start.status).toBe(0);
+    expect(deploys(start).at(-1)).toContain('-c serviceStopped=off');
+    expect(deploys(start).at(-1)).toContain(`-c openWebuiImage=${OTHER_DIGEST}`);
+
+    // What the one run of the path did: the count and the image in one update.
+    const both = run({ ...base, args: ['--image', OTHER_DIGEST] });
+    expect(both.status).not.toBe(0);
+    expect(both.out).toContain('this run would start it and change its image at once');
+    expect(both.out).toContain('run this with --stopped first');
+    expect(both.out).toContain('To start the deployed image instead');
+    expect(deploys(both)).toEqual([]);
+    // The same when the pin moved in a deploy that failed and rolled back: the stack's image decides, not the pin.
+    const rolledBack = run({ config: { appHost: HOST, openWebuiImage: OTHER_DIGEST }, compute: HOST, serviceCount: '0', deployedImage: DIGEST });
+    expect(rolledBack.status).not.toBe(0);
+    expect(rolledBack.out).toContain(`deployed: ${DIGEST}`);
+    expect(rolledBack.out).toContain(`named:    ${OTHER_DIGEST}`);
+    expect(deploys(rolledBack)).toEqual([]);
+    // A stop taken back on the same image starts the service.
+    const back = run({ config: base.config, compute: HOST, serviceCount: '0', deployedImage: DIGEST });
+    expect(back.status).toBe(0);
+    expect(deploys(back)[0]).toContain('-c serviceStopped=off');
+  });
+
+  test('every run reads whether the Compute stack has the service stopped: a read that fails stops the run, no stack is nothing to stop', () => {
+    const config = { appHost: HOST, openWebuiImage: DIGEST };
+    const denied = run({ config, compute: HOST, serviceCount: 'denied' });
+    expect(denied.status).not.toBe(0);
+    expect(denied.out).toContain('Could not read OpenWebUI-Compute to see whether its service is stopped');
+    expect(deploys(denied)).toEqual([]);
+    const image = run({ config, compute: HOST, serviceCount: '0', deployedImage: 'denied' });
+    expect(image.status).not.toBe(0);
+    expect(image.out).toContain('A run must not start a stopped service and change its image at once');
+    expect(deploys(image)).toEqual([]);
+    const none = run({ config, compute: 'missing', args: ['--image', OTHER_DIGEST] });
+    expect(none.status).toBe(0);
+    expect(deploys(none)[0]).toContain(`-c openWebuiImage=${OTHER_DIGEST}`);
+    // An answer that is no count is not read as a running service.
+    for (const serviceCount of ['None', 'null']) {
+      const odd = run({ config, compute: HOST, serviceCount, args: ['--image', OTHER_DIGEST] });
+      expect(odd.status).not.toBe(0);
+      expect(odd.out).toContain('no ECS service with a DesiredCount that is a number');
+      expect(deploys(odd)).toEqual([]);
+      expect(odd.config.openWebuiImage).toBe(DIGEST);
+    }
+    // A plain run reads it too, and --network-only, which deploys no service, does not.
+    const plain = run({ config, compute: HOST });
+    expect(plain.status).toBe(0);
+    expect(plain.calls.filter((c) => c.includes('cloudformation get-template'))).toHaveLength(1);
+    const net = run({ config, compute: HOST, serviceCount: '0', args: ['--network-only', '--image', OTHER_DIGEST] });
+    expect(net.calls.some((c) => c.includes('cloudformation get-template'))).toBe(false);
+    expect(net.out).not.toContain('would start it and change its image at once');
+    // An upgrade of a running service goes on as before; --environment names the stack.
+    const dev = run({ args: ['--environment', 'dev', '--image', OTHER_DIGEST], config: { devAppHost: HOST, devOpenWebuiImage: DIGEST }, compute: HOST, stubOutputs: outputs('OpenWebUI-Dev-') });
+    expect(dev.status).toBe(0);
+    expect(dev.calls.filter((c) => c.includes('cloudformation get-template'))[0]).toContain('--stack-name OpenWebUI-Dev-Compute');
+    expect(dev.calls.some((c) => c.includes('AppImageUri'))).toBe(false);
   });
 
   test('--stopped with the pinned image named again is the stop', () => {

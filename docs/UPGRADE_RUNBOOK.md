@@ -268,17 +268,21 @@ schema for 8 minutes 18 seconds and logged a failed query once a second all
 that time. It ran 5 minutes 22 seconds past the service's event
 `has stopped 1 running tasks`.
 
-For a release that must not run beside the one before it, the path is two
-deploys with the snapshot between them: stop the service, wait until the old
-tasks have ended, take the snapshot, then run the upgrade. The application is
+For a release that must not run beside the one before it, the path is three
+deploys with the snapshot after the first: stop the service, wait until the
+old tasks have ended, take the snapshot; deploy the new image while the
+service is still stopped, and read that the service holds nothing of the old
+one; then start it in a deploy that changes nothing else. The application is
 down from the first deploy until the new task is healthy: 26 minutes 44
-seconds in the one run of it.
+seconds in the one run of the stop and an upgrade.
 
-> [!WARNING]
-> As written, this path does not keep the old image off the database when the
-> count comes back: in the one run of it, step 6 started a task of the old
-> image beside the new one ([below](#the-path-as-run)). Read the service's
-> tasks and the log after step 6 as that section does.
+> [!IMPORTANT]
+> The image never changes in the deploy that starts the service. In the one
+> run of this path the upgrade put the count back and changed the image in one
+> CloudFormation update, and ECS started a task of the old image before the
+> new one's ([below](#the-path-as-run)). Steps 6 to 8 are the order that came
+> of it. **They have not been run yet**: what was run and what was only read
+> is in [What was run, and what was only read](#what-was-run-and-what-was-only-read).
 
 #### The path as run
 
@@ -324,10 +328,16 @@ bare CDK key `serviceStopped=on` in place of `deploy.sh --stopped`: its runs
   new task had migrated, failed on the revision it did not know, and the
   task exited ([section 7](#when-the-previous-image-cannot-start-on-the-migrated-database)).
   Had it run 5 seconds earlier, the old application would have started on
-  the old schema while the new task migrated it. Why ECS started it was not
-  found in AWS's documentation; the likely cause is that the previous
-  deployment, still active at a count of 0, takes the new count until the
-  new deployment is healthy.
+  the old schema while the new task migrated it. The account's records show
+  this much: CloudFormation made one `UpdateService` call that carried the
+  count of 1 and the new task definition together; its answer listed two
+  deployments, the new one and the previous one still `ACTIVE`, both at 0;
+  ten seconds later the previous one had a task. The stop, which changed the
+  count alone, had made no deployment. Why ECS gave the previous deployment a
+  task is in neither AWS's documentation nor those records, so steps 6 to 8
+  do not rest on a cause: when the count rises, step 7 has read that the
+  service has no deployment of the old task definition, and the update that
+  raises it holds no task definition.
 - The deployment alarm read `OK` from the stop to the end and has no state
   change in its history. The load balancer had no request in the window, so
   `owui-open-webui-5xx` stayed `OK` too. No scaling activity ran.
@@ -355,7 +365,8 @@ The file holds one ARN for each running task. Keep it for step 3.
 
 - It names no image, so it deploys the pinned digest. With the flags and
   the `.env` of the last deploy, the stop is the only change. A run with
-  `--stopped` that names another image is refused.
+  `--stopped` that names another image is refused while the Compute stack
+  still has the service running.
 - `--stopped` (`SERVICE_STOPPED=on`; bare CDK: `-c serviceStopped=on`) sets
   the service's desired count to 0, and the scaling minimum to 0 where the
   service scales. CloudFormation changes the count first and the minimum
@@ -473,26 +484,100 @@ Only the circuit breaker would then end a failed upgrade. If it reads
 ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#compute-stack-fails-with-ecs-deployment-alarm-detected))
 and go on only once it is `OK`.
 
-**6. Run the upgrade.** The command at the top of
-[section 5](#5-deploy-the-target), with the target digest and without
-`--stopped`. It puts the count and the scaling
-minimum back with the new image, in one CloudFormation update. Then validate
-as in section 6.
+**6. Deploy the new image while the service is stopped.** The command at
+the top of [section 5](#5-deploy-the-target), with the target digest **and
+with `--stopped`**:
 
-That one update also started a task of the old image in
-[the run](#the-path-as-run). So write down the time just before you start
-this step, and after it read every task the service has, running or stopped:
+```bash
+./deploy.sh --stopped --image ghcr.io/open-webui/open-webui@sha256:TARGET_DIGEST \
+  --profile YOUR_PROFILE --region us-east-1
+```
+
+- Every run of `deploy.sh` reads the Compute stack's template. This one
+  goes on with another image because the template has the service's
+  `DesiredCount` at 0, the stop of step 2. It does not read the tasks: step 3
+  did.
+- The deploy registers the new task definition and points the service at it.
+  The count stays 0, so no task starts and nothing reads or writes the
+  database.
+- The same command without `--stopped` is refused at this point: it would
+  raise the count and change the image in one update. `deploy.sh` compares
+  the image it is to deploy with the stack's output `AppImageUri`, so this
+  holds after a step 6 that failed and rolled back as well.
+- Bare CDK: `-c serviceStopped=on` with the new `openWebuiImage`.
+
+**7. Read that the service holds nothing of the old image.** Once the deploy
+has returned:
+
+```bash
+aws ecs describe-services --cluster open-webui-cluster \
+  --services YOUR_SERVICE_NAME \
+  --profile YOUR_PROFILE --region us-east-1 \
+  --query 'services[0].{count: desiredCount, running: runningCount, pending: pendingCount, service: taskDefinition, deployments: deployments[].[status,taskDefinition,rolloutState]}'
+aws ecs list-tasks --cluster open-webui-cluster \
+  --service-name YOUR_SERVICE_NAME \
+  --profile YOUR_PROFILE --region us-east-1 \
+  --query 'taskArns' --output text
+```
+
+Go on only when all of this holds:
+
+- `count`, `running` and `pending` are 0, and the second command prints
+  nothing.
+- `deployments` has **one** entry, `PRIMARY`, and its rollout state is
+  `COMPLETED`.
+- Its task definition is the one `service` names, and that is the revision
+  step 6 registered: a higher number than the tasks of step 1 ran
+  (`aws ecs describe-tasks … --query 'tasks[].taskDefinitionArn'` on the file
+  of step 1 gives theirs for an hour or so; the Compute stack's resource of
+  type `AWS::ECS::TaskDefinition` is the new one).
+
+Two entries mean ECS still holds a deployment of the old task definition:
+wait and read again. If it does not go, do not start the service; the
+service is stopped and can stay so while you find out why.
+
+**8. Start the service, and change nothing else.** Write down the time, then
+the command of step 6 without `--stopped` and without an image:
+
+```bash
+./deploy.sh --profile YOUR_PROFILE --region us-east-1
+```
+
+- `deploy.sh` saved the target digest as the pin in step 6, so this run
+  names the image the stack has; it is refused if it names another. With
+  the same flags and the same `.env`, the count and the scaling minimum are
+  the only change, and the update holds no task definition. Bare CDK: the
+  same context as step 6 without `serviceStopped`.
+- The deploy ends when the task runs, not when it is healthy: CloudFormation
+  waits for the service to reach a steady state, the template's count of
+  tasks running
+  ([AWS: the service does not stabilize](https://repost.aws/knowledge-center/cloudformation-ecs-service-stabilize)).
+  Wait for the healthy target yourself, then validate as in section 6. A
+  deploy that does not end is [below](#when-the-upgrade-fails).
+
+Then read every task the service has started since the time you wrote down,
+running or stopped. First the two lists into a file, then the tasks:
+
+```bash
+{ aws ecs list-tasks --cluster open-webui-cluster \
+    --service-name YOUR_SERVICE_NAME --desired-status RUNNING \
+    --profile YOUR_PROFILE --region us-east-1 \
+    --query 'taskArns' --output text
+  aws ecs list-tasks --cluster open-webui-cluster \
+    --desired-status STOPPED \
+    --profile YOUR_PROFILE --region us-east-1 \
+    --query 'taskArns' --output text
+} | tr '\t' '\n' | grep . > owui-tasks-after.txt
+cat owui-tasks-after.txt
+```
+
+An empty file means ECS lists no task at all, running or stopped: the
+service has started none yet, so wait and run it again. `describe-tasks`
+fails when it is given no task, so run it only on a file that has a line:
 
 ```bash
 aws ecs describe-tasks --cluster open-webui-cluster \
-  --tasks $(aws ecs list-tasks --cluster open-webui-cluster \
-      --service-name YOUR_SERVICE_NAME --desired-status RUNNING \
-      --profile YOUR_PROFILE --region us-east-1 \
-      --query 'taskArns' --output text) \
-    $(aws ecs list-tasks --cluster open-webui-cluster \
-      --desired-status STOPPED \
-      --profile YOUR_PROFILE --region us-east-1 \
-      --query 'taskArns' --output text) \
+  --tasks $(cat owui-tasks-after.txt) \
   --profile YOUR_PROFILE --region us-east-1 \
   --query 'tasks[].[createdAt,group,taskDefinitionArn,lastStatus,taskArn]' --output text
 ```
@@ -504,8 +589,8 @@ only at those whose `createdAt` is later than the time you wrote
 down. The tasks of step 1 are in the list too, for an hour or so after they
 stopped: they were created before it, their logs show the old release
 running as it should have, and they say nothing about this step. Of the
-tasks created after it, each should name the new task definition, the
-revision the upgrade registered. For one that names an earlier revision:
+tasks created after it, each must name the new task definition, the
+revision step 6 registered. For one that names an earlier revision:
 
 - **Still running:** the old release is running on the database now. Stop
   the service again (step 2) and decide on the restore.
@@ -513,6 +598,28 @@ revision the upgrade registered. For one that names an earlier revision:
   not start the application. One whose log shows the server starting ran
   the old release on the database during the migration: treat the database
   as suspect and decide on the restore.
+
+#### What was run, and what was only read
+
+- **Run** (2026-12-18, [above](#the-path-as-run)): steps 1 to 5, and an
+  upgrade that put the count back and changed the image in one update, which
+  is what steps 6 to 8 replace. In that run the stop, a change of the count
+  alone, made no deployment.
+- **Not run yet:** steps 6 to 8. That a deploy of a new task definition at a
+  count of 0 ends as the service's one deployment is what step 7 reads, and
+  the path stops there if it does not. `deploy.sh`'s two refusals and its
+  reads of the stack are covered by tests with stand-ins for `aws` and
+  `cdk`; the template query itself was run once against a deployed Compute
+  stack. The
+  first run of the order is planned through the pipeline, with the bare CDK
+  key; this section is to be replaced by its record.
+- **Read in AWS's documentation, and inferred from it:** the circuit breaker
+  and the deployment alarm judge a service deployment. If raising the count
+  alone makes none, as lowering it did, the first task of the new image in
+  step 8 is under neither, and nothing ends a start whose task does not
+  stay up before CloudFormation's own wait of up to 3 hours for the service
+  to be steady, which is AWS's text too
+  ([below](#when-the-upgrade-fails)). Not seen.
 
 #### The grace period covers the migration
 
@@ -540,25 +647,54 @@ upgrade is validated; the next deploy puts the default back.
 
 #### When the upgrade fails
 
-A task that does not become healthy within the grace is stopped and replaced;
-after repeated failures the circuit breaker, or the alarm, fails the
-deployment and CloudFormation rolls the Compute stack back (a stack the
-deploy updated before Compute stays updated). The template it rolls back to
-is the stopped one: the old image with a desired count of 0. The service
-ends stopped, and nothing restarts against the migrated database in a loop.
-While the rollback is under way, ECS may start the old image once or more,
-until the rollback's count of 0 ends that. What such a task does is in
-[section 7](#when-the-previous-image-cannot-start-on-the-migrated-database);
-the snapshot of step 4 is from before any of it.
+**Step 6 fails.** No task starts in step 6, so there is little that can: a
+failed deploy rolls the Compute stack back to the stopped template of step 2,
+the old image with a desired count of 0. The service stays stopped. Read the
+error, and run step 6 again.
+
+**Step 8 does not end, or the new task does not become healthy.** A task
+that stops, or that is not healthy within the grace, is replaced by another
+task of the new image. Once step 7 has read one deployment, the service
+holds no other task definition for a task of the old image to start from
+(read, not run: steps 6 to 8 have not been run).
+
+While no task stays up, the deploy of step 8 does not end: CloudFormation
+waits for the service to reach a steady state for up to 3 hours, the stack
+is `UPDATE_IN_PROGRESS` all that time, and ECS goes on starting tasks of the
+new image against the database
+([AWS: the service does not stabilize](https://repost.aws/knowledge-center/cloudformation-ecs-service-stabilize);
+read there, not seen). As far as AWS's documentation says, the circuit
+breaker and the alarm do not end it sooner
+([above](#what-was-run-and-what-was-only-read)). No deploy can start while
+the stack is in that state, `./deploy.sh --stopped` among them. End it
+yourself, with the name of your Compute stack (`OpenWebUI-Compute` for the
+default environment):
+
+```bash
+aws cloudformation cancel-update-stack --stack-name OpenWebUI-Compute \
+  --profile YOUR_PROFILE --region us-east-1
+```
+
+CloudFormation then rolls the update back to the template of step 6, the new
+image with a desired count of 0, and so does its own timeout after the 3
+hours. Wait for `UPDATE_ROLLBACK_COMPLETE`, then for the tasks as in step 3.
+
+Where the deploy of step 8 did end and the tasks fail afterwards, stop the
+service with the command of step 2 (`./deploy.sh --stopped`, which keeps the
+pinned image, now the new one), and wait for the tasks as in step 3. The
+snapshot of step 4 is from before any of it.
 
 Read the stopped task's log (`/ecs/open-webui`; `/ecs/dev-open-webui`,
 `/ecs/prod-…` for a named environment) before the next step. The database
 may be migrated in full, in part or not at all.
 
-- **The migration ran out of time:** set a longer grace (above) and run the
-  upgrade again. `deploy.sh` saved the target digest as the pin before the
-  failed deploy, so the same command without an image deploys the target.
-- **Anything else:** [roll back](#7-roll-back) to the snapshot of step 4.
+- **The migration ran out of time:** set a longer grace (above) and start
+  the service again (step 8; the grace is a change of the service, not of the
+  task definition).
+- **Anything else:** [roll back](#7-roll-back) to the snapshot of step 4,
+  with the service stopped. The old image comes back in the same order:
+  `./deploy.sh --stopped --image` with the old digest, the read of step 7,
+  then the start of step 8.
 
 ## 6. Validate after deployment
 
@@ -621,8 +757,14 @@ order is:
    point in time before the new release's first task started. Connect the
    restored cluster as recorded in section 3. What people wrote after that
    point is lost.
-3. Deploy the previous digest (`--image`, or the `.env` line) without
-   `--stopped`, with the deployment's flags.
+3. Deploy the previous digest (`--image`, or the `.env` line) with
+   `--stopped` and the deployment's flags: its task definition is registered
+   while the count is 0. `deploy.sh` refuses a run that would start the
+   service and change its image at once.
+4. Read the service as in step 7 of that section: one deployment, at the
+   task definition of the previous digest, and no task.
+5. Start the service as in step 8: the same command without `--stopped`,
+   and nothing else changed.
 
 ## The inference target's hand-over
 

@@ -128,8 +128,11 @@ Options:
   --stopped            Deploy the service with no task running (this run only;
                         the next deploy without it starts the service again).
                         The first step of a release that forbids mixed
-                        versions: docs/UPGRADE_RUNBOOK.md. It keeps the pinned
-                        image: a run that names another one is refused.
+                        versions: docs/UPGRADE_RUNBOOK.md. While the service
+                        runs it keeps the pinned image; once the service is
+                        stopped, --stopped with the new image registers it
+                        with no task, and the next deploy without --stopped
+                        starts it and may not change the image.
   --no-gateway-group-check
                         Take the group check off the gateway (default: on, the
                         gateway refuses a token in none of the application's
@@ -1113,16 +1116,79 @@ if [[ ! "$OWUI_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]]; then
   err "A tag could not be resolved from this machine, or the registry is not ghcr.io: give the digest itself."
   exit 1
 fi
-if [[ "$SERVICE_STOPPED" == "on" && -n "$PINNED_IMAGE" && "$PINNED_IMAGE" != "$OWUI_IMAGE" ]]; then
-  # The stop is the step before the new image, and changes nothing else: an
-  # image that changed with it would be in the template a failed upgrade
-  # rolls back to, and the pin would move before the old tasks have ended.
-  err "--stopped (SERVICE_STOPPED=on) keeps the pinned image, and this run names another:"
+# Every run first reads whether the Compute stack has the service stopped.
+# The image never changes in the run that stops the service, nor in the run
+# that starts it (docs/UPGRADE_RUNBOOK.md, "A release that forbids mixed
+# versions"): one update that raised the count and changed the task definition
+# started a task of the old image first. The read is of the stack's template,
+# the DesiredCount the last deploy gave the service; whether its tasks have
+# ended is the runbook's read, not this one. SERVICE_STATE is "none" (no
+# Compute stack: nothing to stop), "stopped" (DesiredCount 0) or "running".
+SERVICE_STATE=none
+DEPLOYED_IMAGE=""
+if [[ "$NETWORK_ONLY" != "true" ]]; then
+  STATE_ERR="$(mktemp)"
+  state_stop() {
+    err "Could not read ${STACK_PREFIX}Compute to see whether its service is stopped:"
+    err "$(cat "$STATE_ERR")"
+    err "A run must not start a stopped service and change its image at once (docs/UPGRADE_RUNBOOK.md)."
+    err "The read is cloudformation:GetTemplate, and cloudformation:DescribeStacks once it is stopped, with this run's own credentials."
+    err "Fix the error and run again."
+    rm -f "$STATE_ERR"
+    exit 1
+  }
+  if LIVE_COUNT=$(aws_cmd cloudformation get-template --stack-name "${STACK_PREFIX}Compute" \
+      --query "TemplateBody.Resources.* | [?Type=='AWS::ECS::Service'].Properties.DesiredCount | [0]" \
+      --output text 2>"$STATE_ERR"); then
+    if [[ "$LIVE_COUNT" == "0" ]]; then
+      SERVICE_STATE=stopped
+    elif [[ "$LIVE_COUNT" =~ ^[0-9]+$ ]]; then
+      SERVICE_STATE=running
+    else
+      # Every release of this sample gives the service a count. An answer
+      # that is no number says nothing about it, and is not read as running.
+      echo "its template has no ECS service with a DesiredCount that is a number (read: ${LIVE_COUNT:-nothing})" >"$STATE_ERR"
+      state_stop
+    fi
+  elif ! grep -q "does not exist" "$STATE_ERR"; then
+    state_stop
+  fi
+  if [[ "$SERVICE_STATE" == "stopped" && "$SERVICE_STOPPED" != "on" ]]; then
+    # The image the stack has, not the pin: the pin is saved before a deploy
+    # and stays when that deploy fails and rolls back.
+    DEPLOYED_IMAGE=$(aws_cmd cloudformation describe-stacks --stack-name "${STACK_PREFIX}Compute" \
+      --query "Stacks[0].Outputs[?OutputKey=='AppImageUri'].OutputValue | [0]" \
+      --output text 2>"$STATE_ERR") || state_stop
+  fi
+  rm -f "$STATE_ERR"
+fi
+if [[ "$SERVICE_STOPPED" == "on" && "$SERVICE_STATE" == "running" && -n "$PINNED_IMAGE" && "$PINNED_IMAGE" != "$OWUI_IMAGE" ]]; then
+  # The stop changes nothing else: an image that changed with it would be in
+  # the template a failed upgrade rolls back to, and the pin would move before
+  # the old tasks have ended.
+  err "--stopped (SERVICE_STOPPED=on) keeps the pinned image while the service runs, and this run names another:"
   err "  pinned: $PINNED_IMAGE"
   err "  named:  $OWUI_IMAGE"
-  err "Run the stop without --image, --image-latest and the OPEN_WEBUI_IMAGE line in $ENV_FILE;"
-  err "then run the upgrade with the image and without --stopped (docs/UPGRADE_RUNBOOK.md)."
+  err "Run the stop without --image, --image-latest and the OPEN_WEBUI_IMAGE line in $ENV_FILE."
+  err "Once that run has ended and no task is left, --stopped with the new image registers it"
+  err "while nothing runs (docs/UPGRADE_RUNBOOK.md)."
   exit 1
+fi
+if [[ "$SERVICE_STOPPED" != "on" && "$SERVICE_STATE" == "stopped" && "$DEPLOYED_IMAGE" != "$OWUI_IMAGE" ]]; then
+  # Without --stopped this run raises the count, and it would change the task
+  # definition in the same update.
+  err "${STACK_PREFIX}Compute has the service stopped (DesiredCount 0), and this run would start it and change its image at once:"
+  [[ "$DEPLOYED_IMAGE" == "None" ]] && DEPLOYED_IMAGE="(the stack has no AppImageUri output)"
+  err "  deployed: $DEPLOYED_IMAGE"
+  err "  named:    $OWUI_IMAGE"
+  err "To deploy the named image: run this with --stopped first, so that it is registered while nothing runs,"
+  err "read the service as docs/UPGRADE_RUNBOOK.md says, then run again without --stopped and with nothing else changed."
+  err "To start the deployed image instead: run without --stopped and name it (--image with the deployed line's digest)."
+  exit 1
+fi
+if [[ "$SERVICE_STOPPED" == "on" && "$SERVICE_STATE" == "stopped" && -n "$PINNED_IMAGE" && "$PINNED_IMAGE" != "$OWUI_IMAGE" ]]; then
+  info "${STACK_PREFIX}Compute has the service stopped (DesiredCount 0): the new image is registered under a count of 0."
+  warn "Every task of the old image must have ended before this run: docs/UPGRADE_RUNBOOK.md."
 fi
 if [[ -n "$PINNED_IMAGE" && "$PINNED_IMAGE" != "$OWUI_IMAGE" ]]; then
   warn "Image changes: $PINNED_IMAGE → $OWUI_IMAGE (read docs/UPGRADE_RUNBOOK.md before an upgrade)"
@@ -1298,7 +1364,8 @@ fi
 if [[ "$SERVICE_STOPPED" == "on" ]]; then
   warn "The service is deployed stopped (desired count 0): the address below answers with an error."
   warn "Read its count and wait for its tasks to end before going on: docs/UPGRADE_RUNBOOK.md,"
-  warn "'A release that forbids mixed versions', step 3. The next deploy without --stopped starts it again."
+  warn "'A release that forbids mixed versions'. The next deploy without --stopped starts it again:"
+  warn "change nothing else in that run."
 fi
 
 echo -e "  ${GREEN}Application URL:${NC}    ${BOLD}$APP_URL${NC}"

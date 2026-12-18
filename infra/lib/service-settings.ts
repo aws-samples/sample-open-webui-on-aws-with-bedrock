@@ -35,7 +35,9 @@ const GATE_MINUTES_PAST_GRACE = 5;
  * reads the count after the deploy for that reason
  * (docs/UPGRADE_RUNBOOK.md). It is a statement about one run (`-c serviceStopped=on`;
  * deploy.sh `--stopped`): the next deploy that does not say it starts the
- * service again. bin/app.ts refuses it from deploy.config.json for that
+ * service again. That deploy changes no image: a new image is deployed while
+ * the service is stopped, in a run that says `on` again (the runbook's
+ * order; deploy.sh refuses the other one). bin/app.ts refuses it from deploy.config.json for that
  * reason, and under an environment's name (`devServiceStopped`): the one key
  * is the stop in every environment. A value such as `true` is refused and
  * not read as off.
