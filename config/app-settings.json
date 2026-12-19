@@ -12,7 +12,8 @@
     "ENABLE_IMAGE_GENERATION",
     "IMAGE_GENERATION_ENGINE",
     "DEFAULT_MODELS",
-    "HF_HUB_OFFLINE"
+    "HF_HUB_OFFLINE",
+    "CORS_ALLOW_ORIGIN"
   ],
   "operatorDefaults": {
     "DEFAULT_USER_ROLE": "pending"

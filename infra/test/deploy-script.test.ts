@@ -1938,6 +1938,13 @@ describe('scripts/deploy-settings.py: which .env lines the task carries', () => 
     expect(r.stderr).toBe('');
   });
 
+  test('the browser origin list passes as written, its `;` kept', () => {
+    const r = settings('CORS_ALLOW_ORIGIN=https://chat.example.com;https://chat.example.org\n');
+    expect(r.status).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual({ CORS_ALLOW_ORIGIN: 'https://chat.example.com;https://chat.example.org' });
+    expect(r.stderr).toBe('');
+  });
+
   test('a name the stacks derive, or one nobody knows, is said and not passed; neither stops', () => {
     const r = settings('WEBUI_URL=https://other.example.com\nSOME_OTHER_NAME=1\nWEBUI_NAME=A\n');
     expect(r.status).toBe(0);

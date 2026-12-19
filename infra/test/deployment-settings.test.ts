@@ -362,6 +362,15 @@ describe('the web search settings', () => {
   }, TIMEOUT);
 });
 
+describe('the browser origin setting (CORS_ALLOW_ORIGIN)', () => {
+  test('appEnv gives it to the task as written', () => {
+    const value = 'https://chat.example.com;https://chat.example.org';
+    const compute = synthesized([...OFFLINE_ARGS, '-c', 'metering=off', '-c', `appEnv=${JSON.stringify({ CORS_ALLOW_ORIGIN: value })}`])
+      .templates['OpenWebUI-Compute'];
+    expect(appEnvironment(compute).CORS_ALLOW_ORIGIN).toBe(value);
+  }, TIMEOUT);
+});
+
 describe('the guides', () => {
   const guide = read('docs', 'AWS_DEPLOYMENT_GUIDE.md');
   const infraReadme = read('infra', 'README.md');
@@ -378,6 +387,11 @@ describe('the guides', () => {
     expect(guide).toContain('`ENABLE_WEB_SEARCH=true`');
     expect(guide).toContain('`WEB_SEARCH_ENGINE=<engine>`');
     expect(read('docs', 'METERING.md')).toContain('/aws/vendedlogs/apigateway/open-webui-metering-admin');
+  });
+
+  test('the deployment guide names the browser origin setting and where its value is read', () => {
+    expect(guide).toContain('`CORS_ALLOW_ORIGIN=https://<your application\'s address>`');
+    expect(guide).toContain('Compute\nstack\'s `AppUrl` output');
   });
 
   test('the metering guide names the groups of the file', () => {
