@@ -226,8 +226,8 @@ function handler(event) {
       },
     });
     // No sign-in through the API: the one explicit flow is the refresh of a
-    // token the client issued. No SRP, no password, no admin flow. Written
-    // on the L1 resource, so
+    // token the client issued. No SRP, no password, no admin flow, as on the
+    // command-line client (auth-stack.ts). Written on the L1 resource, so
     // that the property is the one named here and not a default of the L2
     // construct; test/sign-in-surface.test.ts holds every client without a
     // secret to its named flows.

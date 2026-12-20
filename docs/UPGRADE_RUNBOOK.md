@@ -979,8 +979,16 @@ the first two twice more, one and three minutes later). The next run after the M
 
 ## The metering console's client names its flow on an existing deployment
 
-This section is for a deployment with `metering=on`. Others have no such
+This section is for a deployment that has the Metering stack: one with
+`metering=on`, and one between steps 1 and 2 of
+[De-wire the module](METERING.md#de-wire-the-module), deployed with
+`metering=detach` and with the stack not yet deleted. Others have no such
 client and nothing changes for them.
+
+A deploy with `metering=detach` does not touch the Metering stack, so there
+the client stays as its last deploy with `metering=on` made it, whatever
+the release. Go on to step 2: deleting the stack deletes the client. The
+rest of this section is for `metering=on`.
 
 From the release that has this section, the console's app client
 (`metering-console`, in the Metering stack) names its flows: one,
