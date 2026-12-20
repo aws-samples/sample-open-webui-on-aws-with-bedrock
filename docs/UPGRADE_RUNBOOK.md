@@ -274,14 +274,16 @@ old tasks have ended, take the snapshot; deploy the new image while the
 service is still stopped, and read that the service holds nothing of the old
 one; then start it in a deploy that changes nothing else. The application is
 down from the first deploy until the new task is healthy: 26 minutes 44
-seconds in the one run of the stop and an upgrade.
+seconds in the one run of the stop and an upgrade, and at most 33 minutes 34
+seconds in the one run of the whole order.
 
 > [!IMPORTANT]
 > The image never changes in the deploy that starts the service. In the one
 > run of this path the upgrade put the count back and changed the image in one
 > CloudFormation update, and ECS started a task of the old image before the
 > new one's ([below](#the-path-as-run)). Steps 6 to 8 are the order that came
-> of it. **They have not been run yet**: what was run and what was only read
+> of it. They were run once, through a pipeline, and no task of the old image
+> started ([below](#the-order-as-run)); what was run and what was only read
 > is in [What was run, and what was only read](#what-was-run-and-what-was-only-read).
 
 #### The path as run
@@ -341,6 +343,43 @@ bare CDK key `serviceStopped=on` in place of `deploy.sh --stopped`: its runs
 - The deployment alarm read `OK` from the stop to the end and has no state
   change in its history. The load balancer had no request in the window, so
   `owui-open-webui-5xx` stayed `OK` too. No scaling activity ran.
+
+#### The order as run
+
+Steps 1 to 8 were run once from end to end, on 2026-12-20 (UTC), on the same
+deployment, from v0.14.1 to v0.14.3 (one revision). A pipeline ran the
+deploys with the bare CDK key: its run `f2726708` made the stop, and its run
+`dee23d78` made steps 6 to 8 one after the other, with the read of step 7
+between its two CloudFormation updates.
+
+| | Time (UTC) | |
+|---|---|---|
+| Stop: CloudFormation updates the service | 08:14:58 | |
+| The task's target is deregistered | 08:15:13 | the application is down from here |
+| The task reads `STOPPED` | 08:21:05 | 6 min 2 s after ECS began to stop it (08:15:03) |
+| The point to restore to | 08:22:00 | no task running or stopping |
+| Step 6: the update with the new image, count 0 | 08:40:06 to 08:46:17 | the service resource took 5 min 55 s of it |
+| Step 7: the read | 08:46:20 | one deployment, at the new task definition; count 0; no task |
+| Step 8: the update that raises the count | 08:46:31 to 08:49:27 | it holds no task definition |
+| The task of the new image is created | 08:46:43 | the only task since the count rose |
+| The new task's migration, one revision | 08:48:09 | |
+| The new task's server process starts | 08:48:13 | |
+| The service reads steady | 08:48:47 | down for at most **33 min 34 s** |
+
+- **Downtime: at most 33 min 34 s**, from the old target's deregistration to
+  the service's steady state; the target's first healthy read was not timed.
+  19 min 1 s of it lay between the old task's end and step 6's update: the
+  second change's review and the pipeline's stages before its deploy.
+  Step 6 took 6 min 11 s with nothing running, and step 8 took 2 min 56 s.
+- **No task of the old image started.** The service's events name one task
+  after the count rose, of the task definition step 6 registered. Raising
+  the count made no deployment: the service's one deployment after step 8
+  is the one step 6 made.
+- **The way back** was again a point-in-time restore: the time written down
+  was 08:22:00, `LatestRestorableTime` read 08:23:12, and the retention is
+  7 days, so restorable until 2026-12-27.
+- The deployment alarm read `OK` before step 6 and after step 8 and has no
+  state change in its history.
 
 **1. Record the tasks that run now.** The cluster is `open-webui-cluster`
 (`dev-open-webui-cluster`, `prod-…` for a named environment), and the service
@@ -605,21 +644,22 @@ revision step 6 registered. For one that names an earlier revision:
   upgrade that put the count back and changed the image in one update, which
   is what steps 6 to 8 replace. In that run the stop, a change of the count
   alone, made no deployment.
-- **Not run yet:** steps 6 to 8. That a deploy of a new task definition at a
-  count of 0 ends as the service's one deployment is what step 7 reads, and
-  the path stops there if it does not. `deploy.sh`'s two refusals and its
+- **Run** (2026-12-20, [above](#the-order-as-run)): steps 1 to 8, through a
+  pipeline with the bare CDK key. A deploy of a new task definition at a
+  count of 0 ended as the service's one deployment, which is what step 7
+  reads, and raising the count alone made no deployment, as lowering it had
+  made none.
+- **Not run yet:** `deploy.sh --stopped` itself. Its two refusals and its
   reads of the stack are covered by tests with stand-ins for `aws` and
   `cdk`; the template query itself was run once against a deployed Compute
-  stack. The
-  first run of the order is planned through the pipeline, with the bare CDK
-  key; this section is to be replaced by its record.
+  stack.
 - **Read in AWS's documentation, and inferred from it:** the circuit breaker
-  and the deployment alarm judge a service deployment. If raising the count
-  alone makes none, as lowering it did, the first task of the new image in
-  step 8 is under neither, and nothing ends a start whose task does not
-  stay up before CloudFormation's own wait of up to 3 hours for the service
-  to be steady, which is AWS's text too
-  ([below](#when-the-upgrade-fails)). Not seen.
+  and the deployment alarm judge a service deployment. Raising the count
+  alone makes none, so the first task of the new image in step 8 is under
+  neither, and nothing ends a start whose task does not stay up before
+  CloudFormation's own wait of up to 3 hours for the service to be steady,
+  which is AWS's text too ([below](#when-the-upgrade-fails)). A start whose
+  task does not stay up has not been seen.
 
 #### The grace period covers the migration
 
@@ -656,7 +696,7 @@ error, and run step 6 again.
 that stops, or that is not healthy within the grace, is replaced by another
 task of the new image. Once step 7 has read one deployment, the service
 holds no other task definition for a task of the old image to start from
-(read, not run: steps 6 to 8 have not been run).
+(read, not run: in the one run of steps 6 to 8 the first task stayed up).
 
 While no task stays up, the deploy of step 8 does not end: CloudFormation
 waits for the service to reach a steady state for up to 3 hours, the stack
