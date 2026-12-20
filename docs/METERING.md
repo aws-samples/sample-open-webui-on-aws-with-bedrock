@@ -980,6 +980,13 @@ public Cognito app client uses authorization code + PKCE. API Gateway validates
 JWT audiences; the Lambda separately checks Cognito group claims for admin
 routes.
 
+The console's client, `metering-console`, has no secret and signs a person in
+through Managed Login alone. It names one flow, `ALLOW_REFRESH_TOKEN_AUTH`,
+the refresh of a token it issued: no SRP, no password and no admin flow, so
+the Cognito API signs nobody in through it. Its scopes are `openid`, `email`
+and `profile`. An existing deployment gets the flow at its next deploy
+([upgrade runbook](UPGRADE_RUNBOOK.md#the-metering-consoles-client-names-its-flow-on-an-existing-deployment)).
+
 - **Any authenticated pool user:** module config, own current usage, own ledger.
 - **Members of `admin`, `admins`, or `webui-admins`:** users/groups, policies,
   audit, estimates, metrics, alarms, subscriptions, pricing/coverage, counter

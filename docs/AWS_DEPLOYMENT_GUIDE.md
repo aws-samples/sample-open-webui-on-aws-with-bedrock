@@ -1420,6 +1420,10 @@ architecture rather than describing the default as compliant.
   action on the pool and not on a group: those three roles could put any user
   of the pool in any of its groups, `admin` included, as they can already set
   any user's password.
+- With metering, the console's app client, which the gateway does not trust,
+  has no secret and names one flow, the refresh of a token it issued: a
+  person signs in through it by Managed Login (authorization code with PKCE)
+  and no other way ([Console and API](METERING.md#console-and-api)).
 
 ### Data protection and retention
 

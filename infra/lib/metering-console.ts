@@ -215,11 +215,9 @@ function handler(event) {
       accessTokenValidity: cdk.Duration.minutes(60),
       idTokenValidity: cdk.Duration.minutes(60),
       refreshTokenValidity: cdk.Duration.hours(8),
-      // Hosted-UI (Managed Login) authorization-code + PKCE ONLY. No direct
-      // auth flows (USER_SRP/USER_PASSWORD) — this public client never
-      // authenticates outside the hosted redirect, so leaving them off keeps
-      // its attack surface to the redirect flow (review L3). The headless
-      // canary uses its own separate client (admin flow, gateway-stack.ts).
+      // Managed Login, authorization code + PKCE: the console signs in
+      // nowhere else. The headless canary uses its own separate client
+      // (admin flow, gateway-stack.ts).
       oAuth: {
         flows: { authorizationCodeGrant: true },
         scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL, cognito.OAuthScope.PROFILE],
@@ -227,6 +225,13 @@ function handler(event) {
         logoutUrls: [`${this.consoleUrl}/`],
       },
     });
+    // No sign-in through the API: the one explicit flow is the refresh of a
+    // token the client issued. No SRP, no password, no admin flow. Written
+    // on the L1 resource, so
+    // that the property is the one named here and not a default of the L2
+    // construct; test/sign-in-surface.test.ts holds every client without a
+    // secret to its named flows.
+    (this.client.node.defaultChild as cognito.CfnUserPoolClient).explicitAuthFlows = ['ALLOW_REFRESH_TOKEN_AUTH'];
 
     // The pool's domain runs Managed Login (newer version): every app client
     // needs a branding style assigned or its hosted pages return "login pages
