@@ -17,6 +17,7 @@ import * as acm from 'aws-cdk-lib/aws-certificatemanager';
 import * as path from 'path';
 import { Construct } from 'constructs';
 import { Asset } from 'aws-cdk-lib/aws-s3-assets';
+import { APP_CLIENT_SECRET_SERIAL_DEFAULT } from './app-client-secret-settings';
 import { IMAGE_BY_DIGEST, checkedAppEnv, operatorDefaultsFor } from './app-settings';
 import { appEdge } from './app-edge';
 import { REDIS_APPLICATION_USER } from './data-settings';
@@ -70,10 +71,22 @@ export interface ComputeStackProps extends cdk.StackProps {
   userPoolClient: cognito.UserPoolClient;
   userPoolDomainName: string;
   /**
-   * The app client's secret, held by the Auth stack and set there by
-   * CloudFormation. The task definition's OAUTH_CLIENT_SECRET reads it.
+   * The app client's secret, held by the Auth stack and set there by that
+   * stack's function. The task definition's OAUTH_CLIENT_SECRET reads it.
    */
   appClientSecret: secretsmanager.ISecret;
+  /**
+   * The ARN of the Auth stack's function that sets the app client's secret
+   * (auth/app-client-secret). This stack has it delete the client's earlier
+   * secret once the service is steady.
+   */
+  appClientSecretFunctionArn: string;
+  /**
+   * Which value of the app client's secret this deployment is on, the
+   * setting `appClientSecretSerial` (lib/app-client-secret-settings.ts): the
+   * number the Auth stack is given. Not given: 1.
+   */
+  appClientSecretSerial?: number;
   /** Custom domain name (e.g., "oui.example.com"). If omitted, uses CloudFront default domain. */
   domainName?: string;
   /** ARN of an ACM certificate in us-east-1 for the custom domain. Required if domainName is set. */
@@ -211,6 +224,7 @@ export class ComputeStack extends cdk.Stack {
     // The app client's secret is not here: OAUTH_CLIENT_SECRET comes from the
     // Auth stack's secret (props.appClientSecret), and this stack holds no
     // copy of it (test/client-secret.test.ts).
+    const appClientSecretSerial = String(props.appClientSecretSerial ?? APP_CLIENT_SECRET_SERIAL_DEFAULT);
 
     // =====================
     // ECS Cluster
@@ -347,6 +361,12 @@ export class ComputeStack extends cdk.Stack {
       image: containerImage,
       logging: ecs.LogDrivers.awsLogs({ streamPrefix: 'open-webui', logGroup }),
       portMappings: [{ containerPort: 8080, protocol: ecs.Protocol.TCP }],
+      // A task reads OAUTH_CLIENT_SECRET when it starts. The Auth stack
+      // writes a new value under the same ARN, which alone changes nothing
+      // here; the serial does, so that a deployment with a new value is a
+      // new task definition and the service replaces its tasks. The label is
+      // a number, not the value, and the application does not read it.
+      dockerLabels: { 'open-webui.app-client-secret-serial': appClientSecretSerial },
       // The official image's start.sh ships unpatched, so DATABASE_URL is
       // composed here from the component vars + the Secrets-Manager-injected
       // password rather than baked into the image. The generated password is
@@ -554,6 +574,30 @@ export class ComputeStack extends cdk.Stack {
     // its secrets or pull the GuardDuty agent. The dependency is on the
     // service's construct, so its scaling target and policies carry it too.
     this.fargateService.node.addDependency(executionRole);
+
+    // The app client's earlier secret goes once no task uses it. The Auth
+    // stack's function adds a second secret to the client and leaves the
+    // first, so that the tasks running then keep signing people in. This
+    // resource comes after the service: CloudFormation reaches it when the
+    // service is steady on the task definition above, whose tasks started
+    // with the new value, and the function then deletes every secret of the
+    // client but the one the Secrets Manager secret holds. It runs when the
+    // resource is created and when the serial changes, and at no other
+    // deployment. Its properties name the client and the secret, never a
+    // value, and it has no attribute.
+    const earlierSecretRetired = new cdk.CustomResource(this, 'AppClientEarlierSecretRetired', {
+      resourceType: 'Custom::AppClientEarlierSecretRetired',
+      serviceToken: props.appClientSecretFunctionArn,
+      serviceTimeout: cdk.Duration.minutes(10),
+      properties: {
+        Action: 'retire',
+        Serial: appClientSecretSerial,
+        UserPoolId: props.userPool.userPoolId,
+        ClientId: props.userPoolClient.userPoolClientId,
+        SecretArn: props.appClientSecret.secretArn,
+      },
+    });
+    earlierSecretRetired.node.addDependency(this.fargateService);
 
     const targetGroup = new elbv2.ApplicationTargetGroup(this, 'TargetGroup', {
       vpc,

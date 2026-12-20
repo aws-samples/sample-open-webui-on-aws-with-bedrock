@@ -2,8 +2,13 @@
 // SPDX-License-Identifier: MIT-0
 import * as cdk from 'aws-cdk-lib';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
+import * as iam from 'aws-cdk-lib/aws-iam';
+import * as lambda from 'aws-cdk-lib/aws-lambda';
+import * as logs from 'aws-cdk-lib/aws-logs';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import { Construct } from 'constructs';
+import * as path from 'path';
+import { APP_CLIENT_SECRET_SERIAL_DEFAULT } from './app-client-secret-settings';
 import { AUTH_SETTING_DEFAULTS, AuthSettings } from './auth-settings';
 import { CommandLineClient } from './command-line-client-settings';
 
@@ -43,6 +48,13 @@ export interface AuthStackProps extends cdk.StackProps {
    * (lib/command-line-client-settings.ts). Not given: no such client.
    */
   commandLineClient?: CommandLineClient;
+  /**
+   * Which value of the app client's secret this deployment is on, the
+   * setting `appClientSecretSerial` (lib/app-client-secret-settings.ts). A
+   * deployment with another number than the last makes a new value. Not
+   * given: 1.
+   */
+  appClientSecretSerial?: number;
   /** Environment name for resource name prefixing (e.g., "dev", "prod"). Undefined for backward compat. */
   environmentPrefix?: string;
 }
@@ -53,6 +65,12 @@ export class AuthStack extends cdk.Stack {
   public readonly userPoolDomain: cognito.UserPoolDomain;
   /** The app client's secret, in Secrets Manager; the task's OAUTH_CLIENT_SECRET reads it. */
   public readonly appClientSecret: secretsmanager.Secret;
+  /**
+   * The function that sets the app client's secret (auth/app-client-secret).
+   * The Compute stack calls it once its service is steady, to delete the
+   * client's earlier secret.
+   */
+  public readonly appClientSecretFunction: lambda.Function;
   /** The command-line client, where the setting `commandLineClientPort` asks for one. */
   public readonly commandLineClient?: cognito.CfnUserPoolClient;
 
@@ -135,25 +153,106 @@ export class AuthStack extends cdk.Stack {
       ),
     });
 
-    // The app client's secret, written to Secrets Manager by CloudFormation
-    // itself, so that no step after `cdk deploy` has to copy it.
+    // The app client's secret, in Secrets Manager, with no step after
+    // `cdk deploy` and no value in a template.
     //
-    // - The value is the client resource's own return value (Fn::GetAtt
-    //   ClientSecret on the L1 resource). `userPoolClient.userPoolClientSecret`
-    //   is not used: it is a custom resource (a Lambda function, an IAM
-    //   statement and a DescribeUserPoolClient response that holds the secret).
-    // - It lives in this stack because the attribute must not cross stacks:
-    //   a cross-stack reference would publish the value as a stack export.
-    //   Only the secret's ARN is exported.
-    // - Its name, description and value source are fixed once created. An
-    //   update of this resource makes CloudFormation read the secret's value
-    //   back, which a deployment role that may not read secret values refuses,
-    //   and the stack update rolls back (test/client-secret.test.ts pins them).
-    const cfnClient = this.userPoolClient.node.defaultChild as cognito.CfnUserPoolClient;
+    // - The secret resource has no value of its own. Until 2026-12 it took
+    //   the client resource's `ClientSecret` attribute (Fn::GetAtt), and
+    //   CloudFormation keeps a resource's resolved properties in the stack's
+    //   events: the value could be read there by anyone who may read the
+    //   events, for as long as the stack exists. No resource takes that
+    //   attribute now (test/client-secret.test.ts and
+    //   scripts/check_template_secrets.py hold it).
+    // - A function of this stack (auth/app-client-secret) makes a value in
+    //   its own memory, adds it to the client as a second secret, asks the
+    //   pool's token address whether it knows it, and writes it to the
+    //   secret. The value is in no resource property, in no answer to
+    //   CloudFormation and in no log line. The function cannot read the
+    //   secret and does not describe the client.
+    // - Which pool, client, secret and token address the function works on
+    //   is in its environment, and it refuses a request that names others:
+    //   whoever may invoke it cannot have it send a value to an address of
+    //   their own.
+    // - The secret the client had stays until the Compute stack's service
+    //   runs tasks that started with the new one; then a resource there has
+    //   this function delete it (lib/compute-stack.ts). In a deployment made
+    //   before this, that is the value the events hold.
+    // - The secret keeps its logical id, name and ARN: the Compute stack
+    //   imports the ARN, and an export in use cannot change. Only the ARN is
+    //   exported.
+    // - `userPoolClient.userPoolClientSecret` is not used: it is a custom
+    //   resource whose answer to CloudFormation holds the secret.
     this.appClientSecret = new secretsmanager.Secret(this, 'AppClientSecret', {
       secretName: `open-webui/${envPrefix}app-client-secret`,
-      description: 'Cognito app client secret of Open WebUI (set by CloudFormation)',
-      secretStringValue: cdk.SecretValue.resourceAttribute(cfnClient.attrClientSecret),
+      description: 'Cognito app client secret of Open WebUI (set by the function of the Auth stack)',
+    });
+    // CDK gives a secret without a value a generated one. This one gets its
+    // value from the function and from nowhere else.
+    (this.appClientSecret.node.defaultChild as secretsmanager.CfnSecret)
+      .addPropertyDeletionOverride('GenerateSecretString');
+
+    const userPoolDomainName = props?.cognitoDomainPrefix ?? `open-webui-${cdk.Aws.ACCOUNT_ID}`;
+    this.appClientSecretFunction = new lambda.Function(this, 'AppClientSecretFunction', {
+      description: 'Sets the secret of the Open WebUI app client and deletes its earlier one',
+      runtime: lambda.Runtime.PYTHON_3_12,
+      handler: 'index.handler',
+      code: lambda.Code.fromAsset(path.join(__dirname, '..', '..', 'auth', 'app-client-secret'), {
+        exclude: ['__pycache__', '*.pyc'],
+      }),
+      // Four minutes of questions to the token address at most (it knows a
+      // new secret up to about two minutes after it is added), and the
+      // calls around them. The function keeps 45 seconds of this back to
+      // undo and to answer, so it ends itself.
+      timeout: cdk.Duration.minutes(7),
+      memorySize: 256,
+      environment: {
+        USER_POOL_ID: this.userPool.userPoolId,
+        CLIENT_ID: this.userPoolClient.userPoolClientId,
+        SECRET_ARN: this.appClientSecret.secretArn,
+        TOKEN_URL: `https://${userPoolDomainName}.auth.${cdk.Aws.REGION}.amazoncognito.com/oauth2/token`,
+        // The check at the token address sends a callback the client has,
+        // as a sign-in's own request does.
+        REDIRECT_URI: callbackUrls[0],
+      },
+      // A group of this stack with an expiry, so that the stack needs no
+      // second function to set one.
+      logGroup: new logs.LogGroup(this, 'AppClientSecretFunctionLogs', {
+        retention: logs.RetentionDays.ONE_MONTH,
+        removalPolicy: cdk.RemovalPolicy.DESTROY,
+      }),
+    });
+    // All the function may do: add, list and delete a secret of this pool's
+    // app clients (the three actions take the pool as their resource; the
+    // function is given the one client), write this secret's value and read
+    // which version is current. It may not read a secret's value.
+    this.appClientSecretFunction.addToRolePolicy(new iam.PolicyStatement({
+      actions: [
+        'cognito-idp:AddUserPoolClientSecret',
+        'cognito-idp:ListUserPoolClientSecrets',
+        'cognito-idp:DeleteUserPoolClientSecret',
+      ],
+      resources: [this.userPool.userPoolArn],
+    }));
+    this.appClientSecretFunction.addToRolePolicy(new iam.PolicyStatement({
+      actions: ['secretsmanager:PutSecretValue', 'secretsmanager:DescribeSecret'],
+      resources: [this.appClientSecret.secretArn],
+    }));
+    // CloudFormation calls the function directly (no provider framework,
+    // whose own function would log each request). The properties name which
+    // client and secret, never a value; the resource has no attribute. An
+    // answer that does not come fails the resource after ten minutes, not
+    // after CloudFormation's hour.
+    const appClientSecretValue = new cdk.CustomResource(this, 'AppClientSecretValue', {
+      resourceType: 'Custom::AppClientSecretValue',
+      serviceToken: this.appClientSecretFunction.functionArn,
+      serviceTimeout: cdk.Duration.minutes(10),
+      properties: {
+        Action: 'rotate',
+        Serial: String(props?.appClientSecretSerial ?? APP_CLIENT_SECRET_SERIAL_DEFAULT),
+        UserPoolId: this.userPool.userPoolId,
+        ClientId: this.userPoolClient.userPoolClientId,
+        SecretArn: this.appClientSecret.secretArn,
+      },
     });
 
     // The command-line client (lib/command-line-client-settings.ts), only
@@ -217,10 +316,16 @@ export class AuthStack extends cdk.Stack {
     this.userPoolDomain = new cognito.UserPoolDomain(this, 'OpenWebUIDomain', {
       userPool: this.userPool,
       cognitoDomain: {
-        domainPrefix: props?.cognitoDomainPrefix ?? `open-webui-${cdk.Aws.ACCOUNT_ID}`,
+        domainPrefix: userPoolDomainName,
       },
       managedLoginVersion: cognito.ManagedLoginVersion.NEWER_MANAGED_LOGIN,
     });
+    // The function asks the pool's token address, which is there once the
+    // domain is, and it runs with its role's policy in place.
+    appClientSecretValue.node.addDependency(this.userPoolDomain);
+    if (this.appClientSecretFunction.role) {
+      appClientSecretValue.node.addDependency(this.appClientSecretFunction.role);
+    }
 
     // Managed Login branding (modern responsive UI, replaces classic Hosted UI)
     new cognito.CfnManagedLoginBranding(this, 'ManagedLoginBranding', {

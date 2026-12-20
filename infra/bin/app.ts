@@ -17,6 +17,7 @@ import { checkDefaultUserRole, checkedGatewaySettings, permittedGroups } from '.
 import { checkedTerminationProtection, protectStacks } from '../lib/stack-settings';
 import { checkedHealthCheckGraceSeconds, checkedServiceStopped } from '../lib/service-settings';
 import { checkedAuthSettings } from '../lib/auth-settings';
+import { checkedAppClientSecretSerial } from '../lib/app-client-secret-settings';
 import { checkedAdminApiSettings } from '../lib/admin-api-settings';
 import { checkedAppClientIdentityProviders } from '../lib/app-client-settings';
 import { checkedCommandLineClient } from '../lib/command-line-client-settings';
@@ -249,6 +250,10 @@ const authSettings = checkedAuthSettings(
   { passwordMinLength: getDataSetting('passwordMinLength'), mfa: getDataSetting('mfa') },
   { metering: meteringEnabled, servedCheck },
 );
+// Which value of the app client's secret the deployment is on
+// (lib/app-client-secret-settings.ts). The Auth and the Compute stack are
+// both given it here.
+const appClientSecretSerial = checkedAppClientSecretSerial(getDataSetting('appClientSecretSerial'));
 const authStack = new AuthStack(app, `${prefix}Auth`, {
   env,
   callbackUrls: effectiveAppUrl
@@ -263,6 +268,7 @@ const authStack = new AuthStack(app, `${prefix}Auth`, {
   commandLineClient,
   passwordMinLength: authSettings.passwordMinLength,
   mfa: authSettings.mfa,
+  appClientSecretSerial,
   environmentPrefix: envConfig?.environment,
 });
 if (meteringDetach) {
@@ -399,6 +405,8 @@ const computeStack = new ComputeStack(app, `${prefix}Compute`, {
   userPoolClient: authStack.userPoolClient,
   userPoolDomainName: `${cognitoDomainPrefix}.auth.${env.region}.amazoncognito.com`,
   appClientSecret: authStack.appClientSecret,
+  appClientSecretFunctionArn: authStack.appClientSecretFunction.functionArn,
+  appClientSecretSerial,
   domainName,
   certificateArn,
   waf: getDeploymentConfig('waf'),

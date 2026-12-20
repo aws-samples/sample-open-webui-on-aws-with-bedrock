@@ -124,12 +124,16 @@ jobs:
       # Python packages. Hash-locked wheels, no credentials.
       - name: Vendor the model refresher's packages
         run: scripts/vendor-gateway-packages.sh --refresher
+      # After each synthesis the templates are read for a secret handed to a
+      # resource property or an output (scripts/check_template_secrets.py):
+      # CloudFormation keeps a resource's resolved properties in the stack's
+      # events. Exit 1 is a hit, 2 a template that could not be read.
       - name: Synthesize, metering off
         working-directory: infra
-        run: npm run synth:offline
+        run: npm run synth:offline && npm run check:template-secrets
       - name: Synthesize, the model refresher on
         working-directory: infra
-        run: npm run synth:offline -- -c enableModelRefresh=true
+        run: npm run synth:offline -- -c enableModelRefresh=true && npm run check:template-secrets
       - name: Build the metering console
         working-directory: console
         run: |
@@ -137,7 +141,7 @@ jobs:
           npm run build
       - name: Synthesize, metering on
         working-directory: infra
-        run: npm run synth:offline -- -c metering=on
+        run: npm run synth:offline -- -c metering=on && npm run check:template-secrets
       - name: Context a failed synthesis was missing
         if: failure()
         working-directory: infra
