@@ -20,6 +20,11 @@
 //     metering, the canaries' group. Off, the authorizer is the clients alone.
 //     The rule narrows who gets a model; it opens nothing, so point 2 holds
 //     in both states.
+//  4. Every app client of the deployment, trusted by the gateway or not,
+//     names its flows (ExplicitAuthFlows). A client without a secret has the
+//     refresh of its own tokens, and ADMIN_USER_PASSWORD_AUTH where a
+//     function of the deployment signs in through it. It has no other flow,
+//     so a person signs in through it by Managed Login or not at all.
 //
 // The synth needs no AWS credentials: the one context lookup (the CloudFront
 // prefix list) gets an explicit placeholder. Each setting under test is passed
@@ -129,6 +134,39 @@ function publicWays(client: Resource): string[] {
   return ways;
 }
 
+const REFRESH = 'ALLOW_REFRESH_TOKEN_AUTH';
+const ADMIN_PASSWORD = 'ALLOW_ADMIN_USER_PASSWORD_AUTH';
+
+/** Where a client without a secret leaves the rule: it names its flows, and none but the refresh and the admin flow. Empty = it keeps to it. */
+function flowFaults(client: Resource): string[] {
+  const flows = client.Properties.ExplicitAuthFlows;
+  if (!Array.isArray(flows) || flows.length === 0) return ['ExplicitAuthFlows is not given'];
+  return flows.filter((flow: string) => flow !== REFRESH && flow !== ADMIN_PASSWORD).map((flow: string) => `${flow} is named`);
+}
+
+/** Every app client of every stack, by its ClientName, with the flows it names, sorted. */
+function clientFlows(templates: Templates): Record<string, { secret: boolean; flows: string[] | undefined; faults: string[] }> {
+  const clients = resourcesOfType(templates, 'AWS::Cognito::UserPoolClient');
+  const byName = Object.fromEntries(clients.map(({ resource }) => {
+    const secret = resource.Properties.GenerateSecret === true;
+    const flows = resource.Properties.ExplicitAuthFlows;
+    return [String(resource.Properties.ClientName), {
+      secret,
+      flows: Array.isArray(flows) ? [...flows].sort() : undefined,
+      faults: secret ? [] : flowFaults(resource),
+    }];
+  }));
+  // No two clients of one name: none is lost in the record.
+  expect(Object.keys(byName)).toHaveLength(clients.length);
+  // The rule itself, whatever a test below expects of a client.
+  expect(Object.fromEntries(Object.entries(byName).filter(([, c]) => c.faults.length > 0))).toEqual({});
+  return byName;
+}
+
+const APPLICATION_CLIENT = { secret: true, flows: [REFRESH, 'ALLOW_USER_SRP_AUTH'], faults: [] };
+const REFRESH_ONLY = { secret: false, flows: [REFRESH], faults: [] };
+const ADMIN_FLOW = { secret: false, flows: [ADMIN_PASSWORD, REFRESH], faults: [] };
+
 function theAuthorizer(templates: Templates) {
   const gateways = resourcesOfType(templates, 'AWS::BedrockAgentCore::Gateway');
   expect(gateways).toHaveLength(1);
@@ -219,6 +257,45 @@ describe('who can sign in', () => {
         });
       }
     });
+
+    test('every app client names its flows, and one without a secret has the refresh of its own tokens and at most the admin flow', () => {
+      // The whole list, so that a new client is judged here before it ships.
+      expect(clientFlows(templates)).toEqual(metering === 'on'
+        ? { 'open-webui-app': APPLICATION_CLIENT, 'metering-canary': ADMIN_FLOW, 'metering-console': REFRESH_ONLY }
+        : { 'open-webui-app': APPLICATION_CLIENT });
+    });
+
+    if (metering === 'on') {
+      test('the metering console\'s client: Managed Login with the authorization code grant, and the refresh as its one flow', () => {
+        const consoles = resourcesOfType(templates, 'AWS::Cognito::UserPoolClient')
+          .filter((c) => c.resource.Properties.ClientName === 'metering-console');
+        expect(consoles).toHaveLength(1);
+        const { stack, resource } = consoles[0];
+        expect(stack).toBe('OpenWebUI-Metering');
+        expect(resolve(templates, stack, resource.Properties.UserPoolId).id).toBe(thePool(templates).id);
+        // Every property but the pool and the two addresses, which name the console's distribution.
+        const { UserPoolId, CallbackURLs, LogoutURLs, ...rest } = resource.Properties;
+        expect(CallbackURLs).toHaveLength(1);
+        expect(LogoutURLs).toHaveLength(1);
+        expect(rest).toEqual({
+          AccessTokenValidity: 60,
+          AllowedOAuthFlows: ['code'],
+          AllowedOAuthFlowsUserPoolClient: true,
+          AllowedOAuthScopes: ['openid', 'email', 'profile'],
+          ClientName: 'metering-console',
+          EnableTokenRevocation: true,
+          ExplicitAuthFlows: [REFRESH],
+          GenerateSecret: false,
+          IdTokenValidity: 60,
+          PreventUserExistenceErrors: 'ENABLED',
+          RefreshTokenValidity: 480,
+          SupportedIdentityProviders: ['COGNITO'],
+          TokenValidityUnits: { AccessToken: 'minutes', IdToken: 'minutes', RefreshToken: 'minutes' },
+        });
+        // The gateway does not name it: its tokens are for the console's API.
+        expect(gatewayClients(templates, groupCheck).map((c) => c.id)).not.toContain(consoles[0].id);
+      });
+    }
 
     if (groupCheck) {
       test('the gateway refuses a token in none of the application\'s groups: one claim rule, in the measured shape', () => {
@@ -371,6 +448,42 @@ describe('who can sign in', () => {
         fs.rmSync(dir, { recursive: true, force: true });
       }
     }, 720_000);
+  });
+
+  // The settings that make a client, all at once, with self-registration on
+  // and a federated provider on the application's client.
+  test('with every setting that makes a client, each of the three names its flows', () => {
+    const s = synthesize([
+      ...OFFLINE_ARGS, '-c', 'metering=on', '-c', 'selfSignUp=on',
+      '-c', 'appClientIdentityProviders=["ExampleProvider"]',
+    ]);
+    expect(s.status).toBe(0);
+    expect(clientFlows(s.templates as Templates)).toEqual({
+      'open-webui-app': APPLICATION_CLIENT,
+      'metering-canary': ADMIN_FLOW,
+      'metering-console': REFRESH_ONLY,
+    });
+  }, 240_000);
+
+  // A named environment prefixes the names; the flows are the same.
+  test('a named environment has the same clients under its prefix, with the same flows', () => {
+    const s = synthesize([...OFFLINE_ARGS, '-c', 'environment=dev', '-c', 'metering=on']);
+    expect(s.status).toBe(0);
+    expect(clientFlows(s.templates as Templates)).toEqual({
+      'dev-open-webui-app': APPLICATION_CLIENT,
+      'dev-metering-canary': ADMIN_FLOW,
+      'dev-metering-console': REFRESH_ONLY,
+    });
+  }, 240_000);
+
+  test('flowFaults names a client that gives no flows, and each flow that is neither the refresh nor the admin flow', () => {
+    const client = (Properties: Record<string, any>): Resource => ({ Type: 'AWS::Cognito::UserPoolClient', Properties });
+    expect(flowFaults(client({ ExplicitAuthFlows: [REFRESH] }))).toEqual([]);
+    expect(flowFaults(client({ ExplicitAuthFlows: [ADMIN_PASSWORD, REFRESH] }))).toEqual([]);
+    expect(flowFaults(client({}))).toEqual(['ExplicitAuthFlows is not given']);
+    expect(flowFaults(client({ ExplicitAuthFlows: [] }))).toEqual(['ExplicitAuthFlows is not given']);
+    expect(flowFaults(client({ ExplicitAuthFlows: ['ALLOW_USER_SRP_AUTH', REFRESH] }))).toEqual(['ALLOW_USER_SRP_AUTH is named']);
+    expect(flowFaults(client({ ExplicitAuthFlows: ['ALLOW_USER_PASSWORD_AUTH', 'ALLOW_USER_AUTH', 'ALLOW_CUSTOM_AUTH'] }))).toHaveLength(3);
   });
 
   test('publicWays names each open way', () => {

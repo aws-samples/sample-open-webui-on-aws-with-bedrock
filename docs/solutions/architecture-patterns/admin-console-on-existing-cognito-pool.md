@@ -59,8 +59,9 @@ are baked into the bundle**.
 - Reuse the pool's Managed Login. **Every app client on a Managed-Login pool needs its own
   `CfnManagedLoginBranding`** or the hosted sign-in page returns 404 — reuse
   `useCognitoProvidedValues: true` like the base client.
-- Keep the client **hosted-UI-only** (`oAuth.flows.authorizationCodeGrant`, no
-  `authFlows`) so the public client never authenticates outside the redirect flow.
+- Keep the client **hosted-UI-only**: `oAuth.flows.authorizationCodeGrant`, and
+  `ExplicitAuthFlows` named as the refresh alone (`ALLOW_REFRESH_TOKEN_AUTH`), so the
+  public client signs in by the redirect flow and no other way.
 - The edge JWT authorizer's audience will include the app's mass-user client (so
   self-service endpoints work under one identity) — meaning the **edge authorizer is not
   the admin boundary; the Lambda group check is**. Make that explicit and don't leak admin

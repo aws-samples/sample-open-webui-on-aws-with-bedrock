@@ -141,6 +141,12 @@ Provenance differs for a custom registry. See the
   client offers only `ADMIN_USER_PASSWORD_AUTH` (an IAM-authorized call) with
   Managed Login off. `test/sign-in-surface.test.ts` holds this on the
   synthesized templates.
+- Every app client names its flows (`ExplicitAuthFlows`), and one without a
+  secret has the refresh of its own tokens and, for the canaries',
+  `ADMIN_USER_PASSWORD_AUTH`: nothing else. The metering console's client
+  has the refresh alone, and signs a person in through Managed Login. The
+  same test holds the whole list
+  of clients, in every stack, so a new client is judged there.
 - The three canary functions' roles hold `cognito-idp:AdminAddUserToGroup` on
   the pool, to put their own user in `metering-canary` at each run. Cognito
   has no narrower resource: the roles can put any user of the pool in any

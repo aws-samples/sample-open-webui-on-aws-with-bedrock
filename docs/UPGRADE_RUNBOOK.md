@@ -664,6 +664,55 @@ group, fails before it signs in and reports `BlockCanaryFailure`,
 `CaptureCanaryFailure` or `ServedCanaryFailure` (Lambda tries a failed run of
 the first two twice more, one and three minutes later). The next run after the Metering stack's update reports OK.
 
+## The metering console's client names its flow on an existing deployment
+
+This section is for a deployment with `metering=on`. Others have no such
+client and nothing changes for them.
+
+From the release that has this section, the console's app client
+(`metering-console`, in the Metering stack) names its flows: one,
+`ALLOW_REFRESH_TOKEN_AUTH`, the refresh of a token the client issued. The
+console signs people in through Managed Login (authorization code with PKCE)
+and refreshes its tokens, so it works as before.
+
+- **What the next deploy does.** The Metering stack's change set modifies
+  the client in place: the property `ExplicitAuthFlows`, and nothing else of
+  it. The client keeps its id, its callback and sign-out addresses and its
+  token lifetimes. No other stack changes for this.
+- **Sessions.** A person signed in to the console stays signed in: the
+  tokens the client issued stay valid, and the console goes on refreshing
+  them for the eight hours a refresh token lasts. Nobody signs in again
+  because of the deploy.
+- **Tokens issued before the deploy.** The deploy touches no token the
+  client has issued: each stays valid until it expires, an access token for
+  up to 60 minutes and a refresh token for up to eight hours, and a refresh
+  gives a token of the scopes the first one had. To end a user's sessions
+  on every client of the pool, run
+  `aws cognito-idp admin-user-global-sign-out --user-pool-id <pool-id> --username <user>`:
+  it ends the refresh of that user's tokens, and Cognito's own API refuses
+  the access tokens from then. The console's API reads an access token
+  without asking Cognito, and accepts one already issued until it expires;
+  the person signs in to the console again at the next refresh.
+- **The API.** `InitiateAuth` with this client's id signs nobody in: with
+  `USER_SRP_AUTH`, `USER_PASSWORD_AUTH`, `USER_AUTH` or `CUSTOM_AUTH` it is
+  refused. The sample has nothing that calls it; sign in through Managed
+  Login.
+
+Read the client after the deploy; the answer is the one flow:
+
+```bash
+aws cognito-idp describe-user-pool-client \
+  --user-pool-id <pool-id> --client-id <console-client-id> \
+  --query 'UserPoolClient.ExplicitAuthFlows'
+# [ "ALLOW_REFRESH_TOKEN_AUTH" ]
+```
+
+The pool id is the Auth stack's output `UserPoolId`; the client id is the
+Metering stack's output `ConsoleClientId`.
+
+To go back, deploy the earlier release: the same in-place change, the other
+way.
+
 ## Capability refresh is a separate change
 
 An Open WebUI upgrade does not require a model-capability refresh. Keep image
