@@ -401,9 +401,70 @@ When metering is enabled, the Compute stack delivers and seeds
 [`pipe/metering_filter.py`](../pipe/metering_filter.py). It is a global Open
 WebUI filter with two fail-soft hooks:
 
-- **inlet:** reads the user's counter for a rate-limited soft-limit warning;
+- **inlet:** reads the user's counter for a rate-limited soft-limit warning
+  and, from filter 1.5.0, keeps a router model's choice for the outlet
+  (below; from 1.6.0 also the chosen model's base model, by its id);
 - **outlet:** reads normalized usage persisted on the latest assistant message
   and emits one EventBridge usage event.
+  From filter 1.6.0 a reply through a workspace model (**Workspace →
+  Models**: a name, a prompt and settings on top of a base model, made by
+  an administrator or by a person the administrator lets make them) is
+  sent under its base model. Open WebUI calls the connection with the base
+  model's id, so that is the model the interceptor admitted: the reply is
+  charged at the base model's price, settles the estimate held for it and
+  counts toward the person's limit as a chat with the base model does. The
+  event carries the workspace model's own id beside it as
+  `workspace_model`, and the debit function writes it on the ledger row
+  under the same name (at most 256 characters), so the ledger says which
+  workspace model was picked; it is a name its maker chose, and nothing
+  is priced, grouped or limited by it. The outlet reads the base from the
+  record Open WebUI hands it (`info.base_model_id`; run on v0.14.0 in a
+  saved chat, a temporary chat and a call not made from a chat, streamed
+  and not). A filter before 1.6.0 sent such a reply under the workspace
+  model's id: an unpriced record at USD 0, the estimate left to the
+  sweeper, and the alarm `open-webui-metering-unpriced-model`. A workspace
+  model on a model that has no price (a connection of your own that is
+  not the sample's gateway) is an unpriced record under that base model,
+  as a chat with the base model is.
+  From filter 1.5.0 a reply through a router model (**Admin Panel → Settings
+  → Models**: a model that passes each chat to one of several) is sent under
+  the model the router chose, the one that was called: that model's price,
+  and its admission estimate settled. Open WebUI (v0.14.0) hands the outlet
+  the router's id and record, not the chosen model's. The outlet reads the
+  id of the model that was called from its own metadata (`model_id`). The
+  inlet of the same turn is given the choice as `selected_model_id` and
+  keeps it in the task's memory for the outlet: up to 4,096 turns at once,
+  the oldest dropped first. The outlet uses what was kept only where its
+  metadata names no other model than the router. From filter 1.6.0 the
+  inlet, which is also given the chosen model's record (it says what a
+  workspace model is built on), keeps that model's base model with the
+  choice, and under the chosen model's id (up to
+  4,096 ids, the oldest dropped first, each used for an hour after it was
+  read, since a workspace model can be given another base model), which
+  serves a call with no message id (one not made from a chat), a turn
+  whose choice was dropped and a reply for which another model was kept
+  than the one its metadata names. A workspace model a router chose is so
+  sent under its base model, with `workspace_model`. Where no inlet of the
+  task read the chosen model's record within the hour (a reply whose usage
+  reaches a task other than the one that took the request, an id dropped
+  from the 4,096, or an Open WebUI whose inlet is not handed that record),
+  the reply is sent under the chosen model's id, with one warning line
+  (`a reply through a router model whose chosen model's record no inlet
+  of this task kept`): a workspace model is then an unpriced record under
+  its own id.
+  A reply that reaches another task than the one that took its request
+  within the hour after that task read the model, and after the model was
+  given another base model, is sent under the base that task read.
+  A workspace model whose base model is itself a workspace model or a
+  router is sent under that base's id, one step and no further; whether
+  Open WebUI serves such a model was not run.
+  Where neither the metadata nor the inlet names the
+  model, an Open WebUI that no longer gives it under these names, the event
+  is sent under the router's id with one warning line (`a reply through a
+  router model whose choice the outlet was not given`). A router's id has no
+  price, so such a reply is an unpriced record at USD 0 and raises
+  `<prefix>open-webui-metering-unpriced-model`. A filter before 1.5.0 sent every
+  reply through a router so.
 
 Neither hook holds Open WebUI's event loop: each AWS call runs in a worker
 thread of the filter's own (four for events, two for the counter read, apart
@@ -426,7 +487,8 @@ METERING_USAGE_DROP {"attempts":4,"detail":{...},"reason":"InternalFailure"}
 ```
 
 `detail` is the event's detail as it was sent: the user's subject and Open
-WebUI ids, group names, the model, the chat, message and response ids, the
+WebUI ids, group names, the model, for a workspace model its id
+(`workspace_model`, a name its maker chose), the chat, message and response ids, the
 token counts, their `usage_scope` and the event time. It holds no prompt, no reply and no email
 address. `reason` is an error code or class name, never a message; `Backlog`
 means 200 sends were already waiting, `Deadline` that a send waited for
@@ -513,6 +575,9 @@ The ledger row keeps the whole input in `tokens_in`, the reads in
 `tokens_cached` and the writes in `tokens_cache_write`, with `rate_in`,
 `rate_out` and, for a count the row charged, `rate_cache_read` and
 `rate_cache_write`. The monthly counter's input count stays the whole input.
+A reply through a workspace model has the workspace model's id on its row as
+`workspace_model` (filter 1.6.0 and later); every other row has no such
+attribute.
 
 An event whose reads and writes together exceed its input cannot be split.
 Its whole input is charged at the `input` rate, its row holds no cache count,
@@ -946,7 +1011,8 @@ adds:
 
 Projects can be archived but not deleted, and an archived project refuses
 inference. When the provisioner's resource is deleted (the Gateway stack is
-deleted, a full deploy omits `--metering`, or the environment prefix changes),
+deleted, the module is taken out
+([De-wire the module](#de-wire-the-module)), or the environment prefix changes),
 it archives only the projects it names exactly (the environment prefix plus each
 configured group, and the catch-all); any other project is left as it is,
 whatever its name starts with. One it could not list or archive is named in the
@@ -1194,10 +1260,13 @@ by their canaries). The capture canary's row also holds `synthetic`, which
 says that this user's events have no model call behind them
 ([what each canary leaves in the books](#what-each-canary-leaves-in-the-books)).
 
-Each canary signs in as a user of the pool that it makes itself
+Each canary signs in as a user of the pool that it makes itself, with the
+stack's generated password, which it sets at every run
 (`metering-block-canary@example.invalid`,
 `metering-capture-canary@example.invalid`,
-`metering-served-canary@example.invalid`). At every run it also puts that
+`metering-served-canary@example.invalid`), so a user left in the pool by an
+earlier Metering stack signs in with the new stack's password. At every run
+it also puts that
 user in the Cognito group `metering-canary`, which the Gateway stack makes
 with the canary app client. The gateway's group check lets that group through
 ([deployment guide](AWS_DEPLOYMENT_GUIDE.md#4-review-registration-and-groups));
@@ -1248,14 +1317,28 @@ as its own user, as the block canary does, and calls the gateway's address
 with that user's token, once on each lane it is given, asking for the fewest
 output tokens the lane takes (`max_tokens` 1 on `chat/completions` and
 `messages`, `max_output_tokens` 16 on `responses`, the least that API takes).
-It does not go through the application, the pipe or the filter, and no person's
-sign-in is involved.
+On `chat/completions` and `responses` the request says `store: false`, as a
+chat of the deployment does by its default, so Amazon Bedrock does not keep
+the canary's hourly Responses request for 30 days
+([what it keeps otherwise](AWS_DEPLOYMENT_GUIDE.md#gwr-store)); `messages`
+has no such field. It does not go through the application, the pipe or the
+filter, and no person's sign-in is involved.
 
 A run reports `ServedCanaryOK` only when every lane it called answered 200
 with a model's reply: a chat completion with a choice, a response that is
 `completed` or cut at the token limit (`incomplete`) and carries no error, a
 message. Anything else is `ServedCanaryFailure`, and the lanes after a failed
 one are still called.
+
+The served canary is part of the module and goes when the module is taken
+out. A deployment that wants the same question asked without the module, or
+while it is being taken out, turns on the
+[served check](AWS_DEPLOYMENT_GUIDE.md#the-served-check) (`servedCheck=on`):
+a function of the Gateway stack with its own user, client and group, which
+calls the same lanes and needs no table and no bus. The two can run side by
+side; turn the check on, and see it report OK, before the first step of
+[De-wire the module](#de-wire-the-module) if the deployment should not be
+without such a check in between.
 
 **Which lanes, which models.** `servedCanaryLanes` (CDK context or
 `infra/deploy.config.json`, `devServedCanaryLanes`/`prodServedCanaryLanes` for
@@ -1368,6 +1451,14 @@ cost about $0.00003 an hour, $0.02 a month ([costs](COSTS.md#optional-metering-m
 | Block | Its user's policy row and counter (`used_usd` set over the limit). In ENFORCE the gateway refuses its one request before admission: no estimate, no event, no ledger row. In OBSERVE the request is admitted and forwarded (the canary reports Failure): an estimate that no event closes, which the sweeper refunds | Nothing in ENFORCE. In OBSERVE what the sweeper does with any unclosed estimate | Nothing in ENFORCE; in OBSERVE one call an hour |
 | Capture | Its user's policy row, with `synthetic` true; one usage event of 1,000 input and 100 output tokens that no model call stands behind. The debit function settles it: the idempotency row, a ledger row (`source` `CANARY`, `synthetic` true, `usd` 0, `usd_list` what the tokens would cost), and the user's counter (`req_count` and the token counts move, `used_usd` does not) | Nothing: not in `SettledUSD` or `SettledCalls`, on no group's counter, not on the ledger side of the reconciliation (reported apart, under `synthetic`); the console shows the row as "canary, not spend" | Nothing: no model is called |
 | Served | Its user's policy row; for each lane an admission estimate, a real call, and the usage event of the reply. The debit function settles the estimate and writes a ledger row (`source` `CANARY`, no `synthetic`) | All of it: `SettledUSD`, `SettledCalls`, the user's counter, the group `unassigned`, the ledger side of the reconciliation | The same calls, at the same token counts ([the served canary](#the-served-canary)) |
+
+The opt-in served check of the Gateway stack
+([deployment guide](AWS_DEPLOYMENT_GUIDE.md#the-served-check)) is no canary
+of the module and settles nothing. Where it is on beside the module, each of
+its requests leaves an admission estimate that no event closes, which the
+sweeper refunds: no ledger row, nothing counted as spend, and the bill holds
+its calls (one an hour on each lane, 1 to 16 output tokens), on the billed
+side of the reconciliation only.
 
 **What marks the capture canary's event.** Not a field of the event. At
 every run, before it sends the event, the capture canary writes `synthetic`
@@ -1542,8 +1633,9 @@ After deployment:
 
 Keep `--metering` on every full deploy that should retain the integration
 (and `--self-signup` and `--waf` where the deployment uses them).
-Omitting it removes metering wiring from newly synthesized Gateway/Compute
-resources but does not automatically delete an already-existing metering stack.
+Omitting it is how the module is taken out, but on a deployment that has the
+Metering stack that deploy does not complete by itself, and it never deletes
+the stack: [De-wire the module](#de-wire-the-module) has the three steps.
 
 ## Common operations
 
@@ -1657,7 +1749,15 @@ so the ledger row lands on that day. A line of filter 1.2.0 or later carries its
 with its cache writes, [priced as such](#how-each-token-count-is-priced)): a `message` sum
 whose message has since been continued and settled is already inside that
 later charge, and adds nothing. A line of filter 1.1.0 has no `usage_scope`
-and is settled whole. As with a redrive, in the default
+and is settled whole. A line whose `model` is a workspace
+model's id was written by a filter before 1.6.0 (from 1.6.0 only where the
+filter was not given the model's record) and is settled as an unpriced
+record: to charge it, set the line's `model` to the workspace model's base
+model before you send it, with the workspace model's id as
+`workspace_model`. A line whose `model` is a router's id
+(a filter from 1.5.0 writes one only where it was not told which model was called,
+an earlier filter for every reply through a router) is settled as an
+unpriced record. As with a redrive, in the default
 `refund` mode the sweeper has refunded the reservation and the replayed usage
 is the only debit; in `settle` mode the sweeper has already debited the
 estimate, so compare the swept rows of the period first.
@@ -1698,7 +1798,8 @@ next deploy, as an update in place; the table and its data are not touched.
 
 Because the name is fixed, a Metering stack created later in the same account
 and Region does not adopt a retained table. Take an on-demand backup of the
-retained table before you deploy metering again. CloudFormation refuses to
+retained table before you deploy metering again.
+CloudFormation refuses to
 create a table whose name exists and rolls the stack creation back; it is
 documented to delete on rollback only what that operation created, which the
 retained table is not. Then decide what becomes of the old table:
@@ -1715,15 +1816,218 @@ retained table is not. Then decide what becomes of the old table:
 
 ### De-wire the module
 
-A full deploy without `--metering` restores the base gateway interceptor and
-omits metering assets/environment from the new task definition. It also
-archives the Mantle Projects of the configured groups
-([Team attribution](#team-attribution)); a later deploy with `--metering`
-creates new ones. The existing
-Metering stack is not automatically destroyed and can keep billing. Resource
-deletion is a separate, destructive operation; follow the deployment guide's
-[cleanup](AWS_DEPLOYMENT_GUIDE.md#cleanup) warnings. Deleting the Metering
-stack does not delete the metering table (above).
+On a deployment that never had the Metering stack, a full deploy without
+`--metering` (and without `METERING=on` in `.env`) is all there is to it.
+
+A deployment made with `--metering` has the Metering stack, and there the
+module is taken out in three steps, in this order. The order is needed because
+the stacks hold each other through CloudFormation exports. The Metering stack
+reads two values that the other stacks export only for it: the user pool's ARN
+from the Auth stack and the canaries' app client from the Gateway stack. The
+Compute stack reads the event bus and the table from the Metering stack.
+CloudFormation deletes neither an export that a deployed stack reads nor a
+stack that publishes one.
+
+Take `METERING=on` out of `.env` first: `deploy.sh` stops at step 1 while
+the line is there, because the deploy of step 3 would read it. Both deploys
+keep every other option the deployment uses. The last deploy printed them as
+its "Redeploy" command: use that command without `--metering` and
+`--metering-mode` (`--profile`, `--region`, `--environment`, `--cpu`,
+`--memory`, `--self-signup`, `--waf` and `--no-gateway-group-check` stay; a
+deploy without `--waf` takes the web ACL off). The commands below show a
+deployment that uses none of them.
+
+1. **Deploy with `--metering-detach`** (`-c metering=detach` for a plain
+   `cdk deploy`):
+
+   ```bash
+   ./deploy.sh --metering-detach
+   ```
+
+   Every stack is deployed as it is without metering: the Gateway stack gets
+   the base interceptor back and loses the canaries' group, and the Compute
+   stack's new task definition has no metering assets or environment. This
+   step also archives the Mantle Projects of the configured groups
+   ([Team attribution](#team-attribution)); a later deploy with `--metering`
+   creates new ones. The only difference from a deploy without metering is
+   that the Auth and Gateway stacks keep the two exports the Metering stack
+   reads (and the canaries' app client, which the gateway no longer admits),
+   so both updates complete. The Metering stack is not touched. When the step
+   ends nothing reads it any more.
+
+2. **Delete the Metering stack.** For a named environment, change the
+   `stack=` line to `OpenWebUI-Dev-Metering` or `OpenWebUI-Prod-Metering`;
+   the messages quoted below then name that environment's stacks:
+
+   ```bash
+   PROFILE=YOUR_PROFILE
+   REGION=YOUR_DEPLOYMENT_REGION
+   ACCOUNT=$(aws sts get-caller-identity \
+     --profile "$PROFILE" --query Account --output text)
+   stack=OpenWebUI-Metering
+   aws cloudformation describe-stacks \
+     --profile "$PROFILE" --region "$REGION" --stack-name "$stack" \
+     --query 'Stacks[0].[StackName,StackStatus,StackStatusReason]' \
+     --output text &&
+   printf 'Type %s to delete it from account %s in %s: ' "$stack" "$ACCOUNT" "$REGION" &&
+   read -r answer &&
+   [ "$answer" = "$stack" ] &&
+   aws cloudformation delete-stack \
+     --profile "$PROFILE" --region "$REGION" --stack-name "$stack" &&
+   aws cloudformation wait stack-delete-complete \
+     --profile "$PROFILE" --region "$REGION" --stack-name "$stack"
+   ```
+
+   The stack is deleted only when you type its name. Deleting the Metering
+   stack does not delete the metering table (above), which keeps billing for
+   what it stores. A stack with termination protection on refuses the
+   deletion, and a deletion that fails is read as the deployment guide's
+   [cleanup](AWS_DEPLOYMENT_GUIDE.md#cleanup) says, which also names the
+   permissions these commands need. One that ends in `DELETE_FAILED` on the
+   admin API's permissions is under "Measured" below.
+
+   A deletion that CloudFormation cancels leaves the stack as it was, and
+   the `wait` then ends with an error at once (a stack last updated) or polls
+   for up to an hour (a stack never updated since it was created): stop it
+   and run the `describe-stacks` command again. "Delete canceled. Cannot delete export …
+   as it is in use by OpenWebUI-Compute" means step 1 did not complete:
+   CloudFormation cancelled the deletion and the stack is as it was. The
+   stack keeps that sentence from a deletion tried before step 1, so the
+   block may print it before it asks for the name; it counts only when it is
+   read after the attempt.
+
+3. **Deploy without either option:**
+
+   ```bash
+   ./deploy.sh
+   ```
+
+   The Auth and Gateway stacks drop the two exports and the canaries' app
+   client. Nothing else changes. Run before step 2, this deploy changes
+   nothing: the Auth stack's update rolls back with "Delete canceled. Cannot
+   delete export … as it is in use by OpenWebUI-Metering" and `cdk deploy`
+   stops there.
+
+Between step 1 and step 2 the Metering stack still stands and still bills.
+Its canaries fail at every run, because step 1 deleted the group they put
+their user in and the gateway no longer admits their app client, so their
+alarms ([Assurance and failure posture](#assurance-and-failure-posture)) go
+to `ALARM` and notify until the stack is deleted: do step 2 right after
+step 1. The [served check](AWS_DEPLOYMENT_GUIDE.md#the-served-check)
+(`servedCheck=on`), where the deployment has it, is admitted by the gateway
+in every step and keeps reporting. Inside step 1 the Gateway
+stack is updated before the Compute stack, so until the new tasks are running
+the old ones still carry the metering environment while the gateway no longer
+enforces a quota.
+
+If step 1 rolls back at the Gateway stack with "Cannot delete export … as it
+is in use by OpenWebUI-Metering", the Metering stack was last deployed from an
+earlier version of the sample that read more from the Gateway stack: deploy
+this version once with `--metering`, then start again.
+
+**What the three steps leave.** The metering table stays
+([The table outlives the stack](#the-table-outlives-the-stack)), and the
+Mantle Projects that step 1 archived stay archived
+([Team attribution](#team-attribution)). Three more things stay, because no
+stack owns them:
+
+- **The canaries' three users**, in the user pool:
+  `metering-block-canary@example.invalid`,
+  `metering-capture-canary@example.invalid` and
+  `metering-served-canary@example.invalid`. Each canary made its own with
+  calls to Cognito, so CloudFormation deletes none of them. After step 1 they
+  are in no group (the group `metering-canary` is deleted, and their
+  membership with it); after step 2 nothing holds their password, which was
+  in a secret of the Metering stack. They count as users of the pool and do
+  nothing else. Delete them after step 2 (before it, a canary's next run
+  makes its user again), with the pool's ID from the Auth stack's
+  `UserPoolId` output and a principal allowed `cognito-idp:AdminDeleteUser`
+  on the pool:
+
+  ```bash
+  for mode in block capture served; do
+    aws cognito-idp admin-delete-user \
+      --profile YOUR_PROFILE --region YOUR_DEPLOYMENT_REGION \
+      --user-pool-id YOUR_USER_POOL_ID \
+      --username "metering-$mode-canary@example.invalid"
+  done
+  ```
+
+  "User does not exist" for one of the three means that canary never ran;
+  the loop goes on to the next. Deleting them is tidying, not a condition of
+  a later deploy with `--metering`. That deploy generates a new password, and
+  each canary sets its user's password from the new secret at every run,
+  for a user it finds in the pool as for one it creates: with the old users
+  still in the pool, each canary's first run gives its user the new password
+  and signs in with it.
+- **The filter `Usage Metering`** (function ID `metering`) in Open WebUI's
+  database, active and global, as the seeder wrote it. The tasks that step 1
+  starts no longer run the seeder and no longer have `METERING_BUS` and
+  `METERING_TABLE` in their environment. The filter reads both names from
+  there, so it stays loaded, sends no usage event and reads no counter. The
+  exception is a filter whose valves hold a name of their own
+  (`METERING_BUS`, `METERING_TABLE`), which the database keeps. From step 1
+  the task's role may write to no metering bus and read no metering table,
+  so such a filter logs each reply's usage event as dropped
+  (`METERING_USAGE_DROP`) and each failed read of the counter as a warning
+  (`metering_filter: inlet failed`); the chat goes on. Delete the filter in
+  **Admin Panel → Functions**. Delete it there, not only switch it off: a
+  later deploy with `--metering` creates the filter, active, when it is
+  missing, and changes only the code of one that exists, so a filter left
+  switched off stays off and the module records no usage of the application
+  until an administrator switches it on.
+- **The log groups of the functions the steps delete**
+  (`/aws/lambda/<function name>`): those of the Metering stack, and those of
+  the three functions step 1 takes out of the Gateway stack (the metering
+  interceptor, `open-webui-gw-metering-interceptor`, the Projects provisioner
+  and its provider). They are not stack resources, so they stay, with the 30
+  days of retention the stacks set on them
+  ([Application and Lambda logs](AWS_DEPLOYMENT_GUIDE.md#application-and-lambda-logs)),
+  until you delete them.
+
+**Measured.** The three steps were run once, in this order, on a deployment
+of the application that had the module on and the
+[served check](AWS_DEPLOYMENT_GUIDE.md#the-served-check) on all three lanes
+(2026-12-15 and 16):
+
+| Step | What happened |
+|---|---|
+| 1 | The Gateway stack and then the Compute stack were updated, two minutes apart, and nothing failed. The new tasks carry no `METERING_*` name. Each of the three canaries failed at every hourly run from its next one ("Group not found") and the three alarms went to `ALARM` within the hour, as said above. |
+| 2 | The first deletion ended in `DELETE_FAILED` after three and a half minutes. 144 resources were deleted and 16 were refused: the admin API's `AWS::Lambda::Permission` resources on the admin function. CloudFormation asked for all 16 to be removed in the same half second, and each was refused with "The function could not be updated due to a concurrent update operation" (status code 409). Nine more were not reached and stayed in the stack: the admin API, the admin function and the price refresher with their roles and policies, the alerts topic and the table. The stack's two exports were already gone. A second deletion that kept those 16 (`--retain-resources`) ended in `DELETE_COMPLETE` in one minute. It deleted the admin function, and a function's permissions go with it, so nothing of the 16 is left. |
+| 3 | The Auth stack lost the export of the user pool's ARN and nothing else. The Gateway stack's change set removed the canaries' app client and changed CDK's own metadata resource, nothing else. The Network, Data and Compute stacks had no changes. |
+
+**Where step 2 ends in `DELETE_FAILED` on those permissions**, the stack is
+still there: do step 3 only when it is gone. Run step 2's block again. In
+the measured run of the deployment guide's
+[cleanup](AWS_DEPLOYMENT_GUIDE.md#cleanup), with one permission refused, the
+second ask deleted the stack; whether a plain second ask goes through with
+16 refused is not measured. Where it fails again the same way, read what was
+not deleted with the cleanup's `describe-stack-events` command, in the same
+shell (it uses the block's `PROFILE`, `REGION` and `stack`). The read lists
+every attempt, newest first. Its first row with the stack's own name is the
+last attempt's, and its reason names the resources that attempt did not
+delete ("The following resource(s) failed to delete: […]"). Run the block
+once more with `--retain-resources` and those logical IDs, separated by
+spaces, put before the `&&` that ends its `delete-stack` command.
+CloudFormation takes the option only for a stack in `DELETE_FAILED`. Here
+the second ask was already the one with `--retain-resources`, with the 16 of
+the first attempt: a plain one was not tried in between.
+
+**How a chat was answered between the steps is not measured by a chat.** No
+person's request was sent for the measurement. The served check answered on
+all three lanes at each of its 12 hourly runs from before step 1 until after
+step 3, and the deployment's monitoring of the application's 5xx responses,
+latency and healthy hosts stayed quiet throughout.
+
+**What the steps left, as far as it was read.** The table: active, with
+deletion protection and point-in-time recovery on and its time-to-live
+attribute set, holding its items, with no write since before step 2. The log
+groups: the Metering stack's nine function log groups and the metering
+interceptor's, each with 30 days of retention. Not read after the steps: the
+canaries' three users, the filter `Usage Metering`, the archived Mantle
+Projects, and the log groups of the Projects provisioner and its provider.
+What is said of those above is from the templates and the code of the
+canaries, the seeder and the filter.
 
 ## Known limits
 

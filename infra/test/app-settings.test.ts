@@ -6,7 +6,7 @@
  * a name an operator may set. The synthesized task definition is read in
  * test/deploy-by-cloudformation.test.ts.
  */
-import { AppSettings, loadAppSettings, operatorDefaultsFor } from '../lib/app-settings';
+import { AppSettings, checkedAppEnv, loadAppSettings, operatorDefaultsFor } from '../lib/app-settings';
 
 const settings = (operatorDefaults?: Record<string, unknown>): AppSettings => ({
   operatorSettings: ['WEBUI_NAME', 'DEFAULT_USER_ROLE'],
@@ -50,5 +50,32 @@ describe('operatorDefaultsFor', () => {
 
   test('a default that is not a string is refused', () => {
     expect(() => operatorDefaultsFor({}, settings({ DEFAULT_USER_ROLE: true }))).toThrow('must be a string');
+  });
+});
+
+// Open WebUI reads CORS_ALLOW_ORIGIN from the environment only (config.py at
+// v0.14.1): `;`-separated origins, `*` when unset. The sample passes the
+// value as given and sets no default; Open WebUI itself checks each origin
+// when it starts.
+describe('CORS_ALLOW_ORIGIN', () => {
+  test('the shipped file lists it as an operator setting, with no default', () => {
+    const shipped = loadAppSettings();
+    expect(shipped.operatorSettings).toContain('CORS_ALLOW_ORIGIN');
+    expect(shipped.operatorDefaults ?? {}).not.toHaveProperty('CORS_ALLOW_ORIGIN');
+    expect(shipped.setByStack).not.toHaveProperty('CORS_ALLOW_ORIGIN');
+    expect(shipped.derivedByStack).not.toContain('CORS_ALLOW_ORIGIN');
+  });
+
+  test.each([
+    ['one origin', 'https://chat.example.com'],
+    ['a list', 'https://chat.example.com;https://chat.example.org'],
+    ['a list, passed as written', 'a;b'],
+  ])('checkedAppEnv passes %s unchanged', (_what, value) => {
+    expect(checkedAppEnv({ CORS_ALLOW_ORIGIN: value }, {})).toEqual({ CORS_ALLOW_ORIGIN: value });
+  });
+
+  test('an origin with credentials in it is refused, as for any operator setting', () => {
+    expect(() => checkedAppEnv({ CORS_ALLOW_ORIGIN: 'https://user:example-value@chat.example.com' }, {}))
+      .toThrow('appEnv.CORS_ALLOW_ORIGIN: the value is a URL with credentials in it');
   });
 });

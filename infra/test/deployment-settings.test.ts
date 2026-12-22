@@ -276,6 +276,20 @@ describe('the pool\'s settings', () => {
       .toThrow('passwordMinLength must be 24 or less with metering=on');
     expect(checkedAuthSettings({ passwordMinLength: 25 }, { metering: false }).passwordMinLength).toBe(25);
   });
+
+  test('with the served check on, the pool is one its user can sign in to with a password of 24', () => {
+    const check = { metering: false, servedCheck: true };
+    expect(checkedAuthSettings({ passwordMinLength: 24 }, check).passwordMinLength).toBe(24);
+    expect(() => checkedAuthSettings({ passwordMinLength: 25 }, check))
+      .toThrow('passwordMinLength must be 24 or less with servedCheck=on, the length of the served check\'s password, got 25.');
+    expect(() => checkedAuthSettings({ mfa: 'required' }, check))
+      .toThrow('mfa must be optional with servedCheck=on');
+    // With metering on as well, the module's message comes first, as before.
+    expect(() => checkedAuthSettings({ mfa: 'required' }, { metering: true, servedCheck: true }))
+      .toThrow('mfa must be optional with metering=on');
+    expect(checkedAuthSettings({ passwordMinLength: 25, mfa: 'required' }, { metering: false, servedCheck: false }))
+      .toEqual({ passwordMinLength: 25, mfa: 'required' });
+  });
 });
 
 describe('the admin API\'s limits', () => {
@@ -348,11 +362,20 @@ describe('the web search settings', () => {
   }, TIMEOUT);
 });
 
+describe('the browser origin setting (CORS_ALLOW_ORIGIN)', () => {
+  test('appEnv gives it to the task as written', () => {
+    const value = 'https://chat.example.com;https://chat.example.org';
+    const compute = synthesized([...OFFLINE_ARGS, '-c', 'metering=off', '-c', `appEnv=${JSON.stringify({ CORS_ALLOW_ORIGIN: value })}`])
+      .templates['OpenWebUI-Compute'];
+    expect(appEnvironment(compute).CORS_ALLOW_ORIGIN).toBe(value);
+  }, TIMEOUT);
+});
+
 describe('the guides', () => {
   const guide = read('docs', 'AWS_DEPLOYMENT_GUIDE.md');
   const infraReadme = read('infra', 'README.md');
 
-  test.each(['passwordMinLength', 'mfa', 'adminApiRateLimit', 'adminApiBurstLimit'])(
+  test.each(['passwordMinLength', 'mfa', 'adminApiRateLimit', 'adminApiBurstLimit', 'commandLineClientPort'])(
     'the deployment guide and the infra README name the setting %s',
     (name) => {
       expect(guide).toContain(`\`${name}\``);
@@ -364,6 +387,11 @@ describe('the guides', () => {
     expect(guide).toContain('`ENABLE_WEB_SEARCH=true`');
     expect(guide).toContain('`WEB_SEARCH_ENGINE=<engine>`');
     expect(read('docs', 'METERING.md')).toContain('/aws/vendedlogs/apigateway/open-webui-metering-admin');
+  });
+
+  test('the deployment guide names the browser origin setting and where its value is read', () => {
+    expect(guide).toContain('`CORS_ALLOW_ORIGIN=https://<your application\'s address>`');
+    expect(guide).toContain('Compute\nstack\'s `AppUrl` output');
   });
 
   test('the metering guide names the groups of the file', () => {

@@ -181,11 +181,14 @@ def probe_matrix(region, creds=None, max_workers=4, log=None):
 
     def probe(mid):
         hi = [{"role": "user", "content": "hi"}]
+        # `store: false` on the two OpenAI lanes: without it Amazon Bedrock
+        # keeps each answered Responses probe for 30 days in the account that
+        # ran it. The Messages lane has no such field.
         return mid, classify({
             "chat_completions": every(CHAT_PATHS, {
-                "model": mid, "messages": hi, "max_tokens": PROBE_MAX_TOKENS}),
+                "model": mid, "messages": hi, "max_tokens": PROBE_MAX_TOKENS, "store": False}),
             "responses": every(RESP_PATHS, {
-                "model": mid, "input": hi, "max_output_tokens": PROBE_MAX_TOKENS}),
+                "model": mid, "input": hi, "max_output_tokens": PROBE_MAX_TOKENS, "store": False}),
             "messages": every(MSG_PATHS, {
                 "model": mid, "anthropic_version": ANTHROPIC_BEDROCK_VERSION,
                 "max_tokens": PROBE_MAX_TOKENS, "messages": hi}),

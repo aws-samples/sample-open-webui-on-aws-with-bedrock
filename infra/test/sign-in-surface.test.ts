@@ -49,8 +49,11 @@ type Template = {
 };
 type Templates = Record<string, Template>;
 
-function synthAll(settings: { metering: 'on' | 'off'; selfSignUp?: 'on' | 'off'; gatewayGroupCheck?: 'on' | 'off' }): Templates {
+function synthAll(settings: {
+  metering: 'on' | 'off'; selfSignUp?: 'on' | 'off'; gatewayGroupCheck?: 'on' | 'off'; servedCheck?: 'on';
+}): Templates {
   const extraArgs = ['-c', `metering=${settings.metering}`];
+  if (settings.servedCheck) extraArgs.push('-c', `servedCheck=${settings.servedCheck}`);
   if (settings.selfSignUp) extraArgs.push('-c', `selfSignUp=${settings.selfSignUp}`);
   if (settings.gatewayGroupCheck) extraArgs.push('-c', `gatewayGroupCheck=${settings.gatewayGroupCheck}`);
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owui-sign-in-test-'));
@@ -450,18 +453,31 @@ describe('who can sign in', () => {
     }, 720_000);
   });
 
-  // The settings that make a client, all at once, with self-registration on
-  // and a federated provider on the application's client.
-  test('with every setting that makes a client, each of the three names its flows', () => {
+  // The served check (`servedCheck=on`, test/served-check.test.ts) adds a
+  // client the gateway trusts on a deployment without the module, with
+  // accounts nobody approved in the pool: it is held to the same rule.
+  test('with the served check on, its client is one more that only the deployment signs in through', () => {
+    const templates = synthAll({ metering: 'off', selfSignUp: 'on', servedCheck: 'on' });
+    const clients = gatewayClients(templates);
+    expect(clients).toHaveLength(2);
+    expect(clients.map(({ resource }) => publicWays(resource))).toEqual([[], []]);
+    expect(clients.map(({ resource }) => resource.Properties.ClientName)).toContain('served-check');
+  }, 240_000);
+
+  // The settings that make a client, all at once, with self-registration on:
+  // the module's two, the served check's and the command-line client.
+  test('with every setting that makes a client, each of the five names its flows', () => {
     const s = synthesize([
-      ...OFFLINE_ARGS, '-c', 'metering=on', '-c', 'selfSignUp=on',
-      '-c', 'appClientIdentityProviders=["ExampleProvider"]',
+      ...OFFLINE_ARGS, '-c', 'metering=on', '-c', 'servedCheck=on', '-c', 'selfSignUp=on',
+      '-c', 'appClientIdentityProviders=["ExampleProvider"]', '-c', 'commandLineClientPort=8976',
     ]);
     expect(s.status).toBe(0);
     expect(clientFlows(s.templates as Templates)).toEqual({
       'open-webui-app': APPLICATION_CLIENT,
+      'open-webui-cli': REFRESH_ONLY,
       'metering-canary': ADMIN_FLOW,
       'metering-console': REFRESH_ONLY,
+      'served-check': ADMIN_FLOW,
     });
   }, 240_000);
 
@@ -473,6 +489,16 @@ describe('who can sign in', () => {
       'dev-open-webui-app': APPLICATION_CLIENT,
       'dev-metering-canary': ADMIN_FLOW,
       'dev-metering-console': REFRESH_ONLY,
+    });
+  }, 240_000);
+
+  // `metering=detach` keeps the Gateway stack, and the canaries' client with it.
+  test('metering=detach keeps the canaries\' client, with its flows named', () => {
+    const s = synthesize([...OFFLINE_ARGS, '-c', 'metering=detach']);
+    expect(s.status).toBe(0);
+    expect(clientFlows(s.templates as Templates)).toEqual({
+      'open-webui-app': APPLICATION_CLIENT,
+      'metering-canary': ADMIN_FLOW,
     });
   }, 240_000);
 

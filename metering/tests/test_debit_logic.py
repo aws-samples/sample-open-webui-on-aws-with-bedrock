@@ -467,6 +467,46 @@ def test_model_with_no_price_row_settles_at_zero_flagged_unpriced(table):
     assert table.catalog_reads == 1
 
 
+def test_a_workspace_models_reply_is_charged_as_its_base_model_and_settles_its_estimate(table):
+    """Filter 1.6.0 sends a workspace model's reply under its base model, the
+    one the interceptor admitted, with the picked model's id beside it."""
+    table.open_estimate("mine", "alice", created_at=TS - 10, usd="0.02")
+    debit.handler(_usage(workspace_model="my-assistant"), None)
+    (ledger_key,) = table.ledger()
+    row = table.rows[ledger_key]
+    assert row["model"] == {"S": MODEL} and row["workspace_model"] == {"S": "my-assistant"}
+    assert row["price_source"] == {"S": "aws-published"} and row["unpriced"] == {"BOOL": False}
+    assert float(row["usd"]["N"]) == pytest.approx(USD) and table.counter()["used_usd"] == pytest.approx(USD)
+    assert table.rows[("EST#mine", "EST")]["state"] == {"S": "SETTLED"}
+    assert "UnpricedModel" not in table.metrics
+
+
+def test_the_same_reply_under_the_workspace_models_id_is_what_an_earlier_filter_left(table):
+    """Before 1.6.0: no price under that id, and the estimate stays open."""
+    table.open_estimate("mine", "alice", created_at=TS - 10, usd="0.02")
+    debit.handler(_usage(model="my-assistant"), None)
+    (ledger_key,) = table.ledger()
+    row = table.rows[ledger_key]
+    assert row["price_source"] == {"S": "unpriced"} and float(row["usd"]["N"]) == 0.0
+    assert "workspace_model" not in row
+    assert table.rows[("EST#mine", "EST")]["state"] == {"S": "OPEN"}
+
+
+@pytest.mark.parametrize("picked", [None, "", 7, ["my-assistant"], {"id": "my-assistant"}])
+def test_a_workspace_model_that_is_no_name_is_not_written(table, picked):
+    over = {} if picked is None else {"workspace_model": picked}
+    debit.handler(_usage(**over), None)
+    (ledger_key,) = table.ledger()
+    assert "workspace_model" not in table.rows[ledger_key]
+    assert float(table.rows[ledger_key]["usd"]["N"]) == pytest.approx(USD)
+
+
+def test_a_workspace_models_name_on_the_row_has_an_end(table):
+    debit.handler(_usage(workspace_model="a" * 300), None)
+    (ledger_key,) = table.ledger()
+    assert table.rows[ledger_key]["workspace_model"] == {"S": "a" * 256}
+
+
 def test_oldest_of_two_open_estimates_of_the_user_and_model_is_consumed(table):
     table.open_estimate("newer", "alice", created_at=TS - 5)
     table.open_estimate("older", "alice", created_at=TS - 50)

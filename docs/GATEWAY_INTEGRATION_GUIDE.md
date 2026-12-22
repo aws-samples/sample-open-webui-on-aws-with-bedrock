@@ -49,7 +49,9 @@ system topology.
    the deployment's Cognito discovery metadata and allowed app client and,
    with the group check on (the default, `gatewayGroupCheck`), accepts only a
    token whose `cognito:groups` holds one of the application's role groups
-   (`OAUTH_ALLOWED_ROLES`); any other is answered 403 `insufficient_scope`.
+   (`OAUTH_ALLOWED_ROLES`) or, where the deployment has them, the group of
+   the metering canaries or of the served check; any other is answered 403
+   `insufficient_scope`.
 5. The gateway execution role signs the outbound Mantle request. This role—not
    a Cognito user IAM principal—is the AWS caller at that boundary.
 6. The Claude pipe performs one material exception: its model-discovery hook has
@@ -79,7 +81,7 @@ additional controls; it is not evidence that those controls already exist.
 | Lane | Seeded integration | Request path | Discovery source |
 |---|---|---|---|
 | **Chat Completions** | Native connection prefix `gw`, `auth_type: system_oauth` | `/inference/v1/chat/completions` | Interceptor returns the `chat_completions` list selected by `x-models-flavor`. |
-| **Responses** | Native connection prefix `gwr`, `api_type: responses`, `system_oauth` | `/inference/v1/responses` | Interceptor returns the `responses` list selected by `x-models-flavor`. |
+| **Responses** | Native connection prefix `gwr`, `api_type: responses`, `system_oauth`; the seeded default request parameters say `store: false` ([what Amazon Bedrock keeps otherwise](AWS_DEPLOYMENT_GUIDE.md#gwr-store)) | `/inference/v1/responses` | Interceptor returns the `responses` list selected by `x-models-flavor`. |
 | **Anthropic Messages** | Global `gateway_anthropic` manifold pipe | `/inference/v1/messages` | Pipe signs a direct `/v1/models` catalog read, keeps available `anthropic.*` IDs, and applies its optional exact-ID allowlist. |
 
 ![The live Open WebUI model picker showing Claude models and gateway-qualified Bedrock models from the capability-filtered catalog.](images/open-webui-bedrock-models.png)
@@ -348,7 +350,12 @@ contract—including what ENFORCE refuses and what OBSERVE forwards—is owned b
 
 The pipe reads Mantle directly with the Fargate task role for discovery. Check
 its task-role permissions, region, egress, and ECS logs. An empty result can be
-a valid regional catalog result.
+a valid regional catalog result. When discovery fails, the lane holds one entry
+named `Claude gateway discovery failed (…)` with the class of the error
+(`ConnectionError`, `HTTPError`); the error's text, which names the host asked
+and its Region, is in `/ecs/open-webui` in a line that starts
+`gateway_anthropic: discovery failed:` (from version 1.2.1 of the pipe; before
+it the entry's name held that text).
 
 ### Model lists but invocation fails
 

@@ -9,6 +9,11 @@
  * the real script against stand-ins for `aws`, `npx` and `npm` that record
  * every call, and hold it to what it is now: it prepares the input, runs
  * `cdk deploy`, and reads the stacks' outputs only from the file cdk wrote.
+ *
+ * One group runs the CDK CLI of infra/node_modules and the application
+ * itself in place of the `npx` stand-in, up to `cdk deploy` and with no
+ * credentials: what the CLI does with an application is not the stand-in's
+ * to say (`realCdk`).
  */
 import { spawn, spawnSync } from 'child_process';
 import { createHash } from 'crypto';
@@ -40,17 +45,50 @@ case "$*" in
       denied)  echo "An error occurred (AccessDeniedException) when calling the GetParameter operation" >&2; exit 254;;
       *)       echo "$STUB_BOOTSTRAP";;
     esac;;
+  # The image the Compute stack has: read only when its template has the service stopped.
+  *"cloudformation describe-stacks"*AppImageUri*)
+    [ "\${STUB_DEPLOYED_IMAGE:-}" = denied ] && { echo "An error occurred (AccessDenied) when calling the DescribeStacks operation" >&2; exit 254; }
+    echo "\${STUB_DEPLOYED_IMAGE:-None}";;
   *"cloudformation describe-stacks"*)
     case "\${STUB_COMPUTE:-missing}" in
       missing) echo "An error occurred (ValidationError) when calling the DescribeStacks operation: Stack with id X does not exist" >&2; exit 254;;
       denied)  echo "An error occurred (AccessDenied) when calling the DescribeStacks operation" >&2; exit 254;;
       *)       echo "$STUB_COMPUTE";;
     esac;;
+  # The DesiredCount of the service in the Compute stack's template, as --output text gives it.
+  *"cloudformation get-template"*)
+    # 'denied' is this read's own (STUB_SERVICE_COUNT): a denied describe-stacks is the address read's test.
+    [ "\${STUB_SERVICE_COUNT:-1}" = denied ] && { echo "An error occurred (AccessDenied) when calling the GetTemplate operation" >&2; exit 254; }
+    case "\${STUB_COMPUTE:-missing}" in
+      missing) echo "An error occurred (ValidationError) when calling the GetTemplate operation: Stack with id X does not exist" >&2; exit 254;;
+      *)       echo "\${STUB_SERVICE_COUNT:-1}";;
+    esac;;
+  # The Region's VPC Block Public Access: the mode and whether exclusions may be made, as --output text gives them.
+  *"ec2 describe-vpc-block-public-access-options"*)
+    case "\${STUB_VPC_BPA:-off}" in
+      denied)  echo "An error occurred (UnauthorizedOperation) when calling the DescribeVpcBlockPublicAccessOptions operation" >&2; exit 254;;
+      unknown) echo "aws: error: argument operation: Invalid choice, valid choices are:" >&2; exit 252;;
+      *)       printf '%s\t%s\n' "\${STUB_VPC_BPA:-off}" "\${STUB_VPC_BPA_EXCLUSIONS:-allowed}";;
+    esac;;
+  # The network stack's VPC ("None": no such stack), its private subnets (one line, as --output text
+  # gives a list) and the Region's allow-bidirectional exclusions (a line each: id, ARN, State).
+  *"ec2 describe-vpcs"*)
+    [ "\${STUB_VPC:-None}" = denied ] && { echo "An error occurred (UnauthorizedOperation) when calling the DescribeVpcs operation" >&2; exit 254; }
+    echo "\${STUB_VPC:-None}";;
+  *"ec2 describe-vpc-block-public-access-exclusions"*)
+    [ "\${STUB_EXCLUSIONS:-}" = denied ] && { echo "An error occurred (UnauthorizedOperation) when calling the DescribeVpcBlockPublicAccessExclusions operation" >&2; exit 254; }
+    [ -n "\${STUB_EXCLUSIONS:-}" ] && echo "$STUB_EXCLUSIONS"
+    exit 0;;
+  *"ec2 describe-subnets"*)
+    [ "\${STUB_SUBNETS:-}" = denied ] && { echo "An error occurred (UnauthorizedOperation) when calling the DescribeSubnets operation" >&2; exit 254; }
+    [ -n "\${STUB_SUBNETS:-}" ] && echo "$STUB_SUBNETS"
+    exit 0;;
   *) echo "unexpected aws call: $*" >&2; exit 97;;
 esac
 `,
   npx: `#!/bin/bash
 echo "npx $*" >> "$STUB_LOG"
+all=("$@")
 [ "$1" = "--no-install" ] && shift
 if [ "$1" = "cdk" ] && [ "$2" = "deploy" ]; then
   out=""; prev=""
@@ -59,6 +97,8 @@ if [ "$1" = "cdk" ] && [ "$2" = "deploy" ]; then
   env | grep '^AWS_' > "$STUB_LOG.env"
   exit "\${STUB_DEPLOY_RC:-0}"
 fi
+# A run with the CLI of infra/node_modules (realCdk): every other call is the real npx's.
+[ -n "$STUB_REAL_NPX" ] && exec "$STUB_REAL_NPX" "\${all[@]}"
 # The pinned CLI's bootstrap template, as far as the script reads it: the
 # version sits under the resource CdkBootstrapVersion, after another Value.
 if [ "$1" = "cdk" ] && [ "$2" = "bootstrap" ] && [ "$3" = "--show-template" ]; then
@@ -114,6 +154,10 @@ function outputs(prefix: string, host = HOST): string {
 
 function run(opts: {
   args?: string[]; env?: string; config?: Record<string, any>; compute?: string; stubOutputs?: string;
+  /** The DesiredCount of the service in the deployed Compute stack's template ('0': stopped by its stack), or 'denied'. */
+  serviceCount?: string;
+  /** The Compute stack's output AppImageUri, or 'denied'. */
+  deployedImage?: string;
   /** Exit status of the stand-in `cdk deploy`. */
   deployRc?: number;
   /** Replaces scripts/resolve-owui-image.py, which asks the network for a tag's digest. */
@@ -144,6 +188,11 @@ function run(opts: {
   /** Deploy with this named profile, whose exported credentials are `creds`. */
   profile?: string;
   creds?: string;
+  /**
+   * `npx` runs the CLI of infra/node_modules, and that CLI the application itself, for
+   * everything but `cdk deploy`; `aws`, `npm` and pip stay stand-ins. The run has no credentials.
+   */
+  realCdk?: boolean;
 }): Run {
   const dir = opts.dir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-script-'));
   for (const d of ['bin', 'infra', 'scripts', 'config', 'gateway/refresher']) {
@@ -159,6 +208,7 @@ function run(opts: {
   for (const [name, body] of Object.entries(STUBS)) {
     fs.writeFileSync(path.join(dir, 'bin', name), body, { mode: 0o755 });
   }
+  if (opts.realCdk) realInfra(path.join(dir, 'infra'));
   if (opts.resolver) fs.writeFileSync(path.join(dir, 'scripts', 'resolve-owui-image.py'), opts.resolver);
   fs.writeFileSync(path.join(dir, '.env'), opts.env ?? '');
   for (const [file, text] of Object.entries(opts.files ?? {})) fs.writeFileSync(path.join(dir, file), text);
@@ -190,9 +240,13 @@ function run(opts: {
       STUB_CLI_BOOTSTRAP: opts.cliBootstrap ?? '34',
       STUB_REAL_TEMPLATE: REAL_TEMPLATE,
       STUB_NPM_RC: String(opts.npmRc ?? 0),
+      STUB_REAL_NPX: opts.realCdk ? REAL_NPX : '',
+      ...(opts.realCdk ? NO_CREDENTIALS : {}),
       ...(opts.extraEnv ?? {}),
       STUB_LOG: log,
       STUB_COMPUTE: opts.compute ?? 'missing',
+      STUB_SERVICE_COUNT: opts.serviceCount ?? '1',
+      STUB_DEPLOYED_IMAGE: opts.deployedImage ?? '',
       STUB_OUTPUTS: opts.stubOutputs ?? outputs('OpenWebUI-'),
       STUB_DEPLOY_RC: String(opts.deployRc ?? 0),
       STUB_PIP_RC: String(opts.pipRc ?? 0),
@@ -215,6 +269,24 @@ function run(opts: {
         .map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]),
     ),
   };
+}
+
+const REAL_NPX = spawnSync('bash', ['-c', 'command -v npx'], { encoding: 'utf-8' }).stdout.trim();
+// No credentials from the machine either (the rest of a run's environment is written out), and nothing sent.
+const NO_CREDENTIALS = { AWS_EC2_METADATA_DISABLED: 'true', CDK_DISABLE_CLI_TELEMETRY: 'true', CI: 'true' };
+
+/**
+ * Makes `infra` the application as the repository has it: its cdk.json and its code are
+ * copies, so that it reads the settings of this directory and not the checkout's
+ * (bin/app.ts looks beside itself); the installed packages are the checkout's.
+ */
+function realInfra(infra: string): void {
+  fs.mkdirSync(infra, { recursive: true });
+  fs.copyFileSync(path.join(REPO, 'infra', 'cdk.json'), path.join(infra, 'cdk.json'));
+  for (const d of ['bin', 'lib']) fs.cpSync(path.join(REPO, 'infra', d), path.join(infra, d), { recursive: true });
+  for (const f of ['node_modules', 'package.json', 'tsconfig.json']) {
+    if (!fs.existsSync(path.join(infra, f))) fs.symlinkSync(path.join(REPO, 'infra', f), path.join(infra, f));
+  }
 }
 
 const REAL_TEMPLATE = path.join(REPO, 'infra', 'node_modules', 'aws-cdk', 'lib', 'api', 'bootstrap', 'bootstrap-template.yaml');
@@ -285,6 +357,63 @@ describe('deploy.sh ends at cdk deploy', () => {
     expect(deploys(r)).toHaveLength(1);
     expect(deploys(r)[0]).not.toMatch(/appHost/);
     expect(r.calls.filter((c) => c.includes('describe-stacks'))).toEqual([]);
+  });
+
+  test('--metering-detach deploys the step between metering on and off, and says what is left to do', () => {
+    const base = { config: { appHost: HOST, openWebuiImage: DIGEST } };
+    const flag = run({ ...base, args: ['--metering-detach'] });
+    expect(flag.status).toBe(0);
+    expect(deploys(flag)).toHaveLength(1);
+    expect(deploys(flag)[0]).toContain('-c metering=detach');
+    // Nothing of the module is built for it: npm runs what a deploy without metering runs.
+    const npm = (r: Run) => r.calls.filter((c) => c.startsWith('npm '));
+    expect(npm(flag)).toEqual(npm(run(base)));
+    expect(flag.out).not.toContain('Building metering admin console');
+    // (A deploy with metering does build it: here, where there is no console, it stops there.)
+    expect(run({ ...base, args: ['--metering'] }).out).toContain('Building metering admin console');
+    // The summary says which step this is, and the end names the two that follow.
+    expect(flag.out).toMatch(/Metering:.*detach: step 1 of 3/);
+    expect(flag.out).toMatch(/step 2 of 3: delete OpenWebUI-Metering \(docs\/METERING\.md/);
+    expect(flag.out).toMatch(/step 3 of 3/);
+    // The redeploy command it prints is step 3: it does not repeat the option.
+    expect(flag.out).toMatch(/Redeploy/);
+    expect(flag.out).not.toMatch(/Redeploy.*--metering/);
+
+    const env = run({ ...base, env: 'METERING=detach\n' });
+    expect(env.status).toBe(0);
+    expect(deploys(env)[0]).toContain('-c metering=detach');
+
+    // METERING=on still in the file: the plain deploy of step 3 would wire the module again.
+    // The run stops before anything is deployed and says which line to take out.
+    const both = run({ ...base, args: ['--metering-detach'], env: 'METERING=on\n' });
+    expect(both.status).not.toBe(0);
+    expect(both.out).toContain('sets METERING=on, and this run takes the module out');
+    expect(deploys(both)).toHaveLength(0);
+    // The other way the flag wins over the file, as for every option.
+    const back = run({ ...base, args: ['--metering'], env: 'METERING=detach\n' });
+    expect(back.out).toContain('Building metering admin console');
+    expect(back.out).not.toContain('step 1 of 3');
+
+    // A named environment: its own stack.
+    const dev = run({
+      args: ['--metering-detach', '--environment', 'dev'],
+      config: { devOpenWebuiImage: DIGEST }, compute: HOST, stubOutputs: outputs('OpenWebUI-Dev-'),
+    });
+    expect(dev.status).toBe(0);
+    expect(deploys(dev)[0]).toContain('-c metering=detach');
+    expect(deploys(dev)[0]).toContain('-c environment=dev');
+    expect(dev.out).toMatch(/step 2 of 3: delete OpenWebUI-Dev-Metering/);
+
+    // A plain deploy says nothing of the steps.
+    const plain = run(base);
+    expect(plain.status).toBe(0);
+    expect(deploys(plain)[0]).toContain('-c metering=off');
+    expect(plain.out).not.toMatch(/of 3/);
+
+    const wrong = run({ ...base, env: 'METERING=detatch\n' });
+    expect(wrong.status).not.toBe(0);
+    expect(wrong.out).toContain("(got 'detatch')");
+    expect(deploys(wrong)).toHaveLength(0);
   });
 
   test('the web ACL is off unless --waf or WAF=on asks for it, and every deploy says which', () => {
@@ -362,12 +491,87 @@ describe('deploy.sh ends at cdk deploy', () => {
     ['--image', { args: ['--stopped', '--image', OTHER_DIGEST] }],
     ['--image-latest', { args: ['--stopped', '--image-latest'], resolver: RESOLVER_STUB }],
     ['OPEN_WEBUI_IMAGE in .env', { args: ['--stopped'], env: `OPEN_WEBUI_IMAGE=${OTHER_DIGEST}\n` }],
-  ])('--stopped beside another image (%s) is refused, and the pin stays', (_what, opts) => {
-    const r = run({ ...opts, config: { appHost: HOST, openWebuiImage: DIGEST } });
-    expect(r.status).not.toBe(0);
-    expect(r.out).toContain('keeps the pinned image, and this run names another');
-    expect(deploys(r)).toEqual([]);
-    expect(r.config.openWebuiImage).toBe(DIGEST);
+  ])('--stopped beside another image (%s) is refused while the service runs, and the pin stays', (_what, opts) => {
+    for (const serviceCount of ['1', '2']) {
+      const r = run({ ...opts, config: { appHost: HOST, openWebuiImage: DIGEST }, compute: HOST, serviceCount });
+      expect(r.status).not.toBe(0);
+      expect(r.out).toContain('keeps the pinned image while the service runs, and this run names another');
+      expect(deploys(r)).toEqual([]);
+      expect(r.config.openWebuiImage).toBe(DIGEST);
+    }
+  });
+
+  // The order of a release that forbids mixed versions: the image changes while the service is
+  // stopped, in a run that keeps it stopped; the run that starts it changes no image.
+  test('once the service is stopped, --stopped registers the new image, and a run without --stopped may not change it', () => {
+    const base = { config: { appHost: HOST, openWebuiImage: DIGEST }, compute: HOST, serviceCount: '0', deployedImage: DIGEST };
+    const under = run({ ...base, args: ['--stopped', '--image', OTHER_DIGEST] });
+    expect(under.status).toBe(0);
+    expect(under.out).toContain('the new image is registered under a count of 0');
+    expect(deploys(under)[0]).toContain('-c serviceStopped=on');
+    expect(deploys(under)[0]).toContain(`-c openWebuiImage=${OTHER_DIGEST}`);
+    expect(under.config.openWebuiImage).toBe(OTHER_DIGEST);
+    expect(under.calls.filter((c) => c.includes('cloudformation get-template'))[0]).toContain('--stack-name OpenWebUI-Compute');
+    // A run that keeps the service stopped does not need the deployed image.
+    expect(under.calls.some((c) => c.includes('AppImageUri'))).toBe(false);
+    // The start: the stack has the new image, so the count is the only change.
+    const start = run({ dir: under.dir, serviceCount: '0', compute: HOST, deployedImage: OTHER_DIGEST });
+    expect(start.status).toBe(0);
+    expect(deploys(start).at(-1)).toContain('-c serviceStopped=off');
+    expect(deploys(start).at(-1)).toContain(`-c openWebuiImage=${OTHER_DIGEST}`);
+
+    // What the one run of the path did: the count and the image in one update.
+    const both = run({ ...base, args: ['--image', OTHER_DIGEST] });
+    expect(both.status).not.toBe(0);
+    expect(both.out).toContain('this run would start it and change its image at once');
+    expect(both.out).toContain('run this with --stopped first');
+    expect(both.out).toContain('To start the deployed image instead');
+    expect(deploys(both)).toEqual([]);
+    // The same when the pin moved in a deploy that failed and rolled back: the stack's image decides, not the pin.
+    const rolledBack = run({ config: { appHost: HOST, openWebuiImage: OTHER_DIGEST }, compute: HOST, serviceCount: '0', deployedImage: DIGEST });
+    expect(rolledBack.status).not.toBe(0);
+    expect(rolledBack.out).toContain(`deployed: ${DIGEST}`);
+    expect(rolledBack.out).toContain(`named:    ${OTHER_DIGEST}`);
+    expect(deploys(rolledBack)).toEqual([]);
+    // A stop taken back on the same image starts the service.
+    const back = run({ config: base.config, compute: HOST, serviceCount: '0', deployedImage: DIGEST });
+    expect(back.status).toBe(0);
+    expect(deploys(back)[0]).toContain('-c serviceStopped=off');
+  });
+
+  test('every run reads whether the Compute stack has the service stopped: a read that fails stops the run, no stack is nothing to stop', () => {
+    const config = { appHost: HOST, openWebuiImage: DIGEST };
+    const denied = run({ config, compute: HOST, serviceCount: 'denied' });
+    expect(denied.status).not.toBe(0);
+    expect(denied.out).toContain('Could not read OpenWebUI-Compute to see whether its service is stopped');
+    expect(deploys(denied)).toEqual([]);
+    const image = run({ config, compute: HOST, serviceCount: '0', deployedImage: 'denied' });
+    expect(image.status).not.toBe(0);
+    expect(image.out).toContain('A run must not start a stopped service and change its image at once');
+    expect(deploys(image)).toEqual([]);
+    const none = run({ config, compute: 'missing', args: ['--image', OTHER_DIGEST] });
+    expect(none.status).toBe(0);
+    expect(deploys(none)[0]).toContain(`-c openWebuiImage=${OTHER_DIGEST}`);
+    // An answer that is no count is not read as a running service.
+    for (const serviceCount of ['None', 'null']) {
+      const odd = run({ config, compute: HOST, serviceCount, args: ['--image', OTHER_DIGEST] });
+      expect(odd.status).not.toBe(0);
+      expect(odd.out).toContain('no ECS service with a DesiredCount that is a number');
+      expect(deploys(odd)).toEqual([]);
+      expect(odd.config.openWebuiImage).toBe(DIGEST);
+    }
+    // A plain run reads it too, and --network-only, which deploys no service, does not.
+    const plain = run({ config, compute: HOST });
+    expect(plain.status).toBe(0);
+    expect(plain.calls.filter((c) => c.includes('cloudformation get-template'))).toHaveLength(1);
+    const net = run({ config, compute: HOST, serviceCount: '0', args: ['--network-only', '--image', OTHER_DIGEST] });
+    expect(net.calls.some((c) => c.includes('cloudformation get-template'))).toBe(false);
+    expect(net.out).not.toContain('would start it and change its image at once');
+    // An upgrade of a running service goes on as before; --environment names the stack.
+    const dev = run({ args: ['--environment', 'dev', '--image', OTHER_DIGEST], config: { devAppHost: HOST, devOpenWebuiImage: DIGEST }, compute: HOST, stubOutputs: outputs('OpenWebUI-Dev-') });
+    expect(dev.status).toBe(0);
+    expect(dev.calls.filter((c) => c.includes('cloudformation get-template'))[0]).toContain('--stack-name OpenWebUI-Dev-Compute');
+    expect(dev.calls.some((c) => c.includes('AppImageUri'))).toBe(false);
   });
 
   test('--stopped with the pinned image named again is the stop', () => {
@@ -1034,9 +1238,77 @@ describe('deploy.sh installs the lock file and bootstraps only when the account 
   ])('an account %s is bootstrapped before the deploy', (_what, accountBootstrap, cliBootstrap) => {
     const r = run({ config: saved, bootstrap: 'check', accountBootstrap, cliBootstrap });
     expect(r.status).toBe(0);
-    expect(bootstraps(r)).toEqual(['npx cdk bootstrap aws://111111111111/us-east-1']);
+    // The last argument is the empty --app.
+    expect(bootstraps(r)).toEqual(['npx cdk bootstrap aws://111111111111/us-east-1 --app ']);
     expect(before(r, 'npx cdk bootstrap aws://', 'npx cdk deploy')).toBe(true);
     expect(deploys(r)).toHaveLength(1);
+  });
+
+  test('a profile goes to cdk bootstrap after the empty --app', () => {
+    const r = run({ config: saved, bootstrap: 'check', profile: 'work', creds: 'export AWS_ACCESS_KEY_ID=AKIAEXAMPLE\nexport AWS_SECRET_ACCESS_KEY=example\n' });
+    expect(r.status).toBe(0);
+    expect(bootstraps(r)).toEqual(['npx cdk bootstrap aws://111111111111/us-east-1 --app  --profile work']);
+  });
+
+  // The stand-in cannot say what the CLI does with an application. These runs
+  // have the CLI the lock file installs and the application itself, as a first
+  // deployment has them: no address, no image, no bootstrap in the account.
+  // They have no credentials either, so the CLI ends at its first call to AWS:
+  // past the application, and before anything is made.
+  describe('cdk bootstrap builds no application (the pinned CLI itself)', () => {
+    const NO_ADDRESS = 'No application address';
+    const FIRST_AWS_CALL = 'Need to perform AWS calls for account 111111111111, but no credentials have been configured';
+
+    test.each([
+      ['infra/cdk.json', {}, {}],
+      // Alone: beside infra/cdk.json's, the CLI never took this one.
+      ['~/.cdk.json', { 'infra/cdk.json': '{}', '.cdk.json': '{"app": "echo RAN-HOME-APP; exit 7"}' }, {}],
+      ['CDK_APP too', {}, { CDK_APP: 'echo RAN-ENV-APP; exit 8' }],
+    ])('with an application named in %s, deploy.sh gets as far as the CLI\'s first AWS call', (_what, files, extraEnv) => {
+      const r = run({ realCdk: true, bootstrap: 'check', accountBootstrap: 'missing', files, extraEnv });
+      expect(r.out).not.toContain(NO_ADDRESS);
+      expect(r.out).not.toContain('No Open WebUI image given');
+      expect(r.out).not.toMatch(/RAN-(HOME|ENV)-APP|Subprocess exited/);
+      // The CLI gave its template's version with the application named, too.
+      expect(r.out).toMatch(/bootstrapping \(version \d+\)/);
+      expect(r.out).toContain(FIRST_AWS_CALL);
+      expect(r.status).not.toBe(0);
+      expect(r.out).not.toContain('CDK bootstrap complete');
+      expect(deploys(r)).toEqual([]);
+    }, 120_000);
+
+    // With CDK_VERBOSE the CLI prints each settings file it took, and the settings it works with.
+    const QUALIFIER = { '@aws-cdk/core:bootstrapQualifier': 'team1' };
+    const withQualifier = JSON.parse(fs.readFileSync(path.join(REPO, 'infra', 'cdk.json'), 'utf-8'));
+    Object.assign(withQualifier.context, QUALIFIER);
+    test.each([
+      ['infra/cdk.json', 'cdk.json', { 'infra/cdk.json': JSON.stringify(withQualifier) }],
+      ['infra/cdk.context.json', 'cdk.context.json', { 'infra/cdk.context.json': JSON.stringify(QUALIFIER) }],
+      ['~/.cdk.json', '~/.cdk.json', { '.cdk.json': JSON.stringify({ context: QUALIFIER }) }],
+    ])('a qualifier set in %s: the CLI that bootstraps took that file, and has no application', (_what, label, files: Record<string, string>) => {
+      const r = run({ realCdk: true, bootstrap: 'check', accountBootstrap: 'missing', files, extraEnv: { CDK_VERBOSE: '1' } });
+      expect(r.out).toContain('(/cdk-bootstrap/team1/version)');
+      const settings = /merged settings: \{\n([\s\S]*?)\n\}/.exec(r.out);
+      expect(settings).not.toBeNull();
+      expect(settings![1]).toMatch(/^ {2}app: '',$/m);
+      // The file's own block: its lines are indented, up to the brace that closes it.
+      const took = new RegExp(`\\] ${label.replace(/[.]/g, '\\.')}: \\{\\n(?: .*\\n)*? +"@aws-cdk/core:bootstrapQualifier": "team1"`);
+      expect(r.out).toMatch(took);
+      expect(r.out).not.toContain(NO_ADDRESS);
+      expect(r.out).toContain(FIRST_AWS_CALL);
+    }, 120_000);
+
+    test('the same CLI in the same directory, without the empty --app, builds the application and stops there', () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deploy-script-'));
+      realInfra(path.join(dir, 'infra'));
+      const r = spawnSync(REAL_NPX, ['cdk', 'bootstrap', 'aws://111111111111/us-east-1'], {
+        cwd: path.join(dir, 'infra'), encoding: 'utf-8',
+        env: { PATH: process.env.PATH, HOME: dir, CDK_DEFAULT_ACCOUNT: '111111111111', CDK_DEFAULT_REGION: 'us-east-1', ...NO_CREDENTIALS },
+      });
+      expect(r.status).not.toBe(0);
+      expect(`${r.stdout}\n${r.stderr}`).toContain(NO_ADDRESS);
+      expect(`${r.stdout}\n${r.stderr}`).not.toContain(FIRST_AWS_CALL);
+    }, 120_000);
   });
 
   test('--bootstrap runs it on an account that is up to date, without the read', () => {
@@ -1082,6 +1354,473 @@ describe('deploy.sh installs the lock file and bootstraps only when the account 
       expect(help).toMatch(new RegExp(`^  ${flag} `, 'm'));
     }
     expect(guide).not.toContain('bootstraps the target account/region unless skipped');
+  });
+});
+
+describe('deploy.sh reads VPC Block Public Access before it makes anything', () => {
+  const saved = { openWebuiImage: DIGEST, appHost: HOST };
+  const VPC = 'vpc-0123456789abcdef0';
+  const EXCLUSION = 'vpcbpa-exclude-0123456789abcdef0';
+  const script = fs.readFileSync(path.join(REPO, 'deploy.sh'), 'utf-8');
+  const modeReads = (r: Run) => r.calls.filter((c) => c.includes('describe-vpc-block-public-access-options'));
+  const exclusionReads = (r: Run) => r.calls.filter((c) => c.includes('describe-vpc-block-public-access-exclusions'));
+  /** Nothing was written or made: no config file, no install, no bootstrap, no deploy.
+   *  (The preflight's read of the pinned CDK version is the one npx call before the check.) */
+  const nothingMade = (r: Run) => {
+    expect(r.calls.filter((c) => !c.startsWith('aws ') && c !== 'npx --no-install cdk --version')).toEqual([]);
+    expect(r.calls.filter((c) => /cloudformation (create|update|delete)|ecr |s3 /.test(c))).toEqual([]);
+    expect(fs.existsSync(path.join(r.dir, 'infra', 'deploy.config.json'))).toBe(false);
+  };
+  const subnetReads = (r: Run) => r.calls.filter((c) => c.includes('describe-subnets'));
+  // The two private subnets of the network stack, and a line of the exclusions' read.
+  const SUBNETS = ['subnet-0aaaaaaaaaaaaaaa1', 'subnet-0bbbbbbbbbbbbbbb2'];
+  const exclusion = (id: string, of: string, state = 'create-complete') =>
+    `${id}\tarn:aws:ec2:us-east-1:111111111111:${of.startsWith('vpc-') ? 'vpc' : 'subnet'}/${of}\t${state}`;
+  const BOTH = SUBNETS.map((subnet, i) => exclusion(`vpcbpa-exclude-0123456789abcde${i}0`, subnet));
+  /** The block is on, the network stack is there: its VPC and its two private subnets. */
+  const on = { STUB_VPC_BPA: 'block-ingress', STUB_VPC: VPC, STUB_SUBNETS: SUBNETS.join('\t') };
+  const ERROR_TEXT = "You can't update an endpoint group that has endpoints in a subnet with Block Public Access enabled";
+
+  test('off: one read, in the deployment\'s Region, before anything else is made, and the deploy goes on', () => {
+    const r = run({ config: saved, bootstrap: 'check' });
+    expect(r.status).toBe(0);
+    expect(modeReads(r)).toHaveLength(1);
+    expect(modeReads(r)[0]).toContain('--region us-east-1');
+    expect(r.out).toContain('VPC Block Public Access is off');
+    // Only the mode is read: nothing asks for the VPC or for exclusions.
+    expect(r.calls.filter((c) => c.includes('describe-vpcs'))).toEqual([]);
+    expect(exclusionReads(r)).toEqual([]);
+    const at = r.calls.indexOf(modeReads(r)[0]);
+    for (const made of ['npm ci', 'npx cdk bootstrap aws://', 'npx cdk deploy']) {
+      const first = r.calls.findIndex((c) => c.startsWith(made));
+      expect(first).toBeGreaterThan(at);
+    }
+    expect(deploys(r)).toHaveLength(1);
+    expect(deploys(r)[0]).toContain('--all');
+  });
+
+  test.each(['block-ingress', 'block-bidirectional'])('%s and no network stack yet: stops before anything is made and says what would fail and what to do', (mode) => {
+    const r = run({ args: ['--image', DIGEST], extraEnv: { STUB_VPC_BPA: mode } });
+    expect(r.status).toBe(1);
+    nothingMade(r);
+    expect(r.out).toContain(`InternetGatewayBlockMode: ${mode}`);
+    expect(r.out).toContain('OpenWebUI-Compute, the last stack');
+    expect(r.out).toContain('CloudFront VPC origin');
+    expect(r.out).toContain(ERROR_TEXT);
+    expect(r.out).toContain('There is no OpenWebUI-Network yet');
+    expect(r.out).toContain('--network-only');
+    expect(r.out).toContain('create-vpc-block-public-access-exclusion');
+    expect(r.out).toContain('--internet-gateway-exclusion-mode allow-bidirectional');
+    expect(r.out).toContain('--ignore-vpc-block-public-access');
+    expect(r.out).not.toContain('Deployment Summary');
+    // The command the steps give: each private subnet under block-ingress, as measured; the VPC under
+    // block-bidirectional, where the NAT gateways in the public subnets are blocked too (AWS's statement).
+    expect(r.out).toContain(mode === 'block-ingress' ? '--subnet-id <a private subnet>' : '--vpc-id <the VPC>');
+    expect(r.out).not.toContain(mode === 'block-ingress' ? '--vpc-id' : '--subnet-id');
+    expect(r.out).toContain('prints the VPC and');
+    // With no VPC there is no exclusion or subnet to look for.
+    expect(exclusionReads(r)).toEqual([]);
+    expect(subnetReads(r)).toEqual([]);
+  });
+
+  test('on, and the account may not make exclusions: says so, and offers no exclusion', () => {
+    const r = run({ config: saved, extraEnv: { STUB_VPC_BPA: 'block-ingress', STUB_VPC_BPA_EXCLUSIONS: 'not-allowed' } });
+    expect(r.status).toBe(1);
+    expect(deploys(r)).toEqual([]);
+    expect(r.out).toContain('ExclusionsAllowed: not-allowed');
+    expect(r.out).toContain('an account or Region where the mode is off');
+    expect(r.out).not.toContain('create-vpc-block-public-access-exclusion');
+    expect(r.out).not.toContain('with --network-only added');
+  });
+
+  test('block-ingress, the network stack is there and nothing is excluded: stops and names each private subnet in a command', () => {
+    const r = run({ config: saved, extraEnv: on });
+    expect(r.status).toBe(1);
+    expect(deploys(r)).toEqual([]);
+    expect(r.calls.filter((c) => c.includes('describe-vpcs'))[0]).toContain('Name=tag:aws:cloudformation:stack-name,Values=OpenWebUI-Network');
+    // One read of the exclusions, whatever they name: the script matches them to the VPC and the subnets.
+    expect(exclusionReads(r)).toHaveLength(1);
+    expect(exclusionReads(r)[0]).toContain("InternetGatewayExclusionMode=='allow-bidirectional'");
+    expect(exclusionReads(r)[0]).toContain('[ExclusionId,ResourceArn,State]');
+    // The private subnets of this deployment's network stack, in its VPC.
+    expect(subnetReads(r)).toHaveLength(1);
+    for (const filter of [`Name=vpc-id,Values=${VPC}`, 'Name=tag:aws:cloudformation:stack-name,Values=OpenWebUI-Network',
+      'Name=tag:aws-cdk:subnet-type,Values=Private']) {
+      expect(subnetReads(r)[0]).toContain(filter);
+    }
+    expect(r.out).toContain(`The deployment's VPC ${VPC} holds no finished allow-bidirectional exclusion, and of its private subnets`);
+    expect(r.out).toContain(`(${SUBNETS.join(' ')}) these hold none either: ${SUBNETS.join(' ')}.`);
+    for (const subnet of SUBNETS) {
+      expect(r.out).toContain(`--subnet-id ${subnet} --internet-gateway-exclusion-mode allow-bidirectional`);
+    }
+    expect(r.out).not.toContain('--vpc-id');
+    expect(r.out).not.toContain('with --network-only added');
+  });
+
+  test('each private subnet is excluded, the VPC is not: goes on without a flag, and says what one run measured', () => {
+    // What the measured run had: two exclusions, one for each private subnet. Others in the Region do not matter.
+    const r = run({
+      config: saved,
+      extraEnv: { ...on, STUB_EXCLUSIONS: [exclusion('vpcbpa-exclude-0ccccccccccccccc3', 'subnet-0dddddddddddddd04'), ...BOTH].join('\n') },
+    });
+    expect(r.status).toBe(0);
+    expect(r.out).toContain(`Each private subnet of the deployment's VPC ${VPC} is excluded from it (allow-bidirectional: ${SUBNETS.join(' ')}): going on.`);
+    // The same run, with the same dates, as the guide gives it; and not as a run of this check.
+    expect(r.out).toContain('Measured in one run of this sample (us-east-1, 2026-12-14 to 15, block-ingress)');
+    expect(r.out).toContain('made its exclusions beside the deploy, not after this check');
+    expect(r.out).not.toContain('--ignore-vpc-block-public-access');
+    expect(deploys(r)).toHaveLength(1);
+    expect(deploys(r)[0]).toContain('--all');
+  });
+
+  test('one private subnet of the two is excluded: stops, and the command names the other alone', () => {
+    const r = run({ config: saved, extraEnv: { ...on, STUB_EXCLUSIONS: BOTH[0] } });
+    expect(r.status).toBe(1);
+    expect(deploys(r)).toEqual([]);
+    expect(r.out).toContain(`these hold none either: ${SUBNETS[1]}.`);
+    expect(r.out).toContain(`--subnet-id ${SUBNETS[1]} --internet-gateway-exclusion-mode`);
+    expect(r.out).not.toContain(`--subnet-id ${SUBNETS[0]}`);
+  });
+
+  test('an exclusion of another VPC\'s subnet, or of a public subnet here, is not one of the load balancer\'s', () => {
+    const r = run({
+      config: saved,
+      extraEnv: { ...on, STUB_EXCLUSIONS: [exclusion(EXCLUSION, 'subnet-0eeeeeeeeeeeeeee5'), exclusion('vpcbpa-exclude-0ccccccccccccccc3', 'vpc-0fffffffffffffff6')].join('\n') },
+    });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain(`these hold none either: ${SUBNETS.join(' ')}.`);
+  });
+
+  test('the deployment\'s VPC is excluded: goes on, and says that this is AWS\'s statement, not measured', () => {
+    const r = run({ config: saved, extraEnv: { ...on, STUB_EXCLUSIONS: exclusion(EXCLUSION, VPC) } });
+    expect(r.status).toBe(0);
+    expect(r.out).toContain(`The deployment's VPC ${VPC} is excluded from it (${EXCLUSION}, allow-bidirectional)`);
+    expect(r.out).toContain('has not measured it');
+    // The VPC's exclusion covers its subnets: they are not read.
+    expect(subnetReads(r)).toEqual([]);
+    expect(deploys(r)).toHaveLength(1);
+    expect(deploys(r)[0]).toContain('--all');
+  });
+
+  test.each(['create-in-progress', 'update-in-progress'])('the VPC\'s exclusion is still being made (%s): says so with its id, prints no create command, and stops', (state) => {
+    const r = run({ config: saved, extraEnv: { ...on, STUB_EXCLUSIONS: exclusion(EXCLUSION, VPC, state) } });
+    expect(r.status).toBe(1);
+    expect(deploys(r)).toEqual([]);
+    expect(r.out).toContain(`An exclusion this check accepts is still being made: ${EXCLUSION} (${state}) of the VPC ${VPC}.`);
+    expect(r.out).not.toContain('create-vpc-block-public-access-exclusion');
+    expect(r.out).not.toContain('holds no finished');
+    expect(r.out).toContain('Run this command again as it is once the State below reads create-complete');
+    expect(r.out).toContain(`--exclusion-ids ${EXCLUSION} `);
+    expect(r.out).toContain('To deploy as things are: --ignore-vpc-block-public-access');
+    const go = run({ config: saved, args: ['--ignore-vpc-block-public-access'], extraEnv: { ...on, STUB_EXCLUSIONS: exclusion(EXCLUSION, VPC, state) } });
+    expect(go.status).toBe(0);
+    expect(go.out).toContain(`still being made: ${EXCLUSION} (${state})`);
+    expect(deploys(go)).toHaveLength(1);
+  });
+
+  test.each(['create-in-progress', 'update-in-progress'])('a private subnet\'s exclusion is still being made (%s): says so with its id, prints no create command, and stops', (state) => {
+    const second = 'vpcbpa-exclude-0bbbbbbbbbbbbbbb2';
+    const listing = [BOTH[0], exclusion(second, SUBNETS[1], state)].join('\n');
+    const r = run({ config: saved, extraEnv: { ...on, STUB_EXCLUSIONS: listing } });
+    expect(r.status).toBe(1);
+    expect(deploys(r)).toEqual([]);
+    expect(r.out).toContain(`An exclusion this check accepts is still being made: ${second} (${state}) of the subnet ${SUBNETS[1]}.`);
+    expect(r.out).not.toContain('create-vpc-block-public-access-exclusion');
+    expect(r.out).toContain(`--exclusion-ids ${second} `);
+    // Both still being made: both ids, in the one read the script gives.
+    const both = run({
+      config: saved,
+      extraEnv: { ...on, STUB_EXCLUSIONS: [exclusion(EXCLUSION, SUBNETS[0], state), exclusion(second, SUBNETS[1], state)].join('\n') },
+    });
+    expect(both.status).toBe(1);
+    expect(both.out).toContain(`--exclusion-ids ${EXCLUSION} ${second} `);
+    expect(both.out).not.toContain('create-vpc-block-public-access-exclusion');
+    const go = run({ config: saved, args: ['--ignore-vpc-block-public-access'], extraEnv: { ...on, STUB_EXCLUSIONS: listing } });
+    expect(go.status).toBe(0);
+    expect(deploys(go)).toHaveLength(1);
+  });
+
+  test('one private subnet\'s exclusion is being made and the other has none: the command is for the other alone', () => {
+    const r = run({ config: saved, extraEnv: { ...on, STUB_EXCLUSIONS: exclusion(EXCLUSION, SUBNETS[0], 'create-in-progress') } });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain(`these hold none either: ${SUBNETS[1]}.`);
+    expect(r.out).toContain(`Still being made: ${EXCLUSION} (create-in-progress) of the subnet ${SUBNETS[0]}.`);
+    expect(r.out).toContain(`--subnet-id ${SUBNETS[1]} --internet-gateway-exclusion-mode`);
+    expect(r.out).not.toContain(`--subnet-id ${SUBNETS[0]}`);
+  });
+
+  test.each(['create-failed', 'update-failed', 'delete-in-progress', 'delete-complete', 'disable-in-progress', 'disable-complete'])(
+    'an exclusion that failed or is going (%s) counts as none: the message and the commands of no exclusion', (state) => {
+      const listing = [exclusion(EXCLUSION, VPC, state), ...SUBNETS.map((subnet, i) => exclusion(`vpcbpa-exclude-0aaaaaaaaaaaaaaa${i}`, subnet, state))].join('\n');
+      const r = run({ config: saved, extraEnv: { ...on, STUB_EXCLUSIONS: listing } });
+      expect(r.status).toBe(1);
+      expect(deploys(r)).toEqual([]);
+      expect(r.out).toContain(`these hold none either: ${SUBNETS.join(' ')}.`);
+      expect(r.out).not.toContain('still being made');
+      expect(r.out).not.toContain('Still being made');
+      for (const subnet of SUBNETS) expect(r.out).toContain(`--subnet-id ${subnet} --internet-gateway-exclusion-mode allow-bidirectional`);
+    });
+
+  test('a finished exclusion beside a failed one of the same subnet is the one that counts', () => {
+    const listing = [exclusion('vpcbpa-exclude-0ccccccccccccccc3', SUBNETS[0], 'delete-complete'), ...BOTH].join('\n');
+    expect(run({ config: saved, extraEnv: { ...on, STUB_EXCLUSIONS: listing } }).status).toBe(0);
+  });
+
+  test('the states the script tells apart are those of the Amazon EC2 API reference', () => {
+    // VpcBlockPublicAccessExclusion, "state" (API version 2016-11-15).
+    const states = ['create-in-progress', 'create-complete', 'create-failed', 'update-in-progress', 'update-complete',
+      'update-failed', 'delete-in-progress', 'delete-complete', 'disable-in-progress', 'disable-complete'];
+    expect(script.replace(/\n# /g, ' ')).toContain(states.join(' | '));
+    expect(script).toContain('create-complete|update-complete) echo "done $id"');
+    expect(script).toContain('create-in-progress|update-in-progress)');
+    const r = run({ config: saved, extraEnv: { ...on, STUB_EXCLUSIONS: BOTH.map((line) => line.replace('create-complete', 'update-complete')).join('\n') } });
+    expect(r.status).toBe(0);
+  });
+
+  test('block-bidirectional: the command is the VPC\'s, with AWS\'s reason; excluded private subnets go on with a warning', () => {
+    const bidirectional = { ...on, STUB_VPC_BPA: 'block-bidirectional' };
+    const r = run({ config: saved, extraEnv: bidirectional });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain(`--vpc-id ${VPC} --internet-gateway-exclusion-mode allow-bidirectional`);
+    expect(r.out).not.toContain('--subnet-id');
+    expect(r.out).toContain('block-bidirectional also blocks the NAT');
+    expect(r.out).toContain('This sample has measured neither under block-bidirectional');
+    const excluded = run({ config: saved, extraEnv: { ...bidirectional, STUB_EXCLUSIONS: BOTH.join('\n') } });
+    expect(excluded.status).toBe(0);
+    expect(excluded.out).toContain('Not measured under block-bidirectional');
+    expect(excluded.out).not.toContain('Measured in one run');
+    expect(deploys(excluded)).toHaveLength(1);
+  });
+
+  test('no private subnet of the network stack is found in its VPC: says so, and the command is the VPC\'s', () => {
+    const r = run({ config: saved, extraEnv: { ...on, STUB_SUBNETS: '' } });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain('no private subnet of');
+    expect(r.out).toContain('OpenWebUI-Network was found in it (tag aws-cdk:subnet-type = Private)');
+    expect(r.out).toContain(`--vpc-id ${VPC} --internet-gateway-exclusion-mode allow-bidirectional`);
+  });
+
+  test('a named environment looks for its own network stack and its subnets', () => {
+    const named = { args: ['--environment', 'dev'], config: { devOpenWebuiImage: DIGEST, devAppHost: HOST }, stubOutputs: outputs('OpenWebUI-Dev-') };
+    const r = run({ ...named, extraEnv: { ...on, STUB_EXCLUSIONS: BOTH.join('\n') } });
+    expect(r.status).toBe(0);
+    expect(r.calls.filter((c) => c.includes('describe-vpcs'))[0]).toContain('Values=OpenWebUI-Dev-Network');
+    expect(subnetReads(r)[0]).toContain('Name=tag:aws:cloudformation:stack-name,Values=OpenWebUI-Dev-Network');
+  });
+
+  test('on, and the VPC, the exclusions or the subnets cannot be read: stops and names the action that was refused', () => {
+    const refused: [string, Record<string, string>][] = [
+      ['ec2:DescribeVpcs', { STUB_VPC: 'denied' }],
+      ['ec2:DescribeVpcBlockPublicAccessExclusions', { STUB_VPC: VPC, STUB_EXCLUSIONS: 'denied' }],
+      ['ec2:DescribeSubnets', { STUB_VPC: VPC, STUB_SUBNETS: 'denied' }],
+    ];
+    for (const [action, env] of refused) {
+      const r = run({ config: saved, extraEnv: { STUB_VPC_BPA: 'block-ingress', ...env } });
+      expect(r.status).toBe(1);
+      expect(deploys(r)).toEqual([]);
+      expect(r.out).toContain(`could not be read (${action} refused;`);
+      expect(r.out).toContain('ec2:DescribeVpcs, ec2:DescribeSubnets and ec2:DescribeVpcBlockPublicAccessExclusions');
+      // What it offers is a way out of this state, not steps that end at the same stop.
+      expect(r.out).toContain('as an identity that may read them');
+      expect(r.out).not.toContain('Run this command again as it is');
+      expect(r.out).toContain('--subnet-id <a private subnet');
+      expect(r.out).toContain('--ignore-vpc-block-public-access');
+      const go = run({ config: saved, args: ['--ignore-vpc-block-public-access'], extraEnv: { STUB_VPC_BPA: 'block-ingress', ...env } });
+      expect(go.status).toBe(0);
+      expect(deploys(go)).toHaveLength(1);
+    }
+    // The subnets are not needed, and so not missed, where the VPC itself is excluded.
+    const covered = run({ config: saved, extraEnv: { ...on, STUB_SUBNETS: 'denied', STUB_EXCLUSIONS: exclusion(EXCLUSION, VPC) } });
+    expect(covered.status).toBe(0);
+  });
+
+  test('a read is refused where the VPC is known: the command names it, and nothing sends the reader to --network-only', () => {
+    const r = run({ config: saved, extraEnv: { ...on, STUB_SUBNETS: 'denied' } });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain(`--subnet-id <a private subnet of ${VPC}>`);
+    expect(r.out).not.toContain('--network-only makes it');
+    // Under block-bidirectional the command is the VPC's, with its id and AWS's reason.
+    const bidirectional = run({ config: saved, extraEnv: { ...on, STUB_VPC_BPA: 'block-bidirectional', STUB_EXCLUSIONS: 'denied' } });
+    expect(bidirectional.status).toBe(1);
+    expect(bidirectional.out).toContain(`--vpc-id ${VPC} --internet-gateway-exclusion-mode allow-bidirectional`);
+    expect(bidirectional.out).toContain('block-bidirectional also blocks the NAT');
+    // No VPC could be read at all: the placeholder, and the way to make the network.
+    const unknown = run({ config: saved, extraEnv: { STUB_VPC_BPA: 'block-bidirectional', STUB_VPC: 'denied' } });
+    expect(unknown.out).toContain('--vpc-id <the VPC>');
+    expect(unknown.out).toContain('--network-only makes it');
+    // An account that may not make exclusions is not given the command to make one.
+    const forbidden = run({ config: saved, extraEnv: { ...on, STUB_SUBNETS: 'denied', STUB_VPC_BPA_EXCLUSIONS: 'not-allowed' } });
+    expect(forbidden.status).toBe(1);
+    expect(forbidden.out).toContain('ExclusionsAllowed: not-allowed');
+    expect(forbidden.out).not.toContain('create-vpc-block-public-access-exclusion');
+  });
+
+  test('the VPC\'s exclusion is being made and the subnets cannot be read: still the wait, with its id, and no create command', () => {
+    const pending = exclusion(EXCLUSION, VPC, 'create-in-progress');
+    const r = run({ config: saved, extraEnv: { ...on, STUB_SUBNETS: 'denied', STUB_EXCLUSIONS: pending } });
+    expect(r.status).toBe(1);
+    expect(r.out).toContain(`An exclusion this check accepts is still being made: ${EXCLUSION} (create-in-progress) of the VPC ${VPC}.`);
+    expect(r.out).not.toContain('create-vpc-block-public-access-exclusion');
+    expect(r.out).toContain(`--exclusion-ids ${EXCLUSION} `);
+    // The same where the account may make no more exclusions: one is on its way already.
+    const forbidden = run({ config: saved, extraEnv: { ...on, STUB_VPC_BPA_EXCLUSIONS: 'not-allowed', STUB_EXCLUSIONS: pending } });
+    expect(forbidden.status).toBe(1);
+    expect(forbidden.out).toContain('still being made');
+    // And the finished exclusions of both private subnets are enough beside it.
+    const covered = run({ config: saved, extraEnv: { ...on, STUB_EXCLUSIONS: [pending, ...BOTH].join('\n') } });
+    expect(covered.status).toBe(0);
+    expect(covered.out).toContain('Each private subnet of the deployment\'s VPC');
+  });
+
+  test('--network-only where the account may not make exclusions: goes on and says the VPC cannot be excluded', () => {
+    const r = run({ config: saved, args: ['--network-only'], extraEnv: { STUB_VPC_BPA: 'block-bidirectional', STUB_VPC_BPA_EXCLUSIONS: 'not-allowed' } });
+    expect(r.status).toBe(0);
+    expect(r.out).toContain('ExclusionsAllowed: not-allowed');
+    expect(r.out).toContain('under block-bidirectional this sample has not measured');
+    expect(deploys(r)).toHaveLength(1);
+  });
+
+  test('--ignore-vpc-block-public-access: says what will fail and goes on', () => {
+    const r = run({ config: saved, args: ['--ignore-vpc-block-public-access'], extraEnv: { STUB_VPC_BPA: 'block-ingress' } });
+    expect(r.status).toBe(0);
+    expect(r.out).toContain('InternetGatewayBlockMode: block-ingress');
+    expect(r.out).toContain('OpenWebUI-Compute, the last stack');
+    expect(r.out).toContain('--ignore-vpc-block-public-access: going on.');
+    expect(r.out).not.toContain('What you can do');
+    expect(deploys(r)).toHaveLength(1);
+  });
+
+  test('.env cannot say to go on, nor to deploy the network alone: both are flags only', () => {
+    const r = run({ config: saved, env: 'IGNORE_VPC_BPA=true\nNETWORK_ONLY=true\n', extraEnv: { STUB_VPC_BPA: 'block-ingress' } });
+    expect(r.status).toBe(1);
+    expect(deploys(r)).toEqual([]);
+    const off = run({ config: saved, env: 'NETWORK_ONLY=true\n' });
+    expect(off.status).toBe(0);
+    expect(deploys(off)[0]).toContain('--all');
+  });
+
+  test.each([
+    ['refused', 'denied'],
+    ['unknown to the AWS CLI', 'unknown'],
+    ['answered with a mode the script does not know', 'None'],
+  ])('the read is %s: says it could not read and goes on', (_name, answer) => {
+    const r = run({ config: saved, extraEnv: { STUB_VPC_BPA: answer } });
+    expect(r.status).toBe(0);
+    expect(modeReads(r)).toHaveLength(1);
+    expect(r.out).toContain('going on without the check');
+    expect(r.out).toContain('OpenWebUI-Compute fails at its CloudFront VPC origin');
+    expect(r.out).not.toContain('VPC Block Public Access is off');
+    expect(r.calls.filter((c) => c.includes('describe-vpcs'))).toEqual([]);
+    expect(deploys(r)).toHaveLength(1);
+  });
+
+  test('--network-only under the block: deploys the network stack alone, once, with the deploy\'s input, and names the VPC and its private subnets', () => {
+    const r = run({
+      args: ['--network-only', '--image', DIGEST], extraEnv: { STUB_VPC_BPA: 'block-ingress' },
+      stubOutputs: JSON.stringify({ 'OpenWebUI-Network': { VpcId: VPC, PrivateSubnetIds: SUBNETS.join(',') } }),
+    });
+    expect(r.status).toBe(0);
+    expect(deploys(r)).toHaveLength(1);
+    expect(deploys(r)[0]).toMatch(/^npx cdk deploy OpenWebUI-Network /);
+    expect(deploys(r)[0]).not.toContain('--all');
+    expect(deploys(r)[0]).toContain(`-c openWebuiImage=${DIGEST}`);
+    expect(deploys(r)[0]).toContain('-c appHostPending=true');
+    expect(r.out).toContain(VPC);
+    // The subnets to have excluded, beside the VPC: from the stack's own output.
+    expect(r.out).toMatch(new RegExp(`Private subnets:.*${SUBNETS.join(',')}`));
+    expect(r.out).toContain('have each of these private subnets');
+    expect(r.out).toContain('Then run the same command without --network-only');
+    expect(r.out).not.toContain('Deployment Complete');
+    // No address was made, so none is saved, and the block is not asked about twice.
+    expect(r.config.appHost).toBeUndefined();
+    expect(r.calls.filter((c) => c.includes('describe-vpcs'))).toEqual([]);
+    expect(subnetReads(r)).toEqual([]);
+    const at = r.calls.indexOf(deploys(r)[0]);
+    expect(r.calls.slice(at + 1).filter((c) => c.startsWith('aws '))).toEqual([]);
+    // Under block-bidirectional the ending asks for what the stop asked for: the VPC.
+    const bidirectional = run({
+      args: ['--network-only', '--image', DIGEST], extraEnv: { STUB_VPC_BPA: 'block-bidirectional' },
+      stubOutputs: JSON.stringify({ 'OpenWebUI-Network': { VpcId: VPC, PrivateSubnetIds: SUBNETS.join(',') } }),
+    });
+    expect(bidirectional.status).toBe(0);
+    expect(bidirectional.out).toContain('have the VPC excluded');
+    expect(bidirectional.out).not.toContain('have each of these private subnets');
+  });
+
+  test('--network-only with a named environment deploys that environment\'s network stack', () => {
+    const r = run({
+      args: ['--network-only', '--environment', 'prod', '--image', DIGEST],
+      stubOutputs: JSON.stringify({ 'OpenWebUI-Prod-Network': { VpcId: VPC } }),
+    });
+    expect(r.status).toBe(0);
+    expect(deploys(r)).toHaveLength(1);
+    expect(deploys(r)[0]).toMatch(/^npx cdk deploy OpenWebUI-Prod-Network /);
+    expect(r.out).toContain(VPC);
+  });
+
+  test('a --network-only deploy that fails stops with its status', () => {
+    const r = run({ args: ['--network-only', '--image', DIGEST], deployRc: 1 });
+    expect(r.status).not.toBe(0);
+    expect(r.out).not.toContain('Network deployed');
+  });
+
+  test('the network stack the script names has the two outputs it prints, and depends on no other stack', () => {
+    // That PrivateSubnetIds names the load balancer's subnets is held by test/network.test.ts.
+    const network = fs.readFileSync(path.join(REPO, 'infra', 'lib', 'network-stack.ts'), 'utf-8');
+    expect(network).toMatch(/new cdk\.CfnOutput\(this, 'VpcId'/);
+    expect(network).toMatch(/new cdk\.CfnOutput\(this, 'PrivateSubnetIds'/);
+    expect(script).toContain('"${STACK_PREFIX}Network" "PrivateSubnetIds"');
+    const app = fs.readFileSync(path.join(REPO, 'infra', 'bin', 'app.ts'), 'utf-8');
+    expect(app).toContain('new NetworkStack(app, `${prefix}Network`');
+    expect(app).not.toMatch(/networkStack\.addDependency/);
+  });
+
+  test('the guide and the help name the read, the error, both flags and the exclusion', () => {
+    const guide = fs.readFileSync(path.join(REPO, 'docs', 'AWS_DEPLOYMENT_GUIDE.md'), 'utf-8');
+    const flat = guide.replace(/\s+/g, ' ');
+    expect(script).toContain('ec2 describe-vpc-block-public-access-options');
+    expect(guide).toContain('aws ec2 describe-vpc-block-public-access-options');
+    expect(flat).toContain(ERROR_TEXT);
+    expect(script).toContain(ERROR_TEXT);
+    const help = run({ args: ['--help'] }).out;
+    for (const flag of ['--network-only', '--ignore-vpc-block-public-access']) {
+      expect(guide).toContain(`\`${flag}\``);
+      expect(help).toMatch(new RegExp(`^  ${flag}( |$)`, 'm'));
+    }
+    const section = /\n### VPC Block Public Access\n([\s\S]*?)\n### /.exec(guide)?.[1] ?? '';
+    for (const action of ['ec2:DescribeVpcBlockPublicAccessOptions', 'ec2:DescribeVpcs', 'ec2:DescribeSubnets',
+      'ec2:DescribeVpcBlockPublicAccessExclusions']) {
+      expect(section).toContain(`\`${action}\``);
+    }
+    expect(guide).toContain('--internet-gateway-exclusion-mode allow-bidirectional');
+    // The steps give the exclusion that was measured, one for each private subnet, found as the script
+    // finds them; the whole VPC is the other way, and AWS's statement.
+    const steps = section.slice(0, section.indexOf('**An exclusion for the whole VPC**'));
+    expect(steps).toContain('--subnet-id subnet-XXXXXXXXXXXXXXXXX');
+    expect(steps).not.toContain('--vpc-id');
+    expect(steps).toContain('"Name=tag:aws-cdk:subnet-type,Values=Private"');
+    expect(script).toContain('"Name=tag:aws-cdk:subnet-type,Values=Private"');
+    expect(section).toContain('`--vpc-id vpc-XXXXXXXXXXXXXXXXX`');
+    const sectionFlat = section.replace(/\s+/g, ' ');
+    expect(sectionFlat).toContain("That is AWS's statement: it is not measured with this sample");
+    // What one run measured, and what it did not exercise.
+    expect(sectionFlat).toContain('Measured, in one run (us-east-1, 2026-12-14 to 15, `block-ingress`');
+    expect(sectionFlat).toContain('two `allow-bidirectional` exclusions, one for each private subnet of `OpenWebUI-Network`');
+    expect(sectionFlat).toContain('What that run did not exercise');
+    expect(sectionFlat).toContain('Not measured: `block-bidirectional`');
+    expect(sectionFlat).toContain('Not measured: an `allow-egress` exclusion');
+    // The states the guide names for an exclusion still being made are the script's.
+    for (const state of ['create-in-progress', 'update-in-progress']) expect(section).toContain(`\`${state}\``);
+    // A public sample: no account, no resource of the run, no link to where it was recorded.
+    expect(section).not.toMatch(/\b\d{12}\b/);
+    expect(section).not.toMatch(/\b(vpc|subnet|vpcbpa-exclude)-[0-9a-f]{8,}\b/);
+    const guardDuty = /\n### Amazon GuardDuty Runtime Monitoring\n([\s\S]*?)\n### /.exec(guide)?.[1] ?? '';
+    expect(guardDuty.replace(/\s+/g, ' ')).toContain('**Measured**, in one run (us-east-1, 2026-12-15');
+    expect(guardDuty).not.toMatch(/\b\d{12}\b/);
+    expect(guardDuty).not.toMatch(/\b(vpc|subnet|vpce|sg)-[0-9a-f]{8,}\b/);
+    // The section the script's messages send the reader to.
+    expect(guide).toMatch(/^### VPC Block Public Access$/m);
+    expect(script).toContain('docs/AWS_DEPLOYMENT_GUIDE.md, "VPC Block Public Access"');
   });
 });
 
@@ -1196,6 +1935,13 @@ describe('scripts/deploy-settings.py: which .env lines the task carries', () => 
     ].join('\n'));
     expect(r.status).toBe(0);
     expect(JSON.parse(r.stdout)).toEqual({ WEBUI_NAME: 'Team Chat', DEFAULT_MODELS: 'a,b' });
+    expect(r.stderr).toBe('');
+  });
+
+  test('the browser origin list passes as written, its `;` kept', () => {
+    const r = settings('CORS_ALLOW_ORIGIN=https://chat.example.com;https://chat.example.org\n');
+    expect(r.status).toBe(0);
+    expect(JSON.parse(r.stdout)).toEqual({ CORS_ALLOW_ORIGIN: 'https://chat.example.com;https://chat.example.org' });
     expect(r.stderr).toBe('');
   });
 

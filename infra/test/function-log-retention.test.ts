@@ -119,7 +119,9 @@ describe('log events of the Lambda functions expire', () => {
       expect([String(added), matching(added, found).length]).toEqual([String(added), 1]);
     }
     expect(found).toEqual(Object.fromEntries(Object.keys(found).map((name) => [name, DAYS])));
-    // The exception is there, once in each of the two stacks with functions.
+    // The exception is there, once in each of the two stacks that set the
+    // days from outside a group. The Auth stack's one function writes to a
+    // group of its own stack and needs none.
     expect(Object.entries(all).filter(([stack, t]) => retentionSetter(stack, t) !== undefined).map(([stack]) => stack).sort())
       .toEqual(['OpenWebUI-Gateway', 'OpenWebUI-Metering']);
   }, TIMEOUT);

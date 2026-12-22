@@ -122,8 +122,15 @@ REQUESTS = {
         "model": "bedrock/qwen.qwen3-32b",
         "messages": [{"role": "user", "content": "canary"}],
         "max_tokens": 1,
+        "store": False,
     },
-    "responses": {"model": "bedrock/openai.gpt-oss-20b", "input": "canary", "max_output_tokens": 16},
+    "responses": {
+        "model": "bedrock/openai.gpt-oss-20b",
+        "input": "canary",
+        "max_output_tokens": 16,
+        "store": False,
+    },
+    # No `store` here: the Messages lane has no such field.
     "messages": {
         "model": "bedrock/anthropic.claude-haiku-4-5",
         "anthropic_version": "bedrock-2023-05-31",

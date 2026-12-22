@@ -1,7 +1,9 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: MIT-0
 """pipe/seed.py and pipe/metering_seed.py: a second run changes nothing an
-administrator set, and what each writes the first time.
+administrator set, and what each writes the first time. For pipe/seed.py
+that is the Claude pipe, the two connections, and `store: false` in Open
+WebUI's two sets of default request parameters.
 
 The seeders write Open WebUI's `function` and `config` tables through
 psycopg2. The double below is that database: it answers exactly the
@@ -12,6 +14,7 @@ and refuses a write to `config` by a connection that does not hold it."""
 
 import importlib.util
 import json
+import logging
 import pathlib
 import random
 import sys
@@ -22,6 +25,9 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 GATEWAY = "https://gateway.example.com/inference"
+# Open WebUI's two sets of default request parameters, as pipe/seed.py leaves
+# them where they were empty: for chats, and for Open WebUI's own requests.
+STORE_DEFAULTS = {key: {"custom_params": {"store": False}} for key in ("models.default_params", "system_model.params")}
 
 
 def _load(name, monkeypatch, **env):
@@ -451,6 +457,194 @@ def test_without_a_gateway_url_the_seeder_installs_the_pipe_alone(monkeypatch, t
     assert set(db.functions) == {"gateway_anthropic"} and db.config == {}
 
 
+# `store: false` in the default request parameters: Amazon Bedrock keeps a
+# Responses request for 30 days without it, and `gwr` is a Responses connection.
+
+
+def test_the_seeder_writes_store_false_into_the_two_sets_of_default_request_parameters(monkeypatch, tmp_path, caplog):
+    db = Database()
+    module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY)
+    with caplog.at_level(logging.INFO):
+        module.main()
+    assert {key: db.config[key] for key in STORE_DEFAULTS} == STORE_DEFAULTS
+    # No other key of the configuration than these two and the four of the connections.
+    assert set(db.config) == {"openai.enable", "openai.api_base_urls", "openai.api_keys", "openai.api_configs", *STORE_DEFAULTS}
+    assert "store: false set as a default request parameter (models.default_params, system_model.params)" in caplog.text
+    # Written under the lock the connection lists are written under, in the same transaction.
+    assert db.lock_keys == {module.CONNECTIONS_LOCK} and db.locks == {} and db.refused == []
+
+    writes = len(db.config_writes)
+    module.main()
+    assert len(db.config_writes) == writes
+
+
+def test_the_store_default_is_added_to_the_defaults_an_administrator_has_and_put_back_where_it_was_taken_out(monkeypatch, tmp_path):
+    db = Database()
+    db.config["models.default_params"] = {"temperature": 0.2, "function_calling": "native", "custom_params": {"reasoning_effort": "low"}}
+    db.config["system_model.params"] = {"max_tokens": 200}
+    module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY)
+    module.main()
+    assert db.config["models.default_params"] == {
+        "temperature": 0.2,
+        "function_calling": "native",
+        "custom_params": {"reasoning_effort": "low", "store": False},
+    }
+    assert db.config["system_model.params"] == {"max_tokens": 200, "custom_params": {"store": False}}
+
+    # Taken out since (the form saved without it): the next start puts it back, there alone.
+    del db.config["models.default_params"]["custom_params"]["store"]
+    writes = len(db.config_writes)
+    module.main()
+    assert db.config["models.default_params"]["custom_params"] == {"reasoning_effort": "low", "store": False}
+    assert [key for _, key in db.config_writes[writes:]] == ["models.default_params"]
+
+
+THEIR_DEFAULTS = [
+    {"custom_params": {"store": True}},
+    {"custom_params": {"store": "true"}},
+    {"custom_params": {"store": None}},
+    {"store": True},
+    {"custom_params": "store=true"},
+    {"custom_params": "temperature=1"},
+    {"custom_params": [1]},
+    ["store"],
+    "store",
+    [],
+    "",
+    0,
+    False,
+]
+
+
+@pytest.mark.parametrize("theirs", THEIR_DEFAULTS)
+def test_a_store_an_administrator_named_and_defaults_that_are_no_set_are_left_as_they_are(monkeypatch, tmp_path, theirs, caplog):
+    """`true` is how an administrator keeps the stored responses: the seeder
+    adds `store` only where nothing names it. Defaults in a form the seeder
+    does not know are not rewritten into one it does."""
+    db = Database()
+    for key in STORE_DEFAULTS:
+        db.config[key] = json.loads(json.dumps(theirs))
+    module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY)
+    with caplog.at_level(logging.INFO):
+        module.main()
+    assert {key: db.config[key] for key in STORE_DEFAULTS} == {key: theirs for key in STORE_DEFAULTS}
+    assert [conf["prefix_id"] for _, conf in _gateway_connections(db)] == ["gw", "gwr"]
+    assert "store: the default request parameters name it already" in caplog.text
+    assert "store: false set" not in caplog.text
+
+
+@pytest.mark.parametrize("theirs", [None, {}, {"custom_params": None}, {"custom_params": {}}])
+def test_a_set_of_defaults_that_holds_nothing_yet_gets_the_store_default(monkeypatch, tmp_path, theirs):
+    """A row that holds null, an empty set, and a set whose custom parameters
+    are null or empty: none names `store`, so each gets it."""
+    db = Database()
+    for key in STORE_DEFAULTS:
+        db.config[key] = json.loads(json.dumps(theirs))
+    module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY)
+    module.main()
+    assert {key: db.config[key] for key in STORE_DEFAULTS} == STORE_DEFAULTS
+
+
+def test_one_set_of_defaults_that_names_store_does_not_keep_it_from_the_other(monkeypatch, tmp_path):
+    db = Database()
+    db.config["system_model.params"] = {"custom_params": {"store": True}}
+    module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY)
+    module.main()
+    assert db.config["models.default_params"] == {"custom_params": {"store": False}}
+    assert db.config["system_model.params"] == {"custom_params": {"store": True}}
+
+
+def test_the_store_default_is_written_at_a_start_that_finds_the_connections_there(monkeypatch, tmp_path):
+    """A deployment from before this default: `gw` and `gwr` are there, the
+    two sets of defaults are not. The next start writes the two and no
+    connection row."""
+    db = Database()
+    module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY)
+    module.main()
+    for key in STORE_DEFAULTS:
+        del db.config[key]
+    before = json.loads(json.dumps(db.config))
+    writes = len(db.config_writes)
+    module.main()
+    assert db.config == {**before, **STORE_DEFAULTS}
+    assert [key for _, key in db.config_writes[writes:]] == list(STORE_DEFAULTS)
+
+
+class ResponsesGateway:
+    """The gateway's /inference/v1/responses as Amazon Bedrock's Responses API
+    answers behind it: a request is kept for 30 days unless it says
+    `store: false` (`store` is true by default)."""
+
+    def __init__(self):
+        self.requests = []  # (path, headers, body)
+        self.kept = []
+
+    def post(self, path, headers, body):
+        self.requests.append((path, headers, json.loads(json.dumps(body))))
+        assert path == "/responses" and isinstance(body.get("input"), list) and "messages" not in body
+        if body.get("store", True) is not False:
+            self.kept.append(json.loads(json.dumps(body)))
+        output = [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]}]
+        return 200, {"object": "response", "model": body["model"], "status": "completed", "output": output}
+
+
+def _open_webui_request(db, gateway, model, own_request=False, token="token-of-a"):
+    """A chat on a model of a native connection, as open_webui/routers/openai.py
+    sends it at v0.14.0 (generate_chat_completion): the connection is the one
+    whose prefix the model's name carries, and its `api_type` "responses"
+    sends the chat, converted, to <address>/responses. `system_oauth` is the
+    person's token as the bearer.
+
+    The default request parameters go into the body as
+    apply_params_to_form_data of utils/payload.py puts them: each key, and
+    each key of `custom_params` over it, where the request has no such key
+    and the value is not None. A chat takes `models.default_params`
+    (main.py); a request Open WebUI makes itself (`own_request`: a title,
+    tags, follow-ups) takes `system_model.params` (routers/system_model.py).
+    Returns the text of the reply."""
+    prefix, _, name = model.partition(".")
+    [(idx, conf)] = [(idx, conf) for idx, conf in db.config["openai.api_configs"].items() if conf.get("prefix_id") == prefix]
+    assert db.config["openai.api_base_urls"][int(idx)] == f"{GATEWAY}/v1" and conf["enable"]
+    assert conf["auth_type"] == "system_oauth" and db.config["openai.api_keys"][int(idx)] == "" and conf["api_type"] == "responses"
+    payload = {"model": name, "messages": [{"role": "user", "content": "What time is it?"}], "stream": False}
+    params = json.loads(json.dumps(db.config.get("system_model.params" if own_request else "models.default_params") or {}))
+    custom = params.pop("custom_params", None) or {}
+    for key, value in {**params, **custom}.items():
+        if value is not None and key not in payload:
+            payload[key] = value
+    # convert_to_responses_payload, for a first message.
+    messages = payload.pop("messages")
+    payload["input"] = [{"type": "message", "role": m["role"], "content": [{"type": "input_text", "text": m["content"]}]} for m in messages]
+    status, answer = gateway.post("/responses", {"Authorization": f"Bearer {token}"}, payload)
+    assert status == 200
+    # convert_responses_result
+    return "".join(part["text"] for o in answer["output"] if o["type"] == "message" for part in o["content"])
+
+
+def test_a_chat_and_open_webui_s_own_request_on_gwr_over_the_seeded_database_say_store_false_and_none_is_kept(monkeypatch, tmp_path):
+    db = Database()
+    module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY)
+    module.main()
+    gateway = ResponsesGateway()
+    assert _open_webui_request(db, gateway, "gwr.example-model-a") == "hi"
+    assert _open_webui_request(db, gateway, "gwr.example-model-a", own_request=True) == "hi"
+    assert [(path, body["store"]) for path, _, body in gateway.requests] == [("/responses", False)] * 2 and gateway.kept == []
+
+    # The same connection where the defaults do not say it, as before this default: no `store`, and the request is kept.
+    for key in STORE_DEFAULTS:
+        del db.config[key]
+    assert _open_webui_request(db, gateway, "gwr.example-model-a") == "hi"
+    assert "store" not in gateway.requests[-1][2] and len(gateway.kept) == 1
+
+    # The value an administrator gave goes as given: `true` keeps, `null` sends no `store`.
+    db.config["models.default_params"] = {"custom_params": {"store": True}}
+    db.config["system_model.params"] = {"custom_params": {"store": None}}
+    module.main()
+    assert _open_webui_request(db, gateway, "gwr.example-model-a") == "hi"
+    assert _open_webui_request(db, gateway, "gwr.example-model-a", own_request=True) == "hi"
+    assert gateway.requests[-2][2]["store"] is True and "store" not in gateway.requests[-1][2] and len(gateway.kept) == 3
+
+
 def test_the_seeder_waits_for_the_config_table_without_writing_the_pipe_twice(monkeypatch, tmp_path):
     db = Database(tables=("function", "user"))
     module, _, clock = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY)
@@ -596,8 +790,9 @@ def test_seeders_that_start_together_with_their_reads_and_writes_interleaved_add
         assert db.config["openai.api_keys"] == ["", ""], where
         assert db.config["openai.enable"] is True and db.locks == {}, where
         assert set(db.functions) == {"gateway_anthropic"}, where
-        # One seeder wrote the four rows; the others found them there.
-        assert len(db.config_writes) == 4 and len({name for name, _ in db.config_writes}) == 1, where
+        # One seeder wrote the six rows (four for the connections, the two sets of defaults); the others found them there.
+        assert {key: db.config[key] for key in STORE_DEFAULTS} == STORE_DEFAULTS, where
+        assert len(db.config_writes) == 6 and len({name for name, _ in db.config_writes}) == 1, where
         waited += schedule.waited_for_the_lock
     # The orders are not all one seeder after another: in some, a seeder asked for the lock while another held it.
     assert waited > 0
@@ -612,7 +807,7 @@ def test_a_seeder_that_asks_for_the_lock_while_another_holds_it_reads_what_that_
     assert schedule.waited_for_the_lock == 1
     assert [conf["prefix_id"] for _, conf in _gateway_connections(db)] == ["gw", "gwr"]
     assert db.config["openai.api_keys"] == ["", ""]
-    assert [name for name, _ in db.config_writes] == ["A"] * 4
+    assert [name for name, _ in db.config_writes] == ["A"] * 6
 
 
 def test_the_seeder_takes_the_lock_before_it_reads_the_lists_and_gives_it_up(monkeypatch, tmp_path):
@@ -623,7 +818,7 @@ def test_the_seeder_takes_the_lock_before_it_reads_the_lists_and_gives_it_up(mon
     assert db.lock_keys == {module.CONNECTIONS_LOCK} and db.locks == {} and db.refused == []
 
 
-@pytest.mark.parametrize("written", [0, 1, 2, 3])
+@pytest.mark.parametrize("written", [0, 1, 2, 3, 4, 5])
 def test_a_statement_that_fails_inside_the_transaction_is_followed_by_a_rollback_and_the_next_look_writes_all(monkeypatch, tmp_path, written):
     db = Database()
     module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY)
@@ -632,13 +827,13 @@ def test_a_statement_that_fails_inside_the_transaction_is_followed_by_a_rollback
     # The first statement after the one that failed, sent while the lock was still held; nothing after it under the lock.
     assert state["then"] == [("ROLLBACK", True)]
     assert len(state["opened"]) == 2 and all(conn.closed for conn in state["opened"])
-    # The rows are the second look's: all four, none from the first.
-    assert len(db.config_writes) == written + 4 and len(db.config) == 4
+    # The rows are the second look's: all six, none from the first.
+    assert len(db.config_writes) == written + 6 and len(db.config) == 6
     assert [conf["prefix_id"] for _, conf in _gateway_connections(db)] == ["gw", "gwr"]
     assert db.refused == [] and db.locks == {}
 
 
-@pytest.mark.parametrize("written", [1, 2, 3])
+@pytest.mark.parametrize("written", [1, 2, 3, 4, 5])
 def test_a_seeder_whose_connection_goes_between_two_of_its_writes_has_written_none(monkeypatch, tmp_path, written):
     db = Database()
     module, _, _ = _seeder("seed", monkeypatch, tmp_path, db, GATEWAY_INFERENCE_URL=GATEWAY, SEED_TIMEOUT="5")

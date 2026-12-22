@@ -31,7 +31,11 @@ a model answers.
                 canary").
 
 The canary manages its own Cognito user at runtime (AdminGetUser →
-AdminCreateUser + AdminSetUserPassword from a Secrets Manager password), puts
+AdminCreateUser for a user that is not there), sets its password from the
+stack's Secrets Manager secret at every run, not only for a user it creates
+(AdminSetUserPassword: the user stays in the pool when the Metering stack is
+deleted, and a stack made later has another password; the secret is read
+once a run, before any call to the pool), puts
 it in the canaries' group at every run (AdminAddUserToGroup: the gateway's
 group check lets that group through, and it gives no role in the application
 and no cost-center group) and
@@ -108,14 +112,17 @@ def _password() -> str:
     return sm.get_secret_value(SecretId=PASSWORD_SECRET_ARN)["SecretString"]
 
 
-def _ensure_user() -> None:
+def _ensure_user(password: str) -> None:
     try:
         idp.admin_get_user(UserPoolId=USER_POOL_ID, Username=USERNAME)
     except idp.exceptions.UserNotFoundException:
         idp.admin_create_user(UserPoolId=USER_POOL_ID, Username=USERNAME, MessageAction="SUPPRESS")
-        idp.admin_set_user_password(
-            UserPoolId=USER_POOL_ID, Username=USERNAME, Password=_password(), Permanent=True
-        )
+    # Every run, not only after the create: the secret is made again when the
+    # module is taken out and deployed again while the user stays in the pool,
+    # and a run that made the user and ended before this call left it without
+    # a permanent password. Setting the same password again changes nothing
+    # (the pool keeps no password history: infra/lib/auth-stack.ts).
+    idp.admin_set_user_password(UserPoolId=USER_POOL_ID, Username=USERNAME, Password=password, Permanent=True)
 
 
 def _ensure_group() -> None:
@@ -123,21 +130,21 @@ def _ensure_group() -> None:
 
     The gateway refuses a token that holds none of its permitted groups
     (403 insufficient_scope), and the canaries' own group is in that list.
-    _ensure_user adds nothing to a user that exists, so this is a step of its
+    _ensure_user puts a user in no group, so this is a step of its
     own, before the sign-in: the token carries the groups the user is in when
     it is issued. Adding a user that is already a member changes nothing.
     """
     idp.admin_add_user_to_group(UserPoolId=USER_POOL_ID, Username=USERNAME, GroupName=CANARY_GROUP)
 
 
-def _token() -> str:
+def _token(password: str) -> str:
     # The canary client offers only the admin flow: this call is signed with the
     # function's role (cognito-idp:AdminInitiateAuth on the pool).
     resp = idp.admin_initiate_auth(
         UserPoolId=USER_POOL_ID,
         ClientId=CLIENT_ID,
         AuthFlow="ADMIN_USER_PASSWORD_AUTH",
-        AuthParameters={"USERNAME": USERNAME, "PASSWORD": _password()},
+        AuthParameters={"USERNAME": USERNAME, "PASSWORD": password},
     )
     return resp["AuthenticationResult"]["AccessToken"]
 
@@ -355,13 +362,22 @@ SERVED_LIMIT_USD = "100"
 SERVED_TIMEOUT_S = 30
 
 
+# The two OpenAI lanes say `store: false`, as a chat of the deployment does by
+# its default: without it Amazon Bedrock keeps each answered Responses request
+# for 30 days in the deployment's account, and the canary would leave one an
+# hour. The Messages lane has no such field.
 def _served_chat(model: str) -> dict:
-    return {"model": model, "messages": [{"role": "user", "content": "canary"}], "max_tokens": 1}
+    return {
+        "model": model,
+        "messages": [{"role": "user", "content": "canary"}],
+        "max_tokens": 1,
+        "store": False,
+    }
 
 
 def _served_responses(model: str) -> dict:
     # 16 is the least the Responses API takes for max_output_tokens.
-    return {"model": model, "input": "canary", "max_output_tokens": 16}
+    return {"model": model, "input": "canary", "max_output_tokens": 16, "store": False}
 
 
 def _served_messages(model: str) -> dict:
@@ -511,9 +527,10 @@ RUNS = {"block": run_block, "capture": run_capture, "served": run_served}
 def handler(event, context):
     try:
         run = RUNS[MODE]
-        _ensure_user()
+        password = _password()  # once a run, before any call to the pool
+        _ensure_user(password)
         _ensure_group()
-        token = _token()
+        token = _token(password)
         sub = _sub(token)
         run(sub, token)
     except Exception:

@@ -56,6 +56,164 @@ aws sts get-caller-identity --profile YOUR_PROFILE
 
 Treat an unknown account or role as a stop condition.
 
+### VPC Block Public Access
+
+[VPC Block Public Access](https://docs.aws.amazon.com/vpc/latest/userguide/security-vpc-bpa.html)
+is a setting of one account in one Region that blocks internet traffic through
+the internet gateways of every VPC there; an organization can set it for its
+accounts with a
+[declarative policy](https://docs.aws.amazon.com/organizations/latest/userguide/orgs_manage_policies_declarative_policies.html).
+Where it is on, this sample does not deploy as it is. Read it before the first
+deploy:
+
+```bash
+aws ec2 describe-vpc-block-public-access-options \
+  --profile YOUR_PROFILE --region YOUR_DEPLOYMENT_REGION \
+  --query 'VpcBlockPublicAccessOptions.[InternetGatewayBlockMode,ExclusionsAllowed,ManagedBy]' \
+  --output text
+```
+
+- `off`: nothing to do.
+- `block-ingress` or `block-bidirectional`: the deployment stops at its last
+  stack. `OpenWebUI-Compute` puts a CloudFront VPC origin on the internal load
+  balancer, and CloudFront refuses one in a subnet under the block. The stack
+  rolls back, and the stacks made before it stay up and billed
+  ([Troubleshooting](#compute-stack-fails-with-block-public-access-enabled)).
+
+What you can do where it is on:
+
+- **An exclusion for the load balancer's subnets.** An exclusion takes one
+  VPC or subnet out of the block. The second value of the read says whether
+  this account may make one: with `not-allowed` its organization forbids them.
+  An exclusion is made in the account that owns the VPC, by someone allowed to
+  (`ec2:CreateVpcBlockPublicAccessExclusion`); the sample's stacks never make
+  one, because the block is a decision of whoever runs the account, and
+  opening it is theirs as well. The subnets to exclude are the two private
+  subnets of `OpenWebUI-Network`: the internal load balancer is in them, they
+  have no route to an internet gateway, and the public subnets, where the NAT
+  gateways are, stay under the block. They are made by `OpenWebUI-Network`,
+  so that stack has to exist before they can be excluded:
+
+  1. Deploy the network stack alone. `--network-only` goes with the options of
+     your deploy command ([Deploy](#deploy)); it makes `OpenWebUI-Network`,
+     prints the VPC's id and the ids of its private subnets, and stops.
+
+     ```bash
+     ./deploy.sh --image-latest --profile YOUR_PROFILE --region us-east-1 --network-only
+     ```
+
+     To read the private subnets again later (the stack's output
+     `PrivateSubnetIds` names the same two):
+
+     ```bash
+     aws ec2 describe-subnets \
+       --profile YOUR_PROFILE --region us-east-1 \
+       --filters "Name=tag:aws:cloudformation:stack-name,Values=OpenWebUI-Network" \
+                 "Name=tag:aws-cdk:subnet-type,Values=Private" \
+       --query 'Subnets[].[SubnetId,AvailabilityZone]' --output text
+     ```
+
+  2. Have each private subnet excluded, in both directions: the command once
+     for each of the two.
+
+     ```bash
+     aws ec2 create-vpc-block-public-access-exclusion \
+       --profile YOUR_PROFILE --region us-east-1 \
+       --subnet-id subnet-XXXXXXXXXXXXXXXXX \
+       --internet-gateway-exclusion-mode allow-bidirectional
+     ```
+
+  3. Wait until the `State` of both is `create-complete`:
+
+     ```bash
+     aws ec2 describe-vpc-block-public-access-exclusions \
+       --profile YOUR_PROFILE --region us-east-1 --max-results 100 \
+       --query 'VpcBlockPublicAccessExclusions[].[ExclusionId,ResourceArn,InternetGatewayExclusionMode,State]' \
+       --output text
+     ```
+
+  4. Run the deploy command again, without `--network-only`.
+
+  These steps are for `block-ingress`, the mode they were measured under
+  (below). Under `block-bidirectional` they are not enough by AWS's
+  statement: that mode also blocks the NAT gateways, which are in the public
+  subnets, and the tasks pull the Open WebUI image through them.
+
+- **An exclusion for the whole VPC**, the other way and the wider opening: in
+  step 2, one command with `--vpc-id vpc-XXXXXXXXXXXXXXXXX` in place of
+  `--subnet-id`. AWS states that an exclusion of a VPC applies to all its
+  subnets
+  ([Create and delete exclusions](https://docs.aws.amazon.com/vpc/latest/userguide/security-vpc-bpa-basics.html)),
+  the public ones with the NAT gateways among them. That is AWS's statement:
+  it is not measured with this sample, in either mode.
+
+- **Another account or Region** where the mode is `off`.
+
+An exclusion is in none of the sample's stacks, so removing the deployment
+does not remove it: [Cleanup](#cleanup) says when to delete it.
+
+`deploy.sh` makes the same read before it creates or writes anything
+(`ec2:DescribeVpcBlockPublicAccessOptions`). With `off` it goes on. With a
+block it looks for the VPC of `OpenWebUI-Network` (`ec2:DescribeVpcs`), for
+that stack's private subnets (`ec2:DescribeSubnets`) and for finished
+`allow-bidirectional` exclusions
+(`ec2:DescribeVpcBlockPublicAccessExclusions`). It goes on when every
+private subnet holds one, or the VPC does, and says which it found; with
+the private subnets alone under `block-bidirectional` it goes on with a
+warning that the NAT gateways are not covered. Otherwise
+it says what will fail and what to do, and stops: the commands it prints
+name the subnets that still have no exclusion (under `block-bidirectional`,
+the VPC). Where an exclusion it would accept is still being made
+(`create-in-progress`, `update-in-progress`), it names that exclusion and
+its state, prints no command to make another, and stops: run it again once
+the state is `create-complete`. `--network-only` is not stopped.
+`--ignore-vpc-block-public-access` makes the script go on whatever it found:
+use it when the reads of subnets or exclusions are refused to the deploying
+role and you know the exclusions are there. When the first read is refused,
+or the installed AWS CLI does not know the call, the script says that it
+could not read the setting and goes on. A deployment role that lists its
+actions needs the four named here for the check to decide anything.
+
+What was measured, and what is AWS's statement:
+
+- Measured (us-east-1, 2026-12-14, `block-ingress`, no exclusion): the VPC
+  origin is refused, `OpenWebUI-Compute` ends in `ROLLBACK_COMPLETE` and the
+  other stacks are created.
+- Measured, in one run (us-east-1, 2026-12-14 to 15, `block-ingress`, the
+  account allowed exclusions): two `allow-bidirectional` exclusions, one for
+  each private subnet of `OpenWebUI-Network`, both `create-complete` after
+  the network stack and before `OpenWebUI-Compute` began. The public subnets
+  were not excluded, and neither was the VPC. The VPC origin was created,
+  `OpenWebUI-Compute` reached `CREATE_COMPLETE`, a task ran healthy, and the
+  application answered.
+- What that run did not exercise: it deployed a commit of this sample from
+  before `--network-only` and the script's check existed, and made the
+  exclusions beside the deploy. So the script's own path under a block (stop,
+  `--network-only`, go on once the subnets are excluded) is shown by its
+  tests against a stand-in for the AWS CLI, not by a deployment.
+- Not measured with this sample: an exclusion of the whole VPC. That it is
+  enough is AWS's statement: AWS lists CloudFront VPC origins among what the
+  block stops
+  ([AWS service impact and support](https://docs.aws.amazon.com/vpc/latest/userguide/security-vpc-bpa-basics.html)),
+  says that CloudFront sends no connection to a subnet under it
+  ([CloudFront FAQ, "How does VPC origins work with AWS VPC Block Public Access?"](https://aws.amazon.com/cloudfront/faqs/)),
+  and tells those who use the block to exclude the VPC or the origin's private
+  subnets before they make a VPC origin
+  ([Migrate Amazon CloudFront public origins to private VPC origins, Prerequisites](https://aws.amazon.com/blogs/networking-and-content-delivery/migrate-amazon-cloudfront-public-origins-to-private-vpc-origins/)).
+- Not measured: `block-bidirectional`. AWS's documentation says that it also
+  blocks traffic through NAT gateways, which is how the tasks pull the Open
+  WebUI image and reach the services that have no VPC endpoint here
+  ([Network](#network-nat-gateways-and-vpc-endpoints)). So the exclusions of
+  the private subnets that were measured under `block-ingress` leave the NAT
+  gateways blocked there, and more than the VPC origin would fail; whether
+  `OpenWebUI-Network` itself deploys under it is not measured either.
+- Not measured: an `allow-egress` exclusion. AWS describes it as leaving
+  inbound traffic blocked, which is why the steps above ask for
+  `allow-bidirectional`.
+- AWS also states that turning the block on for the subnets of a VPC origin
+  that already serves ends CloudFront's connections to it: a deployment that
+  runs stops answering until those subnets are excluded.
+
 ### Region and model prerequisites
 
 The script defaults to `us-east-1`, the documented region for the full
@@ -136,6 +294,23 @@ deploy. `ENABLE_RAG_WEB_SEARCH` and `RAG_WEB_SEARCH_ENGINE` are not operator
 settings, and those releases do not read them: in `.env` such a line is named
 in the output and not passed on, and bare CDK refuses an `appEnv` that holds
 one. Write the two names above instead.
+
+`CORS_ALLOW_ORIGIN` lists the origins a browser page may call the
+application from. Set it to the application's own address, the Compute
+stack's `AppUrl` output (the value the stacks give `WEBUI_URL`), in lower
+case and with no trailing slash:
+`CORS_ALLOW_ORIGIN=https://<your application's address>`, for example
+`https://chat.example.com` on a custom domain. Without a custom
+domain that address is known only after the first deploy: leave the line out
+until then. Open WebUI reads the name from the environment only (its
+`config.py` at v0.14.1), not from the Admin Panel. Its default is `*`, any
+origin, and the stacks set no value of their own. Several origins are
+separated by `;`, with no spaces. Each must be `http` or `https` with a host,
+or the application does not start and the deployment rolls back. The
+application's live connection (Socket.IO) takes the same list and compares
+the browser's `Origin` with each entry as written: where no entry matches
+to the character (a trailing slash, a space, a capital letter), it refuses
+the connection of a page of that origin, and the application still starts.
 
 ### 2. Select the upstream image behavior
 
@@ -252,7 +427,9 @@ one the image pins in `backend/requirements.txt`:
   `adminApiRateLimit` and `adminApiBurstLimit` (keys of
   `infra/deploy.config.json`, or `-c` with bare CDK) change that, and the
   API writes a line for each request to a log group
-  ([Console and API](METERING.md#console-and-api)).
+  ([Console and API](METERING.md#console-and-api)). A deployment that has
+  the module does not lose it by a deploy without the option:
+  [De-wire the module](METERING.md#de-wire-the-module) has the three steps.
 - **Scheduled model refresh:** set `ENABLE_MODEL_REFRESH=true` in `.env` and,
   optionally, `MODEL_REFRESH_RATE_HOURS=24`. With `--metering`, read
   [the model list with the scheduled refresher](METERING.md#the-model-list-with-the-scheduled-refresher)
@@ -349,7 +526,7 @@ A value a setting does not take stops the synthesis.
 | `redisSnapshotRetentionDays` | `0` | `0` to `35` | Days ElastiCache keeps each daily snapshot of the Redis node. `0`, the default, takes no snapshot. |
 | `redisSnapshotNode` | unset | a node id | The Redis node the snapshot is taken from. Only for turning snapshots on in a deployment that exists (below); refused while `redisSnapshotRetentionDays` is `0`. |
 | `redisFailover` | `off` | `on`, `off` | `on` adds a second Redis node in another Availability Zone and lets ElastiCache promote it when the first fails. |
-| `redisAccessControl` | `off` | `off`, `attached`, `optional`, `required` | Whether Redis asks its clients for a user name and a password. Four values, taken one at a time: [Redis access control](#redis-access-control). |
+| `redisAccessControl` | `off` | `off`, `attached`, `optional`, `required` | Whether Redis asks its clients for a user name and a password. Four values, taken in order in a deployment that serves: [Redis access control](#redis-access-control). |
 | `redisPasswordSerial` | `1` | `1` to `9999` | Which generated password the application's Redis user has; raising it by one makes a new one ([Redis access control](#redis-access-control)). Refused while `redisAccessControl` is `off`. |
 
 What keeps the data needs no setting. The stores a deployment cannot
@@ -556,20 +733,54 @@ asks for.
 `attached` and `optional` protect nothing. They are the steps on the way,
 not places to stay.
 
+**Why it is off by default.** Three reasons, none of them against turning
+it on:
+
+- A default has to pass on the update of a deployment that exists; the
+  snapshot default is `0` for the same reason (the note in
+  `infra/lib/data-settings.ts`). A
+  deployment made before this setting existed is at `off`. Were the default
+  `required`, its next deploy would go from `off` straight to `required`,
+  and Redis would refuse the running tasks until the Compute stack had
+  replaced them (the order, below).
+- The role CloudFormation deploys the Data stack with must read the
+  password's secret ("Where the password is", below). The default CDK
+  bootstrap's role can; a narrowed one cannot until it is granted, and
+  until then a default other than `off` would fail its Data stack.
+- In a deployment as the sample makes it, Redis's security group admits
+  the application's tasks and nothing else, and the tasks hold the
+  password. So `required` keeps out no client that reaches Redis today:
+  what it adds is against a client that the security group is later
+  opened to.
+
+**A new deployment that wants it** sets `required` in
+`infra/deploy.config.json` before the first deploy, with a deploying role
+that is allowed `secretsmanager:GetSecretValue` on the password's secret
+(the default CDK bootstrap's is): the Data stack is created before the
+Compute stack, so the first task starts with the password, and there is
+no order to keep.
+
 Give the setting like the ones above: a key of `infra/deploy.config.json`
 (`devRedisAccessControl`, `prodRedisAccessControl` for a named environment)
 or, with bare CDK, context. Any other value stops the synthesis.
 
 **The order, in a deployment that serves.** One value at a time, one deploy
-for each, and let each deploy finish:
+for each (one exception, below), and let each deploy finish:
 
 - Up: `off` → `attached` → `optional` → `required`.
 - Down: `required` → `optional` → `attached` → `off`.
 
-A deployment that does not exist yet can start at any value: the Data
-stack is created before the Compute stack, so the first task starts with
-the password. Do not skip a value in a deployment that serves. The Data
-stack is deployed before the Compute stack, so from `off` or `attached`
+One pair may be taken in one deploy: `off` straight to `optional`. The
+Data stack is deployed before the Compute stack, and at `optional` the
+Data stack is `attached`'s, which leaves the open `default` in the group.
+So that deploy is `attached` and then `optional`, in the order above: the
+running tasks, which send no password, are let in until the Compute stack
+has replaced them with tasks that sign in. If the Compute stack's update
+fails, the deployment is where `attached` leaves it. A deployment with one
+task was taken this way with Open WebUI running (measured, below).
+
+Apart from that pair, do not skip a value in a deployment that serves. The
+Data stack is deployed before the Compute stack, so from `off` or `attached`
 straight to `required` Redis refuses the running tasks before the new ones
 exist; and
 from `optional` or `required` straight to `off` the Data stack would
@@ -722,11 +933,42 @@ the password from the start. What follows from the table:
   `{{resolve:secretsmanager:…}}`. The events written after a password's
   secret was deleted were not compared with it.
 
-Not measured: Open WebUI itself on any of these steps, among it whether
-its Redis client connects again after Redis closes a connection; a
-two-node group (`redisFailover=on`); a Redis version other than 7.1.0;
-load during a step. The steps were run on the group alone, with the
-client above in the place of the tasks.
+The steps in the table were run on the group alone, with the client above
+in the place of the tasks.
+
+**With Open WebUI running.** Two of the steps up were then taken in a
+deployment of this sample that serves, by two deploys, with Open WebUI
+v0.14.0. What bounds the result: one task, one node, Redis 7.1, and about
+one request a minute at the load balancer throughout.
+
+| | `off` → `optional`, one deploy (Data, then Compute) | `optional` → `required` (Data alone) |
+|---|---|---|
+| What was `modifying`, and how long | The replication group, 1 min 34 s. The Data stack's update took 2 min 52 s. | The user group, 2 min 18 s; the replication group stayed `available`. The Data stack's update took 2 min 35 s. |
+| The tasks | Replaced by the Compute stack: the service was steady 10 min 9 s after that update began. | Not replaced: the Compute stack had no change. |
+| 5xx, from the load balancer and from the task | 0 | 0 |
+| Failed sign-ins to Redis (`AuthenticationFailures`), and commands refused (`CommandAuthorizationFailures`) | 0 | 0 |
+| Redis errors in the task's log (`WRONGPASS`, `NOAUTH`, `NOPERM`, a connection error, a traceback) | 0 | 0 |
+| The connections that were open | Not read: the tasks were replaced. The keys Redis held were kept. | 14 before, during and after (ElastiCache's own among them), none new, and the commands kept their rate. So the task's connections stayed open and went on working, which with `default` closed means they were signed in as `openwebui` (inferred, not read). |
+| Log lines holding a Redis URL with the password | 0 | 0, over all the log group keeps |
+| Replaced | The task definition's revision, nothing else. | Nothing. |
+
+A task started after `default` was closed was read as well (the service's
+tasks were replaced with `aws ecs update-service --force-new-deployment`):
+it opened 4 connections, with no failed sign-in, no refused command and
+no Redis error in its log, and the commands kept their rate, so its
+connections signed in. The service was steady 10 min 1 s after the call,
+with no 5xx.
+
+So with one task and next to no traffic, neither deploy cost the
+application anything that these measures show. The zeros of 5xx are from
+about one request a minute and are weak evidence for a deployment under
+load.
+
+Not measured: a two-node group (`redisFailover=on`); a Redis version
+other than 7.1; load during a step, and a signed-in person's chat during
+one; whether Open WebUI's Redis client connects again after Redis closes
+a connection (by the count above, Redis closed none at `required`);
+more than one task; Open WebUI on the steps down and on a new password.
 
 ### Network: NAT gateways and VPC endpoints
 
@@ -975,8 +1217,8 @@ was.
 
 | Setting | Default | Values | What it does |
 |---|---|---|---|
-| `passwordMinLength` | `8` | `8` to `99`; with metering on, to `24` | The least number of characters of a password. The other rules stay: a lower-case letter, an upper-case letter and a digit. |
-| `mfa` | `optional` | `optional`, `required`; with metering on, `optional` only | `optional`: a person may add an authenticator app (TOTP) as a second factor. `required`: every person signs in with one. |
+| `passwordMinLength` | `8` | `8` to `99`; with metering on or `servedCheck=on`, to `24` | The least number of characters of a password. The other rules stay: a lower-case letter, an upper-case letter and a digit. |
+| `mfa` | `optional` | `optional`, `required`; with metering on or `servedCheck=on`, `optional` only | `optional`: a person may add an authenticator app (TOTP) as a second factor. `required`: every person signs in with one. |
 
 Know what each does to a pool that has people in it before you change it:
 
@@ -997,7 +1239,8 @@ Know what each does to a pool that has people in it before you change it:
   account in a test deployment first.
 - **With metering on**, the module's canaries sign in to the pool with a
   password of 24 characters and nothing else, so `mfa=required` and a
-  minimum above `24` are refused at synthesis.
+  minimum above `24` are refused at synthesis. The same holds with
+  `servedCheck=on`, for the user of [the served check](#the-served-check).
 
 People sign in to the application through one app client of the pool,
 `open-webui-app`, and by default that client offers the pool's own directory
@@ -1035,6 +1278,68 @@ it:
   account that comes through the provider into `admin` first. The metering
   console has an app client of its own, which this setting does not change
   and which offers the pool's own directory alone.
+
+A tool that runs in a terminal on a person's own machine cannot sign in
+through `open-webui-app`: that client has a secret, which the application
+keeps, and its one callback is the application's address. Where such a tool
+needs a token of the pool (for a service of yours that trusts the pool, the
+sample itself has none), the setting `commandLineClientPort` makes a second
+app client, `open-webui-cli`. Its value is the port the tool listens on, from
+`1024` to `65535`; the client's one callback is
+`http://localhost:<port>/callback`. The setting has no `deploy.sh` flag: give
+it as a key of `infra/deploy.config.json` (`devCommandLineClientPort`,
+`prodCommandLineClientPort` for a deployment made with `--environment`) or as
+context (`-c commandLineClientPort=8976`). The Auth stack's outputs
+`CommandLineClientId` and `CommandLineClientCallbackUrl` give the tool what
+it needs. Unset, there is no such client. It needs
+`appClientIdentityProviders`, so like that setting it comes after the first
+deploy, once the provider is in the pool. What the client is, and is not:
+
+- **No secret, and the authorization code grant alone.** The tool opens the
+  browser at the pool's `/oauth2/authorize` with a PKCE challenge and
+  exchanges the code at `/oauth2/token` with the verifier. An app client has
+  no property that requires PKCE, so a tool that leaves it out is not
+  refused: use one that sends it.
+- **`localhost`, by name.** Cognito takes a callback without TLS for
+  `localhost` only, so the callback names the host and not `127.0.0.1`. A
+  browser may resolve the name to `::1`: a tool that listens on `127.0.0.1`
+  alone can miss the answer.
+- **Your identity provider only.** The client offers the providers of
+  `appClientIdentityProviders` and never the pool's own directory: the
+  setting is refused when that list is not given or names `COGNITO`. A client
+  without a secret can be used by anyone who knows its id, and the sample
+  puts no password form behind one. It also has no sign-in through the API:
+  no SRP, no password and no administrator flow, only the refresh of a token
+  it issued.
+- **Accounts.** As with the application's client, whoever the provider
+  authenticates gets an account in the pool at their first sign-in, here
+  without ever opening the application. Such an account is in none of the
+  role groups.
+- **What its tokens carry.** The one scope is `openid`. Without
+  `aws.cognito.signin.user.admin` the access token cannot read or change the
+  person's account in the pool. It lasts 60 minutes, and so does the ID token
+  issued with it, which carries the person's attributes as the pool has
+  them (the address among them). The refresh token lasts one day and can be
+  revoked (`/oauth2/revoke`); the person then signs in again. A service that
+  checks only a token's signature still takes an access token issued before
+  the revocation until it expires.
+- **No way into the sample's own gateway.** The inference gateway's
+  authorizer lists the application's client and the clients of the
+  deployment's own checks, not this one, so a token of `open-webui-cli` gets
+  no model there. Which service accepts it is yours to set, on that service.
+- **Its pages are Cognito's own.** The stack gives the client a Managed
+  Login style of Cognito's values, as the application's client has, so the
+  pool has a page to show for it (an error, for one). Have the tool name
+  the provider on the authorize request (`identity_provider=<name>`), which
+  asks the pool to send the browser straight to the provider. Neither that
+  request nor one that names no provider was tried on this client for this
+  sample: try the sign-in once before people depend on it.
+
+Another port is an update of the same client: its id and the tokens it
+issued stay. To take the client away, remove the setting and deploy:
+CloudFormation deletes it, and its refresh tokens stop working. An access
+token it issued before stays valid until it expires, 60 minutes at most, for
+a service that checks the token's signature and not the client.
 
 A deployment made before this setting existed has registration open. Its next
 deploy closes it unless `--self-signup` is passed; the pool is updated in
@@ -1090,6 +1395,17 @@ it when the bootstrap is managed elsewhere (a customised template, another
 team's pipeline). With a qualifier of your own, set
 `@aws-cdk/core:bootstrapQualifier` in the `context` of `infra/cdk.json`: the
 stacks, `cdk bootstrap` and the script's read then all use that qualifier.
+The script gives `cdk bootstrap` an empty `--app`, so that the CDK CLI does
+not build the stacks for it: a first deployment is bootstrapped before it has
+an address or an image. To bootstrap by hand in `infra/`, do the same
+(`npx cdk bootstrap aws://ACCOUNT/REGION --app ""`): without it the CLI builds
+the application first and, on a first deployment, stops at
+`No application address`.
+Before any of this the script reads the Region's VPC Block Public Access and
+stops when it is on and neither the deployment's private subnets nor its VPC
+are excluded;
+`--network-only` and `--ignore-vpc-block-public-access` belong to that case:
+[VPC Block Public Access](#vpc-block-public-access).
 `--environment dev` (or `prod`) deploys the `OpenWebUI-Dev-*`
 (`OpenWebUI-Prod-*`) stacks, whose resources carry the environment's name, so
 that two deployments can share an account and region.
@@ -1098,7 +1414,11 @@ that two deployments can share an account and region.
 
 The supported script:
 
-1. validates local tools, AWS credentials, account, and configuration;
+1. validates local tools, AWS credentials, account, and configuration, and
+   reads the Region's [VPC Block Public Access](#vpc-block-public-access):
+   where it is on and neither the deployment's private subnets nor its VPC
+   are excluded, the script stops here, before it has written or created
+   anything;
 2. checks the application settings in `.env` and keeps them in
    `infra/deploy.config.json`;
 3. installs the CDK dependencies as `infra/package-lock.json` names them
@@ -1115,7 +1435,9 @@ The supported script:
    `infra/deploy.config.json`;
 7. finds the application's address (below); and
 8. runs `cdk deploy --all` with the selected feature/sizing contexts and
-   prints the stacks' outputs from the file `cdk deploy` wrote.
+   prints the stacks' outputs from the file `cdk deploy` wrote. With
+   `--network-only` it deploys `OpenWebUI-Network` in place of `--all`, prints
+   the VPC's id and its private subnets' ids, and ends: no second run follows.
 
 The script ends there. It makes no call to AWS after `cdk deploy`: the task
 definition, the app client and the service are what CloudFormation deployed.
@@ -1144,11 +1466,12 @@ under keys of their own in `infra/deploy.config.json` (`devAppHost`,
 same with `prod`). A named environment does not take the default deployment's
 image, address or domain from the file: each deployment is given its own.
 
-The Cognito app-client secret needs no step: the Auth stack stores it in
-Secrets Manager as `open-webui/app-client-secret`
+The Cognito app-client secret needs no step: a function of the Auth stack
+makes it and stores it in Secrets Manager as `open-webui/app-client-secret`
 (`open-webui/<environment>-app-client-secret` when an environment is set) and
-the task definition reads it from there. The Compute stack holds no copy of
-it: the earlier `open-webui/cognito-client-secret` and the execution role's
+the task definition reads it from there
+([The app client's secret](#the-app-clients-secret)). The Compute stack holds
+no copy of it: the earlier `open-webui/cognito-client-secret` and the execution role's
 read of it are gone. A deployment whose service still runs a task definition
 that names that secret takes one step first:
 [From a deployment that an earlier `deploy.sh` made](#from-a-deployment-that-an-earlier-deploysh-made).
@@ -1180,7 +1503,7 @@ The base application has five stacks; metering adds a sixth:
 |---|---|---|
 | `OpenWebUI-Network` | — | VPC, subnets, NAT, endpoints, security groups |
 | `OpenWebUI-Data` | Network | Aurora, Redis, upload bucket |
-| `OpenWebUI-Auth` | — | Cognito user pool/client/domain/groups, app-client secret |
+| `OpenWebUI-Auth` | — | Cognito user pool/client/domain/groups, app-client secret and the function that sets it |
 | `OpenWebUI-Gateway` | Auth | AgentCore gateway, interceptor, target, optional model refresh |
 | `OpenWebUI-Metering` | Gateway | Optional table, settlement/recovery/pricing/assurance, API, console |
 | `OpenWebUI-Compute` | Data, Auth, Gateway, and Metering when enabled; also consumes Network resources | Fargate, internal ALB, CloudFront, application secrets/runtime wiring |
@@ -1255,8 +1578,9 @@ aws logs tail /ecs/open-webui \
 ```
 
 Confirm it installed/refreshed the Claude pipe and native `gw`/`gwr`
-connections. An application health check alone does not prove the integrations
-seeded.
+connections, and that a line of it names `store`
+([Data protection and retention](#gwr-store)). An application health check
+alone does not prove the integrations seeded.
 
 ### 4. Walk all three lanes
 
@@ -1280,7 +1604,9 @@ understand that the capture canary begins at EventBridge rather than at the Open
 WebUI filter. The served canary sends one small request an hour to a model on
 each of its lanes (`servedCanaryLanes`; two open-weight models by default) and
 reports Failure for a lane whose model the account cannot call:
-[`METERING.md#the-served-canary`](METERING.md#the-served-canary).
+[`METERING.md#the-served-canary`](METERING.md#the-served-canary). A deployment
+without metering gets the same question asked by the opt-in
+[served check](#the-served-check).
 
 ## Post-deployment configuration
 
@@ -1348,8 +1674,9 @@ architecture rather than describing the default as compliant.
 - AgentCore validates the user's access token; the gateway IAM role invokes
   Mantle. The token must come from this deployment's pool through one of the
   gateway's app clients and, with the group check on (the default), hold one
-  of the application's role groups in `cognito:groups`: an account in no
-  permitted group is answered 403 `insufficient_scope`
+  of the application's role groups in `cognito:groups` (or the group of the
+  metering canaries or of the served check, where the deployment has them):
+  an account in no permitted group is answered 403 `insufficient_scope`
   ([Review registration and groups](#4-review-registration-and-groups)). With
   `gatewayGroupCheck=off` the app client alone decides.
 - These five roles are each allowed the `bedrock-mantle` actions they
@@ -1420,6 +1747,14 @@ architecture rather than describing the default as compliant.
   action on the pool and not on a group: those three roles could put any user
   of the pool in any of its groups, `admin` included, as they can already set
   any user's password.
+- With `servedCheck=on`, the same holds for [the served check](#the-served-check)
+  on a deployment with or without metering: its app client, which the gateway
+  also trusts, offers only the administrative password flow; its user passes
+  the group check through a group of its own, `served-check`; and its
+  function's role holds `AdminGetUser`, `AdminCreateUser`,
+  `AdminSetUserPassword`, `AdminAddUserToGroup` and `AdminInitiateAuth` on the
+  pool, so that one role could set any user's password and put any user in
+  any group. Leave the check off where no function should hold that.
 - With metering, the console's app client, which the gateway does not trust,
   has no secret and names one flow, the refresh of a token it issued: a
   person signs in through it by Managed Login (authorization code with PKCE)
@@ -1452,6 +1787,122 @@ referrer, the status and the user agent; no cookies and no request bodies.
 The query string of the sign-in callback carries the one-time authorization
 code. Objects expire after 90 days. Treat the bucket as personal data, and
 decide who may read it.
+
+<a id="gwr-store"></a>**Amazon Bedrock keeps a chat on the Responses lane
+for 30 days unless the request says not to.** The connection `gwr` sends a
+chat to the gateway's `/inference/v1/responses`, and the gateway's target
+calls the Responses API on `bedrock-mantle`. AWS's pages
+([How the Responses API stores conversation state](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-responses-api.html),
+[Data retention](https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html))
+say what that API keeps, and the sample's maintainers measured it through a
+gateway made as this sample makes it (below).
+
+- **What is kept, where, how long.** `store` is `true` by default. Amazon
+  Bedrock then keeps the response, its input and its output, for 30 days,
+  in the deployment's own account, in the gateway's Region, in the Project
+  the request ran in: `default`, or with the metering module the Project
+  of the person's group. For a chat the input is the whole conversation so
+  far.
+- **Who can read one back.** A principal of the account that is allowed
+  `bedrock-mantle:GetInference` on that Project, with
+  `GET /v1/responses/{id}` on `bedrock-mantle`. Not a person who signs in
+  here: the gateway answers a `GET` or a `DELETE` of
+  `/inference/v1/responses/{id}` with 400 before the interceptor or a model
+  is called, and its role is allowed `ListModels` and `CreateInference`
+  only. Decide who in the account holds `bedrock-mantle:GetInference`.
+- **What the sample does.** The seeder (`pipe/seed.py`) writes
+  `store: false` as a custom parameter into Open WebUI's two sets of
+  default request parameters: the one for chats (the configuration key
+  `models.default_params`) and the one for the requests Open WebUI makes
+  itself, such as titles, tags and follow-ups (`system_model.params`). A
+  connection has no setting for a field of the request body (Open WebUI
+  v0.14.0), so the defaults are the one place the sample can say it, and
+  **every model of every connection of the deployment gets
+  `store: false`**, `gw` too. The gateway and both interceptors pass the
+  field on as it is given. The seeder adds `store` only where a set of
+  defaults does not name it, and puts it back at the next start where it
+  was taken out: to keep the stored responses, give `store` the value
+  `true` there; to send none, the value `null`.
+- **What the defaults do not reach** (read in Open WebUI's code at
+  v0.14.0): the requests Open WebUI makes with neither set of defaults
+  (among them memory, tool search, the emoji for a call, and the
+  tool-choosing prompt of `legacy` function calling), and a call to Open
+  WebUI's own OpenAI-compatible API by an API key. The Claude pipe sends
+  named fields only, so `store` does not reach Anthropic Messages, which
+  has no such field and keeps nothing this way. One side effect: with any
+  parameter in `system_model.params`, Open WebUI no longer adds its own
+  limit of 1,000 tokens to a title request.
+- **The two ways it is stopped, and what each costs.**
+  1. `store: false` on each request, which is what the sample's default
+     does. It costs the sample nothing: Open WebUI sends the whole
+     conversation at each turn and names no earlier response (the sample
+     does not set `ENABLE_RESPONSES_API_STATEFUL`; do not set it with
+     `store: false`, because a request that names a response sent with
+     `store: false` is answered 404). It is a default, so a model's own
+     parameters or a person's chat controls can say otherwise, and it does
+     not promise that nothing is retained: the Data retention page says
+     some models keep data for abuse detection, not readable by id.
+  2. The account's data retention mode set to `none`
+     (`PUT /v1/data_retention` on `bedrock-mantle`, the action
+     `bedrock-mantle:PutAccountDataRetention`), or the same for one
+     Project. It holds whatever a request says. It costs more: it is for
+     every caller of `bedrock-mantle` in the account and Region (or the
+     Project), a request with `store: true` is refused, and a model that
+     requires retention is no longer available. `bedrock-runtime` has a
+     setting of its own, which the sample's gateway does not use.
+- **A deployment from before this default.** Its next start writes the
+  default. Responses already sent stay for their 30 days, or until someone
+  allowed `bedrock-mantle:DeleteInference` deletes them by id.
+- **How it was measured** (2026-12-15, `us-east-1`, one model, a gateway
+  made as this sample makes it without the metering module, with requests
+  of the maintainers' own). A Responses request with no `store`: read back
+  from `bedrock-mantle` by its id, 200. The same with `store: false`: 404,
+  and a follow-up naming it as `previous_response_id`: 404. With
+  `store: true`: 200. A `GET` and a `DELETE` of the response through the
+  gateway: 400 each time, and the interceptor was not called. Chat
+  Completions on `bedrock-mantle` took `store: false` from one model of
+  each of nine providers. Not measured: other Regions.
+
+  Two more measurements the same day, for the sample's own senders
+  (below), neither with the one model or the gateway of the first.
+  Straight at `bedrock-mantle`, with the refresher's request, each of the
+  64 models the catalog listed: on both Chat Completions paths every one
+  was answered with the same status with `store: false` as without it
+  (46 models with 200 on a path); on the Responses paths 20 answered 200
+  with `store: false`, and none of the others answered 200 without it
+  (one was refused for its rate limit both ways and is not decided). And
+  through a gateway with the metering module's interceptor, which writes
+  the request body again: the served canary's two requests were answered
+  200 with `store: false`, and the Responses one was then not there to
+  read back (404). Not measured: a metering deployment with a project
+  map.
+- **Not covered by the default:** the requests Open WebUI makes with
+  neither set of defaults (**What the defaults do not reach**, above). The two
+  parts of the sample whose own requests a model answers are not reached
+  by the default either, since they do not go through Open WebUI; each
+  says `store: false` itself, on Chat Completions and on Responses, so
+  nothing they send is kept this way. Neither sends a person's text.
+  1. The metering module's served canary, once an hour on each lane it is
+     given; its input is the one word `canary`.
+  2. The scheduled model refresher, where it is turned on
+     (`ENABLE_MODEL_REFRESH=true`, off by default), at each run (every 24
+     hours unless `MODEL_REFRESH_RATE_HOURS` says otherwise): one request
+     with the input `hi` to each model of the catalog on each path of the
+     two lanes, straight to `bedrock-mantle` as the refresher's own role
+     and not through the gateway. `scripts/probe-model-capabilities.py`
+     sends the same requests, as whoever runs it, each time it is run.
+
+  Their requests to Anthropic Messages have no `store` and keep nothing
+  this way. A deployment from before they said `store: false` sent the
+  Responses ones without it: each that a model answered is kept for its
+  30 days in the account that sent it (the deployment's, or for the
+  script the account of whoever ran it), in the Project the request ran
+  in. No more are added once the deployment is updated to this version:
+  the canary is the metering stack's and the refresher the gateway
+  stack's, so both stacks; and for the script, once it is run from this
+  version. Those already there go when their 30 days end. Deleting one
+  sooner takes its id, and the refresher and the script keep none; the
+  canary's is the `response_id` of its usage event.
 
 Aurora keeps automated backups for 7 days, and the Redis node is not
 snapshotted, unless the deployment sets otherwise
@@ -1555,8 +2006,18 @@ coverage reads Unhealthy.
   Amazon ECR through the VPC's two Amazon ECR interface endpoints and the
   image layers through its Amazon S3 gateway endpoint, and the task security
   group allows all outbound traffic. GuardDuty sets up the agent's connection
-  for the telemetry itself: a link-local address, or a `guardduty-data` VPC
-  endpoint that it creates.
+  for the telemetry itself. In the measured run below it made a
+  `guardduty-data` interface endpoint in the VPC's two private subnets, with
+  a security group of its own named `GuardDutyManagedSecurityGroup-<vpc id>`
+  (inbound 443 from the VPC's range); both carry the tag
+  `GuardDutyManaged`:`true` and are in none of the sample's stacks, which
+  matters when the deployment is removed ([Cleanup](#cleanup)).
+- **Measured**, in one run (us-east-1, 2026-12-15, Runtime Monitoring on with
+  `ECS_FARGATE_AGENT_MANAGEMENT` `ENABLED`): the task's two containers,
+  `OpenWebUI` and `aws-guardduty-agent-…`, both read `RUNNING` 5 and 54
+  minutes after the task started, and GuardDuty's coverage of
+  `open-webui-cluster` read `HEALTHY` with no issue 31 and 54 minutes after
+  it. Nothing else was set for the agent. It is one account and one task.
 
 GuardDuty's requirements are in
 [Prerequisites for AWS Fargate (Amazon ECS only) support](https://docs.aws.amazon.com/guardduty/latest/ug/prereq-runtime-monitoring-ecs-support.html).
@@ -1584,9 +2045,11 @@ is outside that: the one that sets the retention sets 1 day on its own group.
 A deployment creates a group that does not exist yet, and sets the retention
 on one that Lambda created earlier without changing its events. The
 functions' log groups are not stack resources, so they stay, with their
-retention, when a stack is removed (see [Cleanup](#cleanup)). The
-application's group, `/ecs/open-webui`, is a resource of the Compute stack,
-keeps 30 days and is deleted with that stack.
+retention, when a stack is removed (see [Cleanup](#cleanup)). Two groups are
+stack resources, keep 30 days and are deleted with their stack: the
+application's, `/ecs/open-webui`, of the Compute stack, and the group of the
+function that sets [the app client's secret](#the-app-clients-secret), of the
+Auth stack.
 
 ### Service health
 
@@ -1604,7 +2067,7 @@ Check:
 Every deployment has these CloudWatch alarms. The names of a deployment made
 with `--environment` start with `dev-` or `prod-` instead of `owui-`. None is
 in `ALARM` while its metric has no data, so an idle or paused deployment is
-quiet.
+quiet. The opt-in [served check](#the-served-check) adds two of its own.
 
 | Alarm | In `ALARM` when | What to do |
 |---|---|---|
@@ -1653,6 +2116,211 @@ out keeps the old target.
 - What the functions publish themselves stays where it was: the model
   refresher's report on its own topic (`ModelRefreshTopicArn`) and the
   metering module's quota warnings on the metering alerts topic.
+
+### The served check
+
+A deployment without the metering module has nothing that asks, on a
+schedule, whether a model answers: the alarms above read the application,
+the database and the cache. The served check does. It is off unless asked
+for, because each run calls a model.
+
+**What it is.** With `servedCheck=on` the Gateway stack makes a function,
+`open-webui-served-check` (`dev-…` or `prod-…` with `--environment`), that
+runs once an hour. A run signs in as a user of the check's own and sends one
+request to the gateway's inference address on each lane it is given, asking
+for the fewest output tokens the lane takes (`max_tokens` 1 on
+`chat/completions` and `messages`; `max_output_tokens` 16 on `responses`,
+with `store: false` so the response is not kept). It holds every answer to
+200 with a model's reply. It does not go through the application, and no
+person's sign-in is involved. The gateway admits it with metering off, on,
+and during `--metering-detach`.
+
+**What it costs.** One request an hour on each lane: 2 an hour with the
+default lanes, 3 with all three, each a few input tokens and at most 16
+output tokens, billed by Amazon Bedrock at the model's price. Beside that:
+24 invocations a day of a 256 MB function, one secret, two alarms and two
+custom metrics. With metering on, the module admits the check's user like
+any other in no cost-center group, but nothing settles its requests: the
+check sends no usage event, so each request leaves an estimate that the
+sweeper refunds (one more on `SweptEstimates` for each lane of each run).
+The check's calls are then billed by Amazon Bedrock and are in no ledger
+row: they add a few tokens an hour to the billed side of the nightly
+reconciliation, which the module's own served canary does not
+([what each canary leaves in the books](METERING.md#what-each-canary-leaves-in-the-books)).
+With metering on, the served canary already asks the same question; the
+check is for a deployment without the module, and for the steps of taking
+it out.
+
+**Turn it on.** Like `alarmNotification` it has no `deploy.sh` flag: give
+`"servedCheck": "on"` in `infra/deploy.config.json` (`devServedCheck`,
+`prodServedCheck` for a deployment made with `--environment`) or, with bare
+CDK, `-c servedCheck=on`, and deploy. Any value but `on` or `off` stops the
+synthesis. The lanes and their models are `servedCanaryLanes`, the setting
+the metering module's served canary reads
+([`METERING.md`](METERING.md#the-served-canary) says how to choose them):
+unset, `chat/completions` and `responses` on two open-weight models. A lane
+whose model the account cannot call fails every run. With the check on,
+`mfa=required` and a `passwordMinLength` above 24 stop the synthesis: the
+check's user signs in with a password alone, of 24 characters.
+With the check on and the gateway's group check on, an
+`OAUTH_ALLOWED_ROLES` that names `served-check` stops the synthesis too: the
+name is the check's.
+`servedCheck=off`, or the key taken out, and a deploy remove what the check
+made except two things: its user, which stays in the pool, in no group, with
+a password nothing holds any more (delete `served-check@example.invalid`
+there if you want it gone), and the function's log group, which keeps its
+30 days. Turned on again, the check sets the user's password to the new
+secret's at its first run and goes on.
+
+**Who the check is.** The Gateway stack makes an app client `served-check`,
+a group `served-check` and a generated password
+(`open-webui/served-check-password` in AWS Secrets Manager); with
+`--environment` the client and the secret carry the prefix
+(`dev-served-check`, `open-webui/dev-served-check-password`) and the group
+and the user do not. The function makes the user
+`served-check@example.invalid` in the pool's own directory at its first run
+and, at every run, sets its password to the secret's and puts it in that
+group. The gateway admits the client, and,
+where the gateway's group check is on, the group. The client offers one
+sign-in flow, `ADMIN_USER_PASSWORD_AUTH`, which Cognito serves only to a
+caller with `cognito-idp:AdminInitiateAuth` on the pool: nobody signs in
+through it with a password alone. The group is no role of the application
+(`OAUTH_ALLOWED_ROLES`), so the user cannot open Open WebUI, and no
+cost-center group. The function's role may find or make users of the pool,
+set a password, add to a group and sign in (Cognito authorizes these on the
+pool, not on one user), read the one secret and write the check's metrics.
+It holds no Amazon Bedrock permission.
+
+**What a run reports.** One of two metrics in the namespace
+`OpenWebUI/ServedCheck`: `ServedCheckOK`, or `ServedCheckFailure` when a
+lane was refused, gave no answer (a wait of 30 seconds, a refused
+connection, an answer cut short), or answered with something that is not a
+model's reply, and also when the run did not get as far as a lane (its
+password, its user, its group or its sign-in failed). A failed run also
+ends in an error, so the function's own `Errors` metric counts it, and it
+is not retried: the next hour's run is the next reading. A run that the
+function's two-minute time-out ends writes neither metric; `Errors` counts
+it, and the second alarm below sees two such hours.
+
+| Alarm | In `ALARM` when | What to do |
+|---|---|---|
+| `owui-open-webui-served-check` | A run reported `ServedCheckFailure` in the last hour. | Read the function's log (`/aws/lambda/open-webui-served-check`): each failed lane has one line, `SERVED CHECK FAILED: lane=… status=… code=… body=…`. 401 or 403 `insufficient_scope` is the gateway's authorizer; 403 or 404 with a model-side code is a model the account or the gateway's role cannot call; `status=none` is no answer (a time-out, a refused connection, an answer cut short). People's requests on that lane probably fail the same way. A run with no such line and `served check could not complete its run` with a traceback failed before any lane: the secret, the pool (the user, the group `served-check`, the sign-in) or the lanes' setting. |
+| `owui-open-webui-served-check-silent` | No run reported either metric in two consecutive hours. It is in `ALARM` on a new deployment until the first runs have reported. | The check is not running, or fails before it can write its metric: read the function's log and its schedule. |
+
+Both notify `alarmNotification` like the alarms above, and nobody where it
+is not set.
+
+### The app client's secret
+
+The application signs people in as the pool's app client `open-webui-app`,
+with the client's secret. The task reads it when it starts, from the Secrets
+Manager secret `open-webui/app-client-secret` of the Auth stack. No template
+holds the value and no step after the deploy copies it:
+
+1. The Auth stack creates the secret with no value, and a function
+   (`auth/app-client-secret/`, called by the stack's resource
+   `AppClientSecretValue`) makes a value in its own memory, adds it to the
+   app client as a second secret, asks the pool's token address whether it
+   knows the value (with a made-up code and the client's first callback; no
+   person signs in), and writes it to the secret. The secret the client was
+   created with stays for now. The token address can take a minute or two to
+   know a new secret; the function asks for up to four minutes, so this
+   resource can take that long.
+2. The Compute stack's service starts tasks, which read the new value.
+3. When the service is steady, the Compute stack's resource
+   `AppClientEarlierSecretRetired` has the same function delete the client's
+   other secret. The client is left with one secret, the one the tasks use.
+
+This is the same with `deploy.sh`, with `npx cdk deploy --all` and with the
+templates deployed by CloudFormation alone. The value is in no resource
+property, no stack output, no stack event and no log line. The function's
+role may add, list and delete a secret of the pool's app clients, write this
+one secret and read which of its versions is current; it cannot read a
+secret's value. Its log group is a resource of the Auth stack, named
+`OpenWebUI-Auth-AppClientSecretFunctionLogs…` (30 days, deleted with the
+stack): each run names the ids of the client's secrets it added or deleted,
+never a value.
+
+**A deployment made before this version.** Until then the Auth stack's secret
+took the value from the app client resource itself, and CloudFormation keeps
+what it hands to a resource in the stack's events: anyone who may read the
+events of `OpenWebUI-Auth` can read that value there, and an event cannot be
+deleted. Deploying this version is what makes it worthless. One deploy does
+the three steps above. CloudFormation updates the secret where it is, with
+its name and ARN, and leaves its value alone until the function writes the
+new one. The service replaces its tasks once, as for any new task
+definition, people stay signed in, and at the end the value in the events is
+no longer a secret of the client. Check it afterwards; the command prints
+ids and dates, not values (it needs an AWS CLI recent enough to have the
+command):
+
+```bash
+aws cognito-idp list-user-pool-client-secrets \
+  --user-pool-id YOUR_USER_POOL_ID --client-id YOUR_CLIENT_ID \
+  --query 'ClientSecrets[].[ClientSecretId,ClientSecretCreateDate]' --output text \
+  --profile YOUR_PROFILE --region us-east-1
+```
+
+One line, dated at the deploy, is the result. (`UserPoolId` and
+`UserPoolClientId` are outputs of the Auth stack.) Two lines mean the Compute
+stack has not finished: both secrets work, the tasks use either, and the next
+deploy that completes the Compute stack deletes the older one.
+
+**A new value.** The setting `appClientSecretSerial` is a number that says
+which value the deployment is on; it is not the value. It is `1` unless set,
+as a key of `infra/deploy.config.json` (`devAppClientSecretSerial` or
+`prodAppClientSecretSerial` for a deployment made with `--environment`) or as
+`-c appClientSecretSerial=2` with bare CDK. A deploy with the number the last
+one had changes nothing. A deploy with another number makes a new value in
+the three steps above. Keep the number where every later deploy reads it: a
+deploy that leaves it out is a deploy with `1`, which is another number
+again.
+
+**When a deploy fails here.** The stack's event of `AppClientSecretValue` or
+`AppClientEarlierSecretRetired` carries the function's reason, which names
+the call that was refused or what the token address answered, and the log
+group has the run. A failed `AppClientSecretValue` leaves the client and the
+secret as they were: the function deletes the secret it added when it cannot
+verify or write it. After a failed Compute stack the client may have two
+secrets, as above; the next deploy adds nothing and deletes the older one.
+
+One case on the deploy that first brings this change to a deployment made
+before it: when `AppClientSecretValue` has succeeded and the Auth stack then
+rolls back for another cause, the rollback puts the earlier template's value
+back into the secret and removes the function, and the secret the function
+added stays on the client, read by no task. The next deploy then stops on
+two secrets, neither written by the function (below). The tasks use the
+older one, so the one to delete is the newer.
+
+A change of `appClientSecretSerial` that fails for a cause that is still
+there can fail a second time when CloudFormation rolls the Auth stack back,
+because the rollback asks the function for a value under the earlier number.
+The stack is then `UPDATE_ROLLBACK_FAILED`, with the client and the secret
+as they were before the deploy. End the rollback without that resource, and
+deploy again when the cause is gone:
+
+```bash
+aws cloudformation continue-update-rollback --stack-name OpenWebUI-Auth \
+  --resources-to-skip AppClientSecretValue \
+  --profile YOUR_PROFILE --region us-east-1
+```
+
+A client can have two secrets at most. When it has two and the secret's
+current version was not written by the function (a value put there by hand,
+or a secret added to the client by hand), the function cannot tell which one
+the tasks use: both resources fail and delete nothing. Delete the one that is
+not in use, by its id from the command above, and deploy again:
+
+```bash
+aws cognito-idp delete-user-pool-client-secret \
+  --user-pool-id YOUR_USER_POOL_ID --client-id YOUR_CLIENT_ID \
+  --client-secret-id THE_ID_NOT_IN_USE \
+  --profile YOUR_PROFILE --region us-east-1
+```
+
+With one secret on the client and a value put into the secret by hand,
+`AppClientEarlierSecretRetired` has nothing to delete, and a deploy with
+another `appClientSecretSerial` has the function write a value of its own.
 
 ### Update
 
@@ -1791,6 +2459,44 @@ Deleting `OpenWebUI-Compute` is not a data operation — Aurora, Cognito, the
 upload bucket, and the metering table belong to the other stacks. Confirm those
 stacks are still `CREATE_COMPLETE`, then re-run the same deploy command.
 
+### Compute stack fails with `Block Public Access enabled`
+
+The create of `OpenWebUI-Compute` fails at the resource `VpcOrigin`
+(`AWS::CloudFront::VpcOrigin`), and CloudFormation's events give its reason
+as:
+
+```text
+You can't update an endpoint group that has endpoints in a subnet with Block Public Access enabled
+```
+
+The distribution fails with it, no ECS service or task is made, and the stack
+rolls back to `ROLLBACK_COMPLETE`. The other stacks are complete and billed.
+[VPC Block Public Access](#vpc-block-public-access) is on in the Region and
+the load balancer's subnets are not excluded from it; `deploy.sh` stops
+before this unless it could not read the setting, read a mode it does not know, or was
+run with `--ignore-vpc-block-public-access`. Confirm it:
+
+```bash
+aws ec2 describe-vpc-block-public-access-options \
+  --profile "$PROFILE" --region "$REGION" \
+  --query 'VpcBlockPublicAccessOptions.[InternetGatewayBlockMode,ExclusionsAllowed]' \
+  --output text
+```
+
+Then one of two:
+
+- **Go on in this account and Region.** The VPC and its subnets exist now:
+  read the private subnets with the `describe-subnets` command of
+  [VPC Block Public Access](#vpc-block-public-access), step 1, and have them
+  excluded as in its steps 2 and 3. A stack
+  whose first create rolled back cannot be updated, so delete
+  `OpenWebUI-Compute` with the `delete-stack` and `wait` commands of the
+  section above, "A failed create leaves the stack in `ROLLBACK_FAILED`" (it
+  holds no data), and run the same deploy command again.
+- **Leave.** Where the account allows no exclusion (`not-allowed`), or nobody
+  will make one, remove the stacks that are left with [Cleanup](#cleanup) and
+  deploy in an account or Region where the mode is `off`.
+
 ### Sign-in redirects or reports `redirect_mismatch`
 
 Compare the address people use with the Auth stack's `AppCallbackUrl` output
@@ -1848,6 +2554,53 @@ and loses per-user gateway attribution; the task role as deployed is refused
 that call until you add `bedrock-mantle:CreateInference` to it
 ([Identity and permissions](#identity-and-permissions)).
 
+### A Claude chat reads `Claude gateway error` or `The reply was cut off`
+
+These are sentences of the Claude pipe itself (the first two from its
+version 1.2.0, the three for a request that gets no answer from 1.2.1), and
+the rest is in the application's log group, `/ecs/open-webui`.
+
+- `Claude gateway error 200: the answer was not a reply of the Messages API.`
+  The gateway, or something in front of it, answered 200 with what is not a
+  reply: a page of HTML, JSON that ends early, JSON with no `content` list of
+  blocks, or a stream with no event of the Messages API in it (an object with
+  a `type`). The chat shows nothing of the answer and nothing of the address
+  the request went to. The answer's first 4,000 characters are in a log line
+  that starts `gateway_anthropic: the gateway answered 200 with no reply of
+  the Messages API` (`with no event of the Messages API` for a stream).
+- `The reply was cut off: the gateway reported an error while it was being
+  written (overloaded_error).` The stream held an `error` event after the
+  reply began. The chat keeps the text that came before it. The kind of error
+  is shown where it is one plain word; the event's message is not shown. The
+  event is in a log line that starts `gateway_anthropic: the reply was cut off
+  by an error event`. Nothing after the event is read, and the reply has no
+  token counts.
+- When the request gets no answer at all, the chat reads one of three
+  sentences and nothing of the HTTP client's own error, whose text names
+  the host and port and, for a connection that is not made in time, the
+  whole address the request went to:
+  - `Claude gateway error: the gateway could not be reached.` No connection
+    was made: nothing listens, the name does not resolve, TLS fails, or the
+    connection is not made within 15 seconds.
+  - `Claude gateway error: the gateway did not answer in time.` A connection
+    was made and no answer began within the pipe's limit of 600 seconds.
+    Before 1.2.1 this error had no text, for which Open WebUI shows its own
+    `Error submitting message` (read in its source at v0.14.0, not run).
+  - `Claude gateway error: the request to the gateway failed.` Anything else
+    of the client's, for example a connection the other side closes at once.
+
+  The error's class and text are in a log line that starts
+  `gateway_anthropic: the request got no answer:`. A stream that is cut after
+  it began, and a body that does not come whole, are the client's errors as
+  before; their texts name no address.
+
+A chat that is stopped or cancelled, before the gateway's first byte or
+inside a stream, leaves no session of the pipe open: the pipe closes its
+session and lets go of the answer on every way out of its own code. A stream
+that Open WebUI was handed and never began to read is not the pipe's to
+close: it stays open until the gateway ends the answer, and aiohttp then
+writes lines that start `Unclosed` to the log.
+
 ### Application returns 5xx/504
 
 Check ECS deployment stability, running tasks, ALB target health, and the
@@ -1880,12 +2633,11 @@ the `…-fault-refusals` alarm notifies when the cause is metering's own (503 or
 
 > [!WARNING]
 > Cleanup is destructive and can still leave retained, billable resources. Run
-> it only in the intended account/region after reviewing CloudFormation change
-> scope, backups, and retained data. Never use placeholders without confirming
+> it only in the intended account/region after reviewing the stack list,
+> backups, and retained data. Never use placeholders without confirming
 > `aws sts get-caller-identity`.
 
-Set and verify the exact profile/region, then inventory the named stacks before
-running CDK:
+Set and verify the exact profile/region, then inventory the named stacks:
 
 ```bash
 PROFILE=YOUR_PROFILE
@@ -1901,57 +2653,239 @@ aws cloudformation describe-stacks \
 ```
 
 Stop unless the account, region, and stack list exactly match the deployment you
-intend to remove. From the repository root, prepare a clean clone for synthesis:
+intend to remove.
+
+The stacks are deleted by CloudFormation itself, one at a time, each after the
+stacks that read from it. The commands need the AWS CLI and the stack names
+above, and nothing from a clone of this repository: no
+`infra/deploy.config.json`, no `npm ci`, no build, no address and no image. Run
+them from any directory, with a new clone or with none. They remove a
+deployment whose first deploy never completed (no address was ever written,
+`OpenWebUI-Compute` in `ROLLBACK_COMPLETE` or absent) the same way as a
+complete one, with or without the Metering stack.
+
+`cdk destroy` is not the way out: the CDK CLI builds the application before it
+deletes anything, and the application refuses to build without the
+deployment's address and image. A new clone has neither, and a deployment
+that never completed has no address.
+
+Where exclusions from
+[VPC Block Public Access](#vpc-block-public-access) were made for the
+deployment, read "Exclusions from VPC Block Public Access" below the loop
+before you answer its last question: they are deleted between
+`OpenWebUI-Compute` and `OpenWebUI-Network`.
+
+For a named environment, set `STACK_PREFIX` to `OpenWebUI-Dev-` or
+`OpenWebUI-Prod-` in the first line:
 
 ```bash
-npm --prefix infra ci
-# Only when the deployment has the model refresher on: its packages.
-scripts/vendor-gateway-packages.sh --refresher
-# Required when the stack list includes OpenWebUI-Metering:
-npm --prefix console ci
-npm --prefix console run build
+STACK_PREFIX=OpenWebUI-
+for name in Compute Metering Gateway Auth Data Network; do
+  stack="$STACK_PREFIX$name"
+  if ! found=$(aws cloudformation describe-stacks \
+      --profile "$PROFILE" --region "$REGION" --stack-name "$stack" \
+      --query 'Stacks[0].[StackName,StackStatus,StackStatusReason]' \
+      --output text 2>&1); then
+    printf '%s\n' "$found"
+    case "$found" in *"does not exist"*) continue ;; *) break ;; esac
+  fi
+  printf '%s\n' "$found"
+  printf 'Type %s to delete it from account %s in %s: ' "$stack" "$ACCOUNT" "$REGION"
+  read -r answer
+  [ "$answer" = "$stack" ] || break
+  aws cloudformation delete-stack \
+    --profile "$PROFILE" --region "$REGION" --stack-name "$stack" || break
+  aws cloudformation wait stack-delete-complete \
+    --profile "$PROFILE" --region "$REGION" --stack-name "$stack" || break
+done
 ```
 
-Destroy the base deployment with an explicitly bound CDK environment:
-
-```bash
-cd infra
-CDK_DEFAULT_ACCOUNT="$ACCOUNT" CDK_DEFAULT_REGION="$REGION" AWS_REGION="$REGION" \
-  npx cdk destroy \
-    OpenWebUI-Compute OpenWebUI-Gateway OpenWebUI-Auth \
-    OpenWebUI-Data OpenWebUI-Network \
-    --profile "$PROFILE"
-```
-
-For a metering deployment, include the Metering stack and context:
-
-```bash
-cd infra
-CDK_DEFAULT_ACCOUNT="$ACCOUNT" CDK_DEFAULT_REGION="$REGION" AWS_REGION="$REGION" \
-  npx cdk destroy \
-    OpenWebUI-Compute OpenWebUI-Metering OpenWebUI-Gateway \
-    OpenWebUI-Auth OpenWebUI-Data OpenWebUI-Network \
-    --context metering=on \
-    --profile "$PROFILE"
-```
-
-A deployment with [`terminationProtection`](#stacks-termination-protection)
-on refuses the deletion. Turn the protection off first, for each stack, which
-changes nothing else:
-
-```bash
-aws cloudformation update-termination-protection \
-    --no-enable-termination-protection \
-    --stack-name OpenWebUI-Compute \
-    --profile "$PROFILE"
-```
-
-A deploy with the setting `off` does the same, and also rolls out whatever
-else differs between the checkout and the deployment.
-
-Read the region-bound change prompt and confirm every named stack; do not use
-forced/noninteractive deletion in an environment you have not independently
+For each stack the loop prints its name, its status and the reason
+CloudFormation gave for it (`None` where it gave none), and deletes it only
+when you type its name. A stack that is not there is passed, with
+CloudFormation's "does not exist". The loop stops at the first answer that is
+not the stack's name, at a stack it cannot read (credentials, permissions) and
+at the first stack that does not delete, so that no stack is deleted before
+one that reads from it. It can be run again at any time: it passes what is
+gone and waits for a deletion that is still in progress, also one that took
+longer than the hour `wait` allows ("Max attempts exceeded"). Do not replace
+the question with a fixed answer in an environment you have not independently
 verified.
+
+**Exclusions from VPC Block Public Access.** Where
+[VPC Block Public Access](#vpc-block-public-access) is on and exclusions
+were made for the deployment, they are in none of these stacks and stay
+until someone deletes them. In the measured run (us-east-1, 2026-12-15) they
+were deleted after `OpenWebUI-Compute` was gone and before
+`OpenWebUI-Network` was asked, both read `delete-complete`, and the network
+stack's subnets were then deleted. Whether `OpenWebUI-Network` deletes while
+an exclusion of its subnets or VPC still stands is not measured. To keep
+that order, answer the loop's question for `OpenWebUI-Network` with anything
+but its name: the loop stops, and the subnets are still there to be read.
+List the deployment's subnets with their VPC, and the Region's exclusions:
+
+```bash
+aws ec2 describe-subnets \
+  --profile "$PROFILE" --region "$REGION" \
+  --filters "Name=tag:aws:cloudformation:stack-name,Values=${STACK_PREFIX}Network" \
+  --query 'Subnets[].[SubnetId,VpcId]' --output text
+aws ec2 describe-vpc-block-public-access-exclusions \
+  --profile "$PROFILE" --region "$REGION" --max-results 100 \
+  --query 'VpcBlockPublicAccessExclusions[].[ExclusionId,ResourceArn,State]' \
+  --output text
+```
+
+An exclusion is this deployment's when its `ResourceArn` ends in one of
+those subnet ids or in the VPC's id. Delete each of them, with its id in the
+first line:
+
+```bash
+EXCLUSION=vpcbpa-exclude-XXXXXXXXXXXXXXXXX
+aws ec2 delete-vpc-block-public-access-exclusion \
+  --profile "$PROFILE" --region "$REGION" --exclusion-id "$EXCLUSION"
+```
+
+List them again until each reads `delete-complete`, then run the loop again
+and type the network stack's name. Do not delete them while
+`OpenWebUI-Compute` stands: by AWS's statement CloudFront's connections to
+the load balancer end when its subnets come under the block.
+
+When it stops on a stack, read what CloudFormation could not delete:
+
+```bash
+aws cloudformation describe-stack-events \
+  --profile "$PROFILE" --region "$REGION" --stack-name "$stack" \
+  --query 'StackEvents[?ResourceStatus==`DELETE_FAILED`].[LogicalResourceId,ResourceStatusReason]' \
+  --output text
+```
+
+- **`OpenWebUI-Data` on the database's security group** ("has a dependent
+  object"). The database is retained when its stack is deleted and still
+  uses the group, so on a deployment that has its database the stack ends in
+  `DELETE_FAILED`, with `OpenWebUI-Network` still standing. Decide what
+  happens to the data first (the list below), then run the loop again.
+- **`OpenWebUI-Network` on its two private subnets** ("The subnet
+  'subnet-…' has dependencies and cannot be deleted"), where Amazon GuardDuty
+  manages the Runtime Monitoring agent for Fargate
+  ([Amazon GuardDuty Runtime Monitoring](#amazon-guardduty-runtime-monitoring)).
+  GuardDuty made an interface endpoint and a security group in the VPC for
+  the agent; they are in no stack, and AWS states that GuardDuty deletes
+  them only after Runtime Monitoring is disabled, and gives this error as
+  what a CDK stack then shows
+  ([Using Infrastructure as Code (IaC) with GuardDuty automated security agents](https://docs.aws.amazon.com/guardduty/latest/ug/using-iac-with-gdu-automated-agents-runtime-monitoring.html)).
+  Measured in one run (us-east-1, 2026-12-15): the stack ended in
+  `DELETE_FAILED` on both private subnets, and was deleted at the next ask
+  once the endpoint and then the group had been deleted by hand. By then
+  `OpenWebUI-Compute` is gone, so no task of the deployment uses the
+  endpoint. Read the two, by the tag GuardDuty gives them:
+
+  ```bash
+  VPC=$(aws ec2 describe-vpcs \
+    --profile "$PROFILE" --region "$REGION" \
+    --filters "Name=tag:aws:cloudformation:stack-name,Values=${STACK_PREFIX}Network" \
+    --query 'Vpcs[0].VpcId' --output text)
+  aws ec2 describe-vpc-endpoints \
+    --profile "$PROFILE" --region "$REGION" \
+    --filters "Name=vpc-id,Values=$VPC" "Name=tag:GuardDutyManaged,Values=true" \
+    --query 'VpcEndpoints[].[VpcEndpointId,ServiceName,State]' --output text
+  aws ec2 describe-security-groups \
+    --profile "$PROFILE" --region "$REGION" \
+    --filters "Name=vpc-id,Values=$VPC" "Name=tag:GuardDutyManaged,Values=true" \
+    --query 'SecurityGroups[].[GroupId,GroupName]' --output text
+  ```
+
+  The endpoint's service ends in `guardduty-data` and the group is named
+  `GuardDutyManagedSecurityGroup-<vpc id>`. Delete the endpoint, with its id
+  in the first line:
+
+  ```bash
+  ENDPOINT=vpce-XXXXXXXXXXXXXXXXX
+  aws ec2 delete-vpc-endpoints \
+    --profile "$PROFILE" --region "$REGION" --vpc-endpoint-ids "$ENDPOINT"
+  ```
+
+  Run the reads again until the endpoint is no longer listed (it read
+  `deleting` for about two minutes in that run); the group cannot be deleted
+  before. Then delete the group, and run the loop again:
+
+  ```bash
+  GROUP=sg-XXXXXXXXXXXXXXXXX
+  aws ec2 delete-security-group \
+    --profile "$PROFILE" --region "$REGION" --group-id "$GROUP"
+  ```
+
+- **`OpenWebUI-Metering` on one `AWS::Lambda::Permission`** ("The function
+  could not be updated due to a concurrent update operation", status code
+  409). Nothing has to be changed: run the loop again. Measured in the same
+  run: the stack read `DELETE_FAILED` at the first ask and was deleted at
+  the second, about a minute after it was asked. In a later run, of the
+  module's removal alone, all 16 permissions of the admin API were refused
+  at once; what took the stack out there, and what to do where the loop
+  stops on it a second time, is in
+  [De-wire the module](METERING.md#de-wire-the-module).
+- **A stack of your own reads from one of these.** Where a stack outside this
+  list imports an export of the stack, CloudFormation cancels the deletion
+  and the stack keeps the status it had, so nothing is listed above. The
+  `wait` then ends with an error at once for a stack in `UPDATE_COMPLETE`;
+  for one in `CREATE_COMPLETE` it does not return (it gives up after an
+  hour): interrupt it. Run the loop again: the stack's line then reads
+  "Delete canceled. Cannot delete export … as it is in use by …", with the
+  name of the stack to remove or change first.
+- **A stack with [`terminationProtection`](#stacks-termination-protection)
+  on** refuses the deletion. Turn the protection off first, for every stack
+  of the deployment (a stack that is not there answers "does not exist"),
+  which changes nothing else:
+
+  ```bash
+  for name in Compute Metering Gateway Auth Data Network; do
+    aws cloudformation update-termination-protection \
+        --no-enable-termination-protection \
+        --stack-name "$STACK_PREFIX$name" \
+        --profile "$PROFILE" --region "$REGION"
+  done
+  ```
+
+  A deploy with the setting `off` does the same, and also rolls out whatever
+  else differs between the checkout and the deployment.
+
+The profile needs these permissions, one for each kind of call the section
+makes, and nothing else. The Amazon EC2 ones are needed only for the two
+cases their rows name:
+
+| Permission | Which command |
+|---|---|
+| `cloudformation:DescribeStacks` | The inventory; the loop's read of each stack; `wait stack-delete-complete`, which polls the same call. |
+| `cloudformation:ListStacks` | The inventory only: it names no stack, so it reads every stack of the Region, and CloudFormation asks for this permission as well ([DescribeStacks, `StackName`](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_DescribeStacks.html)). |
+| `cloudformation:DeleteStack` | The loop. |
+| `cloudformation:DescribeStackEvents` | The read of what CloudFormation could not delete. |
+| `cloudformation:UpdateTerminationProtection` | The protection step, only for a deployment that has it on. |
+| `ec2:DescribeSubnets` | The deployment's subnets and VPC, only where exclusions from VPC Block Public Access were made for it. |
+| `ec2:DescribeVpcBlockPublicAccessExclusions` | The list of exclusions, in the same case. |
+| `ec2:DeleteVpcBlockPublicAccessExclusion` | The delete of each of them. |
+| `ec2:DescribeVpcs` | The VPC's id, only where the network stack stops on GuardDuty's endpoint and group. |
+| `ec2:DescribeVpcEndpoints` | The read of the endpoint, in the same case. |
+| `ec2:DescribeSecurityGroups` | The read of the group. |
+| `ec2:DeleteVpcEndpoints` | The delete of the endpoint. |
+| `ec2:DeleteSecurityGroup` | The delete of the group. |
+
+`aws sts get-caller-identity` needs no permission.
+
+CloudFormation deletes each stack under the role that deployed it: `cdk
+deploy` hands every stack the CloudFormation execution role of the CDK
+bootstrap stack (`CDKToolkit`), and CloudFormation keeps using the role a
+stack was given for every later operation on it, for anyone who is allowed
+that operation, whether or not they may pass the role
+([CloudFormation service role](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/using-iam-servicerole.html)).
+So the profile needs neither `iam:PassRole` nor any permission on the
+resources in the stacks, and the commands name no role. The exclusions and
+GuardDuty's endpoint and group are in no stack, which is why their rows are
+in the table. Leave the bootstrap
+stack in place until these are gone. A stack that was created with no role
+(`aws cloudformation describe-stacks --profile "$PROFILE" --region "$REGION"
+--stack-name <stack> --query 'Stacks[0].RoleARN' --output text` answers
+`None`) is deleted with the profile's own permissions instead
+([DeleteStack, `RoleARN`](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_DeleteStack.html)),
+and the profile then needs the delete permission of every resource in it.
 
 After stack removal, inventory and deliberately handle:
 

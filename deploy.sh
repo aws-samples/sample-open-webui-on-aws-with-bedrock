@@ -60,6 +60,8 @@ FORCE_CDK_BOOTSTRAP=false
 ENVIRONMENT=""
 APP_HOST=""
 IMAGE_LATEST=false
+NETWORK_ONLY=false
+IGNORE_VPC_BPA=false
 
 # Colors
 RED='\033[0;31m'
@@ -100,7 +102,22 @@ Options:
                         already at the version the pinned CDK CLI brings
   --skip-bootstrap     Never run "cdk bootstrap", and do not read the version
                         (default: one read, and bootstrap only when it is needed)
+  --network-only       Deploy the network stack alone and stop: the VPC and its
+                        private subnets, which an exclusion from VPC Block
+                        Public Access has to name before the other stacks are
+                        made (see the guide, "VPC Block Public Access")
+  --ignore-vpc-block-public-access
+                        Deploy although VPC Block Public Access is on in the
+                        Region and the script found neither the deployment's
+                        private subnets nor its VPC excluded (default: stop
+                        before anything is made)
   --metering           Enable the opt-in metering/quota module (docs/METERING.md)
+  --metering-detach    The first of the three steps that take the metering module
+                        out of a deployment made with --metering: everything is
+                        deployed as without metering, and the Auth and Gateway
+                        stacks keep what the Metering stack still reads. Then
+                        delete the Metering stack, then deploy without either
+                        option (docs/METERING.md, "De-wire the module")
   --metering-mode MODE  Metering decision mode: enforce (default) or observe
   --metering-gsi-phase N
                         Metering upgrade phase: 1 adds only the first console GSI
@@ -111,8 +128,11 @@ Options:
   --stopped            Deploy the service with no task running (this run only;
                         the next deploy without it starts the service again).
                         The first step of a release that forbids mixed
-                        versions: docs/UPGRADE_RUNBOOK.md. It keeps the pinned
-                        image: a run that names another one is refused.
+                        versions: docs/UPGRADE_RUNBOOK.md. While the service
+                        runs it keeps the pinned image; once the service is
+                        stopped, --stopped with the new image registers it
+                        with no task, and the next deploy without --stopped
+                        starts it and may not change the image.
   --no-gateway-group-check
                         Take the group check off the gateway (default: on, the
                         gateway refuses a token in none of the application's
@@ -156,11 +176,14 @@ while [[ $# -gt 0 ]]; do
     --app-host)      APP_HOST="$2"; shift 2;;
     --bootstrap)     FORCE_CDK_BOOTSTRAP=true; shift;;
     --skip-bootstrap) SKIP_CDK_BOOTSTRAP=true; shift;;
+    --network-only)  NETWORK_ONLY=true; shift;;
+    --ignore-vpc-block-public-access) IGNORE_VPC_BPA=true; shift;;
     --env-only|--skip-cdk)
       err "$1 was removed: this script no longer changes the service outside CloudFormation."
       err "Edit .env and run ./deploy.sh; cdk deploy rolls the service to the new settings."
       exit 1;;
     --metering)      METERING=on; CLI_SET+=" METERING"; shift;;
+    --metering-detach) METERING=detach; CLI_SET+=" METERING"; shift;;
     --metering-mode) METERING_MODE="$2"; CLI_SET+=" METERING_MODE"; shift 2;;
     --metering-gsi-phase) METERING_GSI_PHASE="$2"; CLI_SET+=" METERING_GSI_PHASE"; shift 2;;
     --self-signup)   SELF_SIGNUP=on; CLI_SET+=" SELF_SIGNUP"; shift;;
@@ -176,8 +199,9 @@ done
 # ── Load .env file ──────────────────────────────────────────
 # These are set by flags only: a line of the same name in .env is not read
 # (ENVIRONMENT=dev there would otherwise choose the stacks).
-FLAGS_ONLY=" ENVIRONMENT APP_HOST IMAGE_LATEST ENV_FILE ENV_FILE_GIVEN ENV_FILE_IMAGE FORCE_CDK_BOOTSTRAP "
+FLAGS_ONLY=" ENVIRONMENT APP_HOST IMAGE_LATEST ENV_FILE ENV_FILE_GIVEN ENV_FILE_IMAGE FORCE_CDK_BOOTSTRAP NETWORK_ONLY IGNORE_VPC_BPA "
 ENV_FILE_IMAGE=""
+ENV_FILE_METERING=""
 load_env_file() {
   if [[ -f "$ENV_FILE" ]]; then
     info "Loading configuration from $ENV_FILE"
@@ -191,6 +215,7 @@ load_env_file() {
       value=$(echo "$value" | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")
       [[ "$FLAGS_ONLY" == *" $key "* ]] && continue
       [[ "$key" == "OPEN_WEBUI_IMAGE" ]] && ENV_FILE_IMAGE="$value"
+      [[ "$key" == "METERING" ]] && ENV_FILE_METERING="$value"
       # CLI flags win over .env for the variables they set
       [[ " $CLI_SET " == *" $key "* ]] && continue
       export "$key=$value" 2>/dev/null || true
@@ -215,6 +240,14 @@ load_env_file
 AWS_PROFILE="${AWS_PROFILE:-${AWS_DEPLOY_PROFILE:-}}"
 AWS_REGION="${AWS_REGION:-${BEDROCK_REGION:-us-east-1}}"
 METERING="${METERING:-off}"
+# The deploy after --metering-detach names no metering option: with METERING=on
+# still in the file it would wire the module again, onto a deployment whose
+# Metering stack has just been deleted.
+if [[ "$METERING" == "detach" && "$ENV_FILE_METERING" == "on" ]]; then
+  err "$ENV_FILE sets METERING=on, and this run takes the module out (--metering-detach)."
+  err "Take that line out of the file first: the deploy that ends the three steps reads it."
+  exit 1
+fi
 METERING_MODE="${METERING_MODE:-enforce}"
 METERING_GSI_PHASE="${METERING_GSI_PHASE:-}"
 SELF_SIGNUP="${SELF_SIGNUP:-off}"
@@ -271,8 +304,8 @@ if [[ -n "$GATEWAY_GROUP_CHECK" && "$GATEWAY_GROUP_CHECK" != "on" && "$GATEWAY_G
   err "GATEWAY_GROUP_CHECK must be 'on' or 'off' (got '$GATEWAY_GROUP_CHECK')."
   exit 1
 fi
-if [[ "$METERING" != "on" && "$METERING" != "off" ]]; then
-  err "METERING must be 'on' or 'off' (got '$METERING')."
+if [[ "$METERING" != "on" && "$METERING" != "off" && "$METERING" != "detach" ]]; then
+  err "METERING must be 'on', 'off' or 'detach' (got '$METERING')."
   exit 1
 fi
 if [[ "$METERING_MODE" != "enforce" && "$METERING_MODE" != "observe" ]]; then
@@ -572,6 +605,283 @@ if [[ "$CDK_ACCOUNT_ID" != "$ACCOUNT_ID" ]]; then
   exit 1
 fi
 
+# ── VPC Block Public Access ─────────────────────────────────
+# A Region-wide setting of the account, often set for it by its organization
+# (a declarative policy). While it is on, CloudFront refuses the VPC origin
+# that ${STACK_PREFIX}Compute puts on the internal load balancer ("You can't
+# update an endpoint group that has endpoints in a subnet with Block Public
+# Access enabled"), and Compute is the last stack: it fails after the others
+# are up and billed. So the mode is read here, before anything is made.
+#   off                 the deploy goes on.
+#   not off             the deploy stops, unless the load balancer's subnets
+#                       are excluded from the block (allow-bidirectional,
+#                       finished): every private subnet of the VPC that
+#                       ${STACK_PREFIX}Network made, or that VPC itself. It
+#                       also goes on when the run is --network-only (which
+#                       makes that VPC and nothing else), or the operator said
+#                       --ignore-vpc-block-public-access.
+#   no answer           (the read is refused, or this AWS CLI does not know
+#                       the call) the script says so and goes on.
+# The script never makes an exclusion: the block is someone's decision, and
+# opening it is theirs too.
+VPC_BPA_GUIDE='docs/AWS_DEPLOYMENT_GUIDE.md, "VPC Block Public Access"'
+# The mode the check read, for what --network-only says at its end.
+VPC_BPA_MODE=""
+vpc_bpa_options() {
+  aws_cmd ec2 describe-vpc-block-public-access-options \
+    --query 'VpcBlockPublicAccessOptions.[InternetGatewayBlockMode,ExclusionsAllowed]' \
+    --output text 2>/dev/null
+}
+# The VPC of this deployment's network stack; nothing when there is none yet.
+deployment_vpc() {
+  local vpc
+  vpc=$(aws_cmd ec2 describe-vpcs \
+    --filters "Name=tag:aws:cloudformation:stack-name,Values=${STACK_PREFIX}Network" \
+    --query 'Vpcs[0].VpcId' --output text 2>/dev/null) || return 1
+  vpc="${vpc%$'\r'}"
+  [[ "$vpc" =~ ^vpc-[0-9a-f]+$ ]] && echo "$vpc"
+  return 0
+}
+# The private subnets of that VPC, on one line: the subnets the internal load
+# balancer is placed in, which are the ones CloudFront's VPC origin reaches.
+# The network stack's subnets carry the tag aws-cdk:subnet-type, "Private" on
+# these (infra/test/network.test.ts holds that they are the load balancer's).
+# Nothing when none is found.
+deployment_private_subnets() {
+  local found id subnets=""
+  found=$(aws_cmd ec2 describe-subnets \
+    --filters "Name=vpc-id,Values=$1" "Name=tag:aws:cloudformation:stack-name,Values=${STACK_PREFIX}Network" \
+              "Name=tag:aws-cdk:subnet-type,Values=Private" \
+    --query 'Subnets[].SubnetId' --output text 2>/dev/null) || return 1
+  for id in ${found//$'\r'/}; do
+    [[ "$id" =~ ^subnet-[0-9a-f]+$ ]] && subnets="${subnets:+$subnets }$id"
+  done
+  echo "$subnets"
+  return 0
+}
+# The Region's allow-bidirectional exclusions, a line each: id, ARN of the VPC
+# or subnet, State.
+vpc_bpa_exclusions() {
+  aws_cmd ec2 describe-vpc-block-public-access-exclusions --max-results 1000 \
+    --query "VpcBlockPublicAccessExclusions[?InternetGatewayExclusionMode=='allow-bidirectional'].[ExclusionId,ResourceArn,State]" \
+    --output text 2>/dev/null
+}
+# vpc_bpa_exclusion_of <VPC or subnet id> <those lines>: "done <id>" for a
+# finished exclusion of it, else "pending <id> <State>" for one that is still
+# being made or changed, else nothing. The states are those of the Amazon EC2
+# API Reference, VpcBlockPublicAccessExclusion, "state": create-in-progress |
+# create-complete | create-failed | update-in-progress | update-complete |
+# update-failed | delete-in-progress | delete-complete | disable-in-progress |
+# disable-complete. A failed, deleted or disabled one counts as none.
+vpc_bpa_exclusion_of() {
+  local id arn state pending=""
+  while read -r id arn state; do
+    state="${state%$'\r'}"
+    [[ "$id" =~ ^[A-Za-z0-9-]+$ && "${arn##*/}" == "$1" ]] || continue
+    case "$state" in
+      create-complete|update-complete) echo "done $id"; return 0;;
+      create-in-progress|update-in-progress) [[ -z "$pending" ]] && pending="pending $id $state";;
+    esac
+  done <<< "$2"
+  [[ -n "$pending" ]] && echo "$pending"
+  return 0
+}
+check_vpc_block_public_access() {
+  local answer mode exclusions_allowed vpc="" unread=""
+  if ! answer="$(vpc_bpa_options)"; then
+    warn "Could not read VPC Block Public Access in $ACCOUNT_ID/$AWS_REGION (most often ec2:DescribeVpcBlockPublicAccessOptions"
+    warn "is refused, or this AWS CLI does not know the call): going on without the check."
+    warn "If it is on, ${STACK_PREFIX}Compute fails at its CloudFront VPC origin: $VPC_BPA_GUIDE."
+    return 0
+  fi
+  read -r mode exclusions_allowed <<< "${answer%$'\r'}" || true
+  VPC_BPA_MODE="$mode"
+  case "$mode" in
+    off) log "VPC Block Public Access is off in $ACCOUNT_ID/$AWS_REGION"; return 0;;
+    block-ingress|block-bidirectional) ;;
+    *)
+      warn "VPC Block Public Access in $ACCOUNT_ID/$AWS_REGION: the read gave no mode this script knows ('$mode'): going on without the check."
+      warn "If it is on, ${STACK_PREFIX}Compute fails at its CloudFront VPC origin: $VPC_BPA_GUIDE."
+      return 0;;
+  esac
+
+  warn "VPC Block Public Access is on in $ACCOUNT_ID/$AWS_REGION (InternetGatewayBlockMode: $mode)."
+  if [[ "$NETWORK_ONLY" == "true" ]]; then
+    info "--network-only: this run makes ${STACK_PREFIX}Network alone, which has no CloudFront VPC origin."
+    if [[ "$mode" == "block-bidirectional" ]]; then
+      info "Whether ${STACK_PREFIX}Network deploys under block-bidirectional this sample has not measured."
+    fi
+    if [[ "$exclusions_allowed" == "not-allowed" ]]; then
+      warn "This account may not make exclusions (ExclusionsAllowed: not-allowed), so the VPC this run makes"
+      warn "(with its NAT gateways, billed) cannot be excluded until whoever set that allows it."
+    fi
+    return 0
+  fi
+
+  # What is excluded: the VPC, or each private subnet. `missing` are the
+  # private subnets with no exclusion the check would accept, `waiting` the
+  # exclusions it would accept once they are finished ("id (State) of what").
+  local listing="" found="" state="" subnets="" subnet missing="" vpc_waiting="" subnet_waiting="" waiting_ids="" vpc_done=""
+  if ! vpc="$(deployment_vpc)"; then
+    unread="ec2:DescribeVpcs"
+  elif [[ -n "$vpc" ]]; then
+    if ! listing="$(vpc_bpa_exclusions)"; then
+      unread="ec2:DescribeVpcBlockPublicAccessExclusions"
+    else
+      found="$(vpc_bpa_exclusion_of "$vpc" "$listing")"
+      case "$found" in
+        done\ *) vpc_done="${found#done }";;
+        pending\ *)
+          read -r _ found state <<< "$found"
+          vpc_waiting="$found ($state) of the VPC $vpc"; waiting_ids="$found";;
+      esac
+    fi
+    if [[ -z "$unread" && -z "$vpc_done" ]]; then
+      # With an exclusion of the VPC on its way, the subnets are not needed to
+      # say what to wait for: their read being refused is then no stop of its own.
+      if ! subnets="$(deployment_private_subnets "$vpc")"; then
+        if [[ -z "$vpc_waiting" ]]; then unread="ec2:DescribeSubnets"; fi
+      fi
+      for subnet in $subnets; do
+        found="$(vpc_bpa_exclusion_of "$subnet" "$listing")"
+        case "$found" in
+          done\ *) ;;
+          pending\ *)
+            read -r _ found state <<< "$found"
+            subnet_waiting="${subnet_waiting:+$subnet_waiting, }$found ($state) of the subnet $subnet"
+            waiting_ids="${waiting_ids:+$waiting_ids }$found";;
+          *) missing="${missing:+$missing }$subnet";;
+        esac
+      done
+    fi
+  fi
+  if [[ -n "$vpc_done" ]]; then
+    log "The deployment's VPC $vpc is excluded from it ($vpc_done, allow-bidirectional): going on."
+    info "That a VPC origin is accepted under an exclusion of the whole VPC is AWS's statement; this sample has not measured it."
+    return 0
+  fi
+  if [[ -z "$unread" && -n "$subnets" && -z "$missing" && -z "$subnet_waiting" ]]; then
+    log "Each private subnet of the deployment's VPC $vpc is excluded from it (allow-bidirectional: $subnets): going on."
+    if [[ "$mode" == "block-ingress" ]]; then
+      info "Measured in one run of this sample (us-east-1, 2026-12-14 to 15, block-ingress): Compute completed with"
+      info "each private subnet excluded and the VPC not. That run made its exclusions beside the deploy, not after this check."
+    else
+      warn "Not measured under block-bidirectional. By AWS's statement that mode also blocks the NAT gateways, which are in"
+      warn "the public subnets and not excluded: the tasks then cannot pull the image. An exclusion of the VPC covers them."
+    fi
+    return 0
+  fi
+  # Every private subnet has an exclusion, finished or coming (or the VPC has
+  # one coming): nothing is left to make, only to wait for.
+  local only_waiting=false waiting="$vpc_waiting"
+  if [[ -z "$unread" && ( -n "$vpc_waiting" || ( -n "$subnet_waiting" && -z "$missing" ) ) ]]; then
+    only_waiting=true
+  fi
+  [[ -n "$subnet_waiting" ]] && waiting="${waiting:+$waiting, }$subnet_waiting"
+
+  local go_on=false
+  [[ "$IGNORE_VPC_BPA" == "true" ]] && go_on=true
+  bpa_say() { if [[ "$go_on" == "true" ]]; then warn "$*"; else err "$*"; fi; }
+  bpa_say "${STACK_PREFIX}Compute, the last stack, puts a CloudFront VPC origin on the internal load balancer,"
+  bpa_say "and CloudFront refuses one in a subnet under the block. CloudFormation then shows:"
+  bpa_say "  You can't update an endpoint group that has endpoints in a subnet with Block Public Access enabled"
+  bpa_say "Compute rolls back, and the stacks made before it stay up and billed."
+  if [[ -n "$unread" ]]; then
+    bpa_say "Whether the load balancer's subnets are excluded could not be read ($unread refused; the check reads with"
+    bpa_say "ec2:DescribeVpcs, ec2:DescribeSubnets and ec2:DescribeVpcBlockPublicAccessExclusions)."
+  elif [[ -z "$vpc" ]]; then
+    bpa_say "There is no ${STACK_PREFIX}Network yet, so no VPC or subnet an exclusion could name."
+  elif [[ "$only_waiting" == "true" ]]; then
+    bpa_say "An exclusion this check accepts is still being made: $waiting."
+  elif [[ -z "$subnets" ]]; then
+    bpa_say "The deployment's VPC $vpc holds no finished allow-bidirectional exclusion, and no private subnet of"
+    bpa_say "${STACK_PREFIX}Network was found in it (tag aws-cdk:subnet-type = Private)."
+  else
+    bpa_say "The deployment's VPC $vpc holds no finished allow-bidirectional exclusion, and of its private subnets"
+    bpa_say "($subnets) these hold none either: $missing."
+    if [[ -n "$waiting" ]]; then bpa_say "Still being made: $waiting."; fi
+  fi
+  if [[ "$go_on" == "true" ]]; then
+    warn "--ignore-vpc-block-public-access: going on."
+    return 0
+  fi
+  local as="--region $AWS_REGION"
+  [[ -n "${AWS_PROFILE:-}" ]] && as="--profile $AWS_PROFILE $as"
+  # The exclusion to ask for. Under block-ingress, one for each private
+  # subnet: the smaller opening, and what a run of this sample showed. Under
+  # block-bidirectional the NAT gateways in the public subnets are blocked as
+  # well (AWS's statement), so the command is the VPC's; neither is measured.
+  local form=subnets
+  [[ "$mode" == "block-bidirectional" || ( -z "$unread" && -n "$vpc" && -z "$subnets" ) ]] && form=vpc
+  bpa_create() {
+    err "       aws ec2 create-vpc-block-public-access-exclusion $as \\"
+    err "         $1 --internet-gateway-exclusion-mode allow-bidirectional"
+  }
+  bpa_why_vpc() {
+    if [[ "$mode" == "block-bidirectional" ]]; then
+      err "     (The VPC and not its private subnets alone: by AWS's statement block-bidirectional also blocks the NAT"
+      err "     gateways, which are in the public subnets. This sample has measured neither under block-bidirectional.)"
+    fi
+  }
+  err "What you can do:"
+  if [[ -n "$unread" ]]; then
+    err "  Run this command as an identity that may read them (the three actions above), or, if each private subnet"
+    err "  of the VPC that ${STACK_PREFIX}Network made, or that VPC, is already excluded (allow-bidirectional), add"
+    err "  --ignore-vpc-block-public-access."
+    if [[ "$exclusions_allowed" == "not-allowed" ]]; then
+      err "  This account may not make exclusions (ExclusionsAllowed: not-allowed, set by its organization)."
+    else
+      if [[ -n "$vpc" ]]; then
+        err "  If they are not excluded yet, whoever may do that in this account excludes them:"
+      else
+        err "  If there is no ${STACK_PREFIX}Network yet: --network-only makes it and prints the VPC and its private"
+        err "  subnets, and whoever may do that in this account then excludes them:"
+      fi
+      if [[ "$form" == "vpc" ]]; then
+        bpa_create "--vpc-id ${vpc:-<the VPC>}"; bpa_why_vpc
+      else
+        bpa_create "--subnet-id <a private subnet${vpc:+ of $vpc}>"
+        err "     once for each private subnet."
+      fi
+    fi
+    err "  Or deploy in an account or Region where the mode is off."
+  elif [[ "$only_waiting" == "true" ]]; then
+    err "  Run this command again as it is once the State below reads create-complete (update-complete after a change):"
+    err "       aws ec2 describe-vpc-block-public-access-exclusions $as \\"
+    err "         --exclusion-ids $waiting_ids \\"
+    err "         --query 'VpcBlockPublicAccessExclusions[].[ExclusionId,State]' --output text"
+  elif [[ "$exclusions_allowed" == "not-allowed" ]]; then
+    err "  This account may not make exclusions (ExclusionsAllowed: not-allowed, set by its organization)."
+    err "  Deploy in an account or Region where the mode is off, or ask whoever set the block."
+  else
+    if [[ -z "$vpc" ]]; then
+      err "  1. Run this command again with --network-only added: it makes ${STACK_PREFIX}Network, prints the VPC and"
+      err "     its private subnets, and stops."
+      if [[ "$form" == "vpc" ]]; then
+        err "  2. Have the VPC excluded by whoever may do that in this account:"
+        bpa_create "--vpc-id <the VPC>"; bpa_why_vpc
+      else
+        err "  2. Have each private subnet excluded by whoever may do that in this account, once for each:"
+        bpa_create "--subnet-id <a private subnet>"
+      fi
+      err "  3. Run this command again as it is, once each exclusion's State is create-complete."
+    else
+      if [[ "$form" == "vpc" ]]; then
+        err "  1. Have the VPC excluded by whoever may do that in this account:"
+        bpa_create "--vpc-id $vpc"; bpa_why_vpc
+      else
+        err "  1. Have each of these private subnets excluded by whoever may do that in this account:"
+        for subnet in $missing; do bpa_create "--subnet-id $subnet"; done
+      fi
+      err "  2. Run this command again as it is, once each exclusion's State is create-complete."
+    fi
+    err "  Or deploy in an account or Region where the mode is off."
+  fi
+  err "To deploy as things are: --ignore-vpc-block-public-access. More: $VPC_BPA_GUIDE."
+  exit 1
+}
+check_vpc_block_public_access
+
 # ── Summary ─────────────────────────────────────────────────
 header "Deployment Summary"
 
@@ -580,12 +890,19 @@ echo -e "  AWS Region:     ${BOLD}$AWS_REGION${NC}"
 echo -e "  Account ID:     ${BOLD}$ACCOUNT_ID${NC}"
 echo -e "  Domain:         ${BOLD}${APP_DOMAIN:-<CloudFront default>}${NC}"
 echo -e "  .env file:      ${BOLD}${ENV_FILE}${NC}"
-echo -e "  Stacks:         ${BOLD}${STACK_PREFIX}*${NC}"
+if [[ "$NETWORK_ONLY" == "true" ]]; then
+  echo -e "  Stacks:         ${BOLD}${STACK_PREFIX}Network alone (--network-only)${NC}"
+else
+  echo -e "  Stacks:         ${BOLD}${STACK_PREFIX}*${NC}"
+fi
 echo -e "  Fargate CPU:    ${BOLD}$FARGATE_CPU${NC}"
 echo -e "  Fargate Memory: ${BOLD}${FARGATE_MEMORY} MiB${NC}"
+if [[ "$METERING" == "detach" && "$NETWORK_ONLY" != "true" ]]; then
+  echo -e "  Metering:       ${BOLD}detach: step 1 of 3 of taking the module out (${STACK_PREFIX}Metering is not touched)${NC}"
+fi
 echo -e "  Self sign-up:   ${BOLD}$SELF_SIGNUP${NC}"
 echo -e "  Web ACL (WAF):  ${BOLD}$WAF${NC}"
-if [[ "$SERVICE_STOPPED" == "on" ]]; then
+if [[ "$SERVICE_STOPPED" == "on" && "$NETWORK_ONLY" != "true" ]]; then
   echo -e "  Service:        ${BOLD}${RED}stopped: deployed with no task (desired count 0)${NC}"
 fi
 echo -e "  Group check:    ${BOLD}${GATEWAY_GROUP_CHECK:-on unless infra/deploy.config.json says off}${NC}"
@@ -698,13 +1015,20 @@ bootstrap_needed() {
   log "CDK bootstrap in $ACCOUNT_ID/$AWS_REGION is at version $have (the pinned CLI brings $wanted): not run. --bootstrap runs it anyway."
   return 1
 }
+# `cdk bootstrap` gets an empty --app. Where its settings name an application
+# (infra/cdk.json does) the CLI builds that application before it bootstraps,
+# also for an environment given by name, and this one cannot be built yet: its
+# address, its image and the console build come further down, and a first
+# deployment has no address at all. With an empty --app the CLI has no
+# application, whatever cdk.json, ~/.cdk.json or CDK_APP name, and still reads
+# the context of those files, the bootstrap qualifier among them.
 if [[ "$SKIP_CDK_BOOTSTRAP" != "true" ]]; then
   header "CDK Bootstrap"
   if bootstrap_needed; then
     info "Bootstrapping CDK in $ACCOUNT_ID/$AWS_REGION..."
     cd "$INFRA_DIR"
     CDK_DEFAULT_ACCOUNT="$ACCOUNT_ID" CDK_DEFAULT_REGION="$AWS_REGION" \
-      $CDK bootstrap "aws://$ACCOUNT_ID/$AWS_REGION" ${CDK_PROFILE_ARGS[@]+"${CDK_PROFILE_ARGS[@]}"}
+      $CDK bootstrap "aws://$ACCOUNT_ID/$AWS_REGION" --app "" ${CDK_PROFILE_ARGS[@]+"${CDK_PROFILE_ARGS[@]}"}
     log "CDK bootstrap complete"
   fi
 fi
@@ -738,8 +1062,12 @@ bash "$SCRIPT_DIR/scripts/vendor-gateway-packages.sh" ${VENDOR_ARGS[@]+"${VENDOR
 header "CDK Deploy"
 cd "$INFRA_DIR"
 
-if [[ "$METERING" == "on" ]]; then
+if [[ "$NETWORK_ONLY" == "true" ]]; then
+  info "Deploying ${STACK_PREFIX}Network alone (--network-only)."
+elif [[ "$METERING" == "on" ]]; then
   info "Deploying the five base stacks plus opt-in Metering (CDK resolves dependencies)."
+elif [[ "$METERING" == "detach" ]]; then
+  info "Deploying the five base stacks without metering; Auth and Gateway keep what ${STACK_PREFIX}Metering reads (--metering-detach)."
 else
   info "Deploying the five base stacks (CDK resolves dependencies)."
 fi
@@ -788,16 +1116,79 @@ if [[ ! "$OWUI_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]]; then
   err "A tag could not be resolved from this machine, or the registry is not ghcr.io: give the digest itself."
   exit 1
 fi
-if [[ "$SERVICE_STOPPED" == "on" && -n "$PINNED_IMAGE" && "$PINNED_IMAGE" != "$OWUI_IMAGE" ]]; then
-  # The stop is the step before the new image, and changes nothing else: an
-  # image that changed with it would be in the template a failed upgrade
-  # rolls back to, and the pin would move before the old tasks have ended.
-  err "--stopped (SERVICE_STOPPED=on) keeps the pinned image, and this run names another:"
+# Every run first reads whether the Compute stack has the service stopped.
+# The image never changes in the run that stops the service, nor in the run
+# that starts it (docs/UPGRADE_RUNBOOK.md, "A release that forbids mixed
+# versions"): one update that raised the count and changed the task definition
+# started a task of the old image first. The read is of the stack's template,
+# the DesiredCount the last deploy gave the service; whether its tasks have
+# ended is the runbook's read, not this one. SERVICE_STATE is "none" (no
+# Compute stack: nothing to stop), "stopped" (DesiredCount 0) or "running".
+SERVICE_STATE=none
+DEPLOYED_IMAGE=""
+if [[ "$NETWORK_ONLY" != "true" ]]; then
+  STATE_ERR="$(mktemp)"
+  state_stop() {
+    err "Could not read ${STACK_PREFIX}Compute to see whether its service is stopped:"
+    err "$(cat "$STATE_ERR")"
+    err "A run must not start a stopped service and change its image at once (docs/UPGRADE_RUNBOOK.md)."
+    err "The read is cloudformation:GetTemplate, and cloudformation:DescribeStacks once it is stopped, with this run's own credentials."
+    err "Fix the error and run again."
+    rm -f "$STATE_ERR"
+    exit 1
+  }
+  if LIVE_COUNT=$(aws_cmd cloudformation get-template --stack-name "${STACK_PREFIX}Compute" \
+      --query "TemplateBody.Resources.* | [?Type=='AWS::ECS::Service'].Properties.DesiredCount | [0]" \
+      --output text 2>"$STATE_ERR"); then
+    if [[ "$LIVE_COUNT" == "0" ]]; then
+      SERVICE_STATE=stopped
+    elif [[ "$LIVE_COUNT" =~ ^[0-9]+$ ]]; then
+      SERVICE_STATE=running
+    else
+      # Every release of this sample gives the service a count. An answer
+      # that is no number says nothing about it, and is not read as running.
+      echo "its template has no ECS service with a DesiredCount that is a number (read: ${LIVE_COUNT:-nothing})" >"$STATE_ERR"
+      state_stop
+    fi
+  elif ! grep -q "does not exist" "$STATE_ERR"; then
+    state_stop
+  fi
+  if [[ "$SERVICE_STATE" == "stopped" && "$SERVICE_STOPPED" != "on" ]]; then
+    # The image the stack has, not the pin: the pin is saved before a deploy
+    # and stays when that deploy fails and rolls back.
+    DEPLOYED_IMAGE=$(aws_cmd cloudformation describe-stacks --stack-name "${STACK_PREFIX}Compute" \
+      --query "Stacks[0].Outputs[?OutputKey=='AppImageUri'].OutputValue | [0]" \
+      --output text 2>"$STATE_ERR") || state_stop
+  fi
+  rm -f "$STATE_ERR"
+fi
+if [[ "$SERVICE_STOPPED" == "on" && "$SERVICE_STATE" == "running" && -n "$PINNED_IMAGE" && "$PINNED_IMAGE" != "$OWUI_IMAGE" ]]; then
+  # The stop changes nothing else: an image that changed with it would be in
+  # the template a failed upgrade rolls back to, and the pin would move before
+  # the old tasks have ended.
+  err "--stopped (SERVICE_STOPPED=on) keeps the pinned image while the service runs, and this run names another:"
   err "  pinned: $PINNED_IMAGE"
   err "  named:  $OWUI_IMAGE"
-  err "Run the stop without --image, --image-latest and the OPEN_WEBUI_IMAGE line in $ENV_FILE;"
-  err "then run the upgrade with the image and without --stopped (docs/UPGRADE_RUNBOOK.md)."
+  err "Run the stop without --image, --image-latest and the OPEN_WEBUI_IMAGE line in $ENV_FILE."
+  err "Once that run has ended and no task is left, --stopped with the new image registers it"
+  err "while nothing runs (docs/UPGRADE_RUNBOOK.md)."
   exit 1
+fi
+if [[ "$SERVICE_STOPPED" != "on" && "$SERVICE_STATE" == "stopped" && "$DEPLOYED_IMAGE" != "$OWUI_IMAGE" ]]; then
+  # Without --stopped this run raises the count, and it would change the task
+  # definition in the same update.
+  err "${STACK_PREFIX}Compute has the service stopped (DesiredCount 0), and this run would start it and change its image at once:"
+  [[ "$DEPLOYED_IMAGE" == "None" ]] && DEPLOYED_IMAGE="(the stack has no AppImageUri output)"
+  err "  deployed: $DEPLOYED_IMAGE"
+  err "  named:    $OWUI_IMAGE"
+  err "To deploy the named image: run this with --stopped first, so that it is registered while nothing runs,"
+  err "read the service as docs/UPGRADE_RUNBOOK.md says, then run again without --stopped and with nothing else changed."
+  err "To start the deployed image instead: run without --stopped and name it (--image with the deployed line's digest)."
+  exit 1
+fi
+if [[ "$SERVICE_STOPPED" == "on" && "$SERVICE_STATE" == "stopped" && -n "$PINNED_IMAGE" && "$PINNED_IMAGE" != "$OWUI_IMAGE" ]]; then
+  info "${STACK_PREFIX}Compute has the service stopped (DesiredCount 0): the new image is registered under a count of 0."
+  warn "Every task of the old image must have ended before this run: docs/UPGRADE_RUNBOOK.md."
 fi
 if [[ -n "$PINNED_IMAGE" && "$PINNED_IMAGE" != "$OWUI_IMAGE" ]]; then
   warn "Image changes: $PINNED_IMAGE → $OWUI_IMAGE (read docs/UPGRADE_RUNBOOK.md before an upgrade)"
@@ -899,16 +1290,41 @@ APPROVAL="$([ "$SKIP_CONFIRM" = "true" ] && echo never || echo broadening)"
 
 # ${arr[@]+...} expansion: bash <4.4 treats an empty array as unset under
 # set -u, so a bare "${REFRESH_CTX[@]}" would abort default deploys on macOS.
+# Its arguments say which stacks: --all, or one stack's name.
 run_cdk_deploy() {
   CDK_DEFAULT_ACCOUNT="$ACCOUNT_ID" CDK_DEFAULT_REGION="$AWS_REGION" \
-    $CDK deploy --all ${ENVIRONMENT_CTX[@]+"${ENVIRONMENT_CTX[@]}"} "${METERING_CTX[@]}" "${SIGNUP_CTX[@]}" "${WAF_CTX[@]}" "${STOPPED_CTX[@]}" \
+    $CDK deploy "$@" ${ENVIRONMENT_CTX[@]+"${ENVIRONMENT_CTX[@]}"} "${METERING_CTX[@]}" "${SIGNUP_CTX[@]}" "${WAF_CTX[@]}" "${STOPPED_CTX[@]}" \
     ${GROUP_CHECK_CTX[@]+"${GROUP_CHECK_CTX[@]}"} \
     ${REFRESH_CTX[@]+"${REFRESH_CTX[@]}"} "${IMAGE_CTX[@]}" "${SIZE_CTX[@]}" \
     ${ADDRESS_CTX[@]+"${ADDRESS_CTX[@]}"} ${CDK_PROFILE_ARGS[@]+"${CDK_PROFILE_ARGS[@]}"} \
     --outputs-file "$OUTPUTS_FILE" --require-approval "$APPROVAL"
 }
 
-run_cdk_deploy
+# --network-only: the one stack that depends on no other, with the same
+# input as a whole deploy (the application is built whole either way), and
+# nothing after it: no second run follows, and no address is read back.
+if [[ "$NETWORK_ONLY" == "true" ]]; then
+  run_cdk_deploy "${STACK_PREFIX}Network"
+  log "CDK deploy complete: ${STACK_PREFIX}Network"
+  NETWORK_VPC=$(deployed_output "$OUTPUTS_FILE" "${STACK_PREFIX}Network" "VpcId")
+  NETWORK_SUBNETS=$(deployed_output "$OUTPUTS_FILE" "${STACK_PREFIX}Network" "PrivateSubnetIds")
+  header "Network deployed (--network-only)"
+  echo -e "  ${GREEN}VPC:${NC}              ${BOLD}${NETWORK_VPC:-<not in $OUTPUTS_FILE: read the VpcId output of ${STACK_PREFIX}Network>}${NC}"
+  echo -e "  ${GREEN}Private subnets:${NC}  ${BOLD}${NETWORK_SUBNETS:-<not in $OUTPUTS_FILE: read the PrivateSubnetIds output of ${STACK_PREFIX}Network>}${NC}"
+  echo ""
+  if [[ "$VPC_BPA_MODE" == "block-bidirectional" ]]; then
+    info "Nothing else is deployed. VPC Block Public Access is on here (block-bidirectional): have the VPC excluded"
+    info "(allow-bidirectional) before the next run. Its private subnets alone are not enough by AWS's statement, which"
+    info "has the NAT gateways in the public subnets blocked as well: $VPC_BPA_GUIDE."
+  else
+    info "Nothing else is deployed. Where VPC Block Public Access is on, have each of these private subnets"
+    info "excluded (allow-bidirectional), or the VPC, before the next run: $VPC_BPA_GUIDE."
+  fi
+  info "Then run the same command without --network-only."
+  exit 0
+fi
+
+run_cdk_deploy --all
 log "CDK deploy complete"
 
 CF_DOMAIN=$(deployed_output "$OUTPUTS_FILE" "${STACK_PREFIX}Compute" "DistributionDomainName")
@@ -924,7 +1340,7 @@ if [[ "$APP_HOST_PENDING" == "true" ]]; then
   config_set "$APP_HOST_KEY" "$APP_HOST"
   ADDRESS_CTX=(-c "appHost=${APP_HOST}")
   info "Application address: https://$APP_HOST (saved in $DEPLOY_CONFIG)"
-  run_cdk_deploy
+  run_cdk_deploy --all
   log "Second CDK deploy complete"
 fi
 
@@ -948,7 +1364,8 @@ fi
 if [[ "$SERVICE_STOPPED" == "on" ]]; then
   warn "The service is deployed stopped (desired count 0): the address below answers with an error."
   warn "Read its count and wait for its tasks to end before going on: docs/UPGRADE_RUNBOOK.md,"
-  warn "'A release that forbids mixed versions', step 3. The next deploy without --stopped starts it again."
+  warn "'A release that forbids mixed versions'. The next deploy without --stopped starts it again:"
+  warn "change nothing else in that run."
 fi
 
 echo -e "  ${GREEN}Application URL:${NC}    ${BOLD}$APP_URL${NC}"
@@ -985,6 +1402,10 @@ QUICK_REDEPLOY=$(printf '%q ' ./deploy.sh "${QUICK_COMMON[@]}" "${QUICK_TOPOLOGY
 QUICK_UPGRADE=$(printf '%q ' ./deploy.sh --image-latest "${QUICK_COMMON[@]}" "${QUICK_TOPOLOGY[@]}")
 echo -e "    Redeploy (settings in .env, same image):  ${BOLD}${QUICK_REDEPLOY% }${NC}"
 echo -e "    Upgrade to the newest release:            ${BOLD}${QUICK_UPGRADE% }${NC}"
+if [[ "$METERING" == "detach" ]]; then
+  echo -e "    Metering, step 2 of 3: delete ${STACK_PREFIX}Metering (docs/METERING.md, \"De-wire the module\")."
+  echo -e "    Metering, step 3 of 3: then the Redeploy command above, which names no metering option (and no METERING in .env)."
+fi
 if [[ -n "$EFFECTIVE_DOMAIN" ]]; then
   echo -e "    DNS CNAME:        ${BOLD}$EFFECTIVE_DOMAIN → $CF_DOMAIN${NC}"
 fi

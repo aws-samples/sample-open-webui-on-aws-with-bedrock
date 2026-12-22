@@ -47,6 +47,17 @@ describe('the permitted groups', () => {
     expect(permittedGroups(true, settings('admin,metering-canary'))).toEqual(['admin', 'metering-canary']);
   });
 
+  test('the served check\'s group is last, and only with the check on', () => {
+    expect(permittedGroups(false, undefined, true)).toEqual([...permittedGroups(false), 'served-check']);
+    expect(permittedGroups(true, undefined, true)).toEqual([...permittedGroups(false), 'metering-canary', 'served-check']);
+    expect(permittedGroups(false, settings('admin,user'), false)).toEqual(['admin', 'user']);
+    // The check's group is no role of the application: a list that names it
+    // is refused with the check on, and is the deployment's own without it.
+    expect(() => permittedGroups(false, settings('served-check,admin'), true))
+      .toThrow('OAUTH_ALLOWED_ROLES names the group "served-check", which with servedCheck=on is the served check\'s own');
+    expect(permittedGroups(false, settings('served-check,admin'), false)).toEqual(['served-check', 'admin']);
+  });
+
   test('split as Open WebUI splits it: white space around a name and empty entries are dropped', () => {
     expect(permittedGroups(false, settings(' admin , user,,power-users, '))).toEqual(['admin', 'user', 'power-users']);
     expect(permittedGroups(false, settings('admin,admin'))).toEqual(['admin']);

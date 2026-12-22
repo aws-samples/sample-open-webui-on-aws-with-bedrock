@@ -7,6 +7,9 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
+import * as events from 'aws-cdk-lib/aws-events';
+import * as targets from 'aws-cdk-lib/aws-events-targets';
+import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as cr from 'aws-cdk-lib/custom-resources';
 import * as scheduler from 'aws-cdk-lib/aws-scheduler';
 import * as sns from 'aws-cdk-lib/aws-sns';
@@ -15,7 +18,13 @@ import * as path from 'path';
 import { Construct } from 'constructs';
 import { TemporaryDirectoryCode } from './temporary-asset';
 import { vendoredPackagesDir } from './vendored-packages';
+import { alarmNamePrefix } from './alarm-notification';
+import { CANARY_PASSWORD_LENGTH } from './auth-settings';
 import { METERING_CANARY_GROUP } from './gateway-settings';
+import type { ServedCanaryLanes } from './served-canary-settings';
+import {
+  SERVED_CHECK_GROUP, SERVED_CHECK_METRICS, SERVED_CHECK_NAMESPACE, SERVED_CHECK_RATE_MINUTES, SERVED_CHECK_USERNAME,
+} from './served-check-settings';
 
 export interface GatewayStackProps extends cdk.StackProps {
   userPool: cognito.UserPool;
@@ -32,11 +41,25 @@ export interface GatewayStackProps extends cdk.StackProps {
    */
   metering?: boolean;
   /**
+   * The step that takes the module out of a deployment that has the Metering
+   * stack (`-c metering=detach`, docs/METERING.md "De-wire the module"): the
+   * stack is what it is without metering, and keeps the canary app client
+   * with the export of its id, which the deployed Metering stack still reads.
+   */
+  meteringDetach?: boolean;
+  /**
    * The gateway's group check (lib/gateway-settings.ts): the groups of which a
    * token's `cognito:groups` must hold one. Absent ⇒ no claim rule: the
    * authorizer checks the issuer and the app client alone.
    */
   permittedGroups?: string[];
+  /**
+   * The served check (lib/served-check-settings.ts), opt-in: a scheduled
+   * request on each of these lanes, as a user of the check's own that the
+   * gateway admits, whatever the metering setting is. Absent (the default) ⇒
+   * nothing of it is made, and no model is called on a schedule.
+   */
+  servedCheck?: { lanes: ServedCanaryLanes };
 }
 
 /** The inference target's name: the prefix of the model ids the gateway lists. */
@@ -118,7 +141,10 @@ export class GatewayStack extends cdk.Stack {
     // 5 minutes and auto-rolls-back on errors (docs/METERING.md).
     let interceptorInvokeArn: string;
     let interceptor: lambda.Function;
-    if (props.metering) {
+    // Made with metering on, and kept by the detach step: there the gateway
+    // no longer admits it (AllowedClients below), and it stays only because
+    // its id is an export the deployed Metering stack reads.
+    if (props.metering || props.meteringDetach) {
       // Canary app client: the metering canaries authenticate as REAL pool
       // users (the main app client is SRP+secret, unusable headlessly). Added
       // to the gateway's AllowedClients below so canary JWTs pass inbound auth
@@ -143,7 +169,43 @@ export class GatewayStack extends cdk.Stack {
         disableOAuth: true,
         accessTokenValidity: cdk.Duration.minutes(60),
       });
-
+      if (!props.metering) {
+        // The name CDK gave the reference when the Metering stack read it.
+        this.exportValue(this.canaryClient.userPoolClientId);
+      }
+    }
+    // ── The served check's client and group (opt-in, servedCheck=on) ───────
+    // A client of the check's own, admitted by the gateway in every state of
+    // the metering setting, so the check outlives the module. Like the
+    // canaries' client it offers one flow, ADMIN_USER_PASSWORD_AUTH, served
+    // only through AdminInitiateAuth (a SigV4 call that needs that action on
+    // this pool, which the check's function holds): no public flow, no
+    // Managed Login, no secret to keep (infra/test/sign-in-surface.test.ts
+    // holds every client the gateway trusts to this).
+    //
+    // The group is the check's alone. Where the group check is on it is what
+    // the check's user passes by (lib/gateway-settings.ts adds it to the
+    // list); it is no role of the application (OAUTH_ALLOWED_ROLES) and no
+    // cost-center group (config/metering-groups.json), so the user it holds
+    // gets a model through the gateway and nothing else.
+    let servedCheckClient: cognito.UserPoolClient | undefined;
+    let servedCheckGroup: cognito.CfnUserPoolGroup | undefined;
+    if (props.servedCheck) {
+      servedCheckClient = new cognito.UserPoolClient(this, 'ServedCheckClient', {
+        userPool: props.userPool,
+        userPoolClientName: `${envPrefix}served-check`,
+        generateSecret: false,
+        authFlows: { adminUserPassword: true },
+        disableOAuth: true,
+        accessTokenValidity: cdk.Duration.minutes(60),
+      });
+      servedCheckGroup = new cognito.CfnUserPoolGroup(this, 'ServedCheckGroup', {
+        userPoolId: props.userPool.userPoolId,
+        groupName: SERVED_CHECK_GROUP,
+        description: 'The served check\'s user: passes the inference gateway\'s group check. Not an application role.',
+      });
+    }
+    if (props.metering) {
       // The canaries' group: what their users pass the gateway's group check
       // through. A group of its own, in the check's list only: not a role of
       // the application (OAUTH_ALLOWED_ROLES) and not a cost-center group
@@ -375,9 +437,11 @@ export class GatewayStack extends cdk.Stack {
         AuthorizerConfiguration: {
           CustomJWTAuthorizer: {
             DiscoveryUrl: discoveryUrl,
-            AllowedClients: this.canaryClient
-              ? [props.userPoolClient.userPoolClientId, this.canaryClient.userPoolClientId]
-              : [props.userPoolClient.userPoolClientId],
+            AllowedClients: [
+              props.userPoolClient.userPoolClientId,
+              ...(props.metering && this.canaryClient ? [this.canaryClient.userPoolClientId] : []),
+              ...(servedCheckClient ? [servedCheckClient.userPoolClientId] : []),
+            ],
             // The group check: one claim rule, in the shape the service was
             // measured to take and to enforce. A token whose cognito:groups
             // holds none of the list is refused with 403 insufficient_scope.
@@ -574,5 +638,125 @@ export class GatewayStack extends cdk.Stack {
       description: 'Base URL for Open WebUI OpenAI connections (system_oauth) and the Claude pipe.',
     });
     new cdk.CfnOutput(this, 'MantleRegion', { value: mantleRegion });
+
+    // ── The served check (opt-in, servedCheck=on) ──────────────────────────
+    // On a schedule: is a request the gateway admits answered by a model, on
+    // each lane? (gateway/served-check/index.py.) It is here and not in the
+    // Metering stack so that a deployment without the module, or one that is
+    // taking it out, has it. It reads and writes no table and no bus.
+    if (props.servedCheck && servedCheckClient && servedCheckGroup) {
+      const password = new secretsmanager.Secret(this, 'ServedCheckPassword', {
+        secretName: `open-webui/${envPrefix}served-check-password`,
+        description: 'Password of the served check\'s user in the Cognito pool\'s own directory.',
+        // The length the canaries' password has: lib/auth-settings.ts refuses
+        // a passwordMinLength above it, and mfa=required, with the check on.
+        generateSecretString: { excludePunctuation: false, passwordLength: CANARY_PASSWORD_LENGTH },
+      });
+      const fn = new lambda.Function(this, 'ServedCheck', {
+        functionName: `${envPrefix}open-webui-served-check`,
+        description: 'Served check: a scheduled request on each lane of the inference gateway, as a user of its own.',
+        runtime: lambda.Runtime.PYTHON_3_12,
+        handler: 'index.handler',
+        code: lambda.Code.fromAsset(path.join(__dirname, '..', '..', 'gateway', 'served-check')),
+        timeout: cdk.Duration.minutes(2),
+        memorySize: 256,
+        environment: {
+          USER_POOL_ID: props.userPool.userPoolId,
+          CLIENT_ID: servedCheckClient.userPoolClientId,
+          PASSWORD_SECRET_ARN: password.secretArn,
+          GATEWAY_URL: this.gatewayInferenceUrl,
+          USERNAME: SERVED_CHECK_USERNAME,
+          GROUP: SERVED_CHECK_GROUP,
+          TARGET_PREFIX: `${INFERENCE_TARGET_NAME}/`,
+          LANES: JSON.stringify(props.servedCheck.lanes),
+          METRIC_NAMESPACE: SERVED_CHECK_NAMESPACE,
+        },
+        logRetention: logs.RetentionDays.ONE_MONTH,
+      });
+      // The group is there before the function can run.
+      fn.node.addDependency(servedCheckGroup);
+      password.grantRead(fn);
+      fn.addToRolePolicy(new iam.PolicyStatement({
+        // The check makes its own user, sets its password, puts it in the
+        // check's group and signs it in. Cognito authorizes each of these on
+        // the pool, not on a user or a group, so the statement can name
+        // neither: this role could do the same to any user of the pool, as
+        // the canaries' roles can. It holds no Amazon Bedrock action: the
+        // model is called by the gateway's role, for the token.
+        //
+        // The pool's ARN is written from its id, which this stack reads
+        // already: reading the ARN would make the Auth stack export it, and
+        // an export is what a later servedCheck=off could not drop while
+        // this stack still imports it.
+        actions: ['cognito-idp:AdminGetUser', 'cognito-idp:AdminCreateUser',
+                  'cognito-idp:AdminSetUserPassword', 'cognito-idp:AdminInitiateAuth',
+                  'cognito-idp:AdminAddUserToGroup'],
+        resources: [
+          `arn:${cdk.Aws.PARTITION}:cognito-idp:${cdk.Aws.REGION}:${cdk.Aws.ACCOUNT_ID}:userpool/${props.userPool.userPoolId}`,
+        ],
+      }));
+      fn.addToRolePolicy(new iam.PolicyStatement({
+        // PutMetricData takes no resource; the namespace is the bound.
+        actions: ['cloudwatch:PutMetricData'],
+        resources: ['*'],
+        conditions: { StringEquals: { 'cloudwatch:namespace': SERVED_CHECK_NAMESPACE } },
+      }));
+      // A run that fails is not tried again: each try is a model call on
+      // every lane, and the next run is the next reading. One failed run is
+      // then one error of the function.
+      fn.configureAsyncInvoke({ retryAttempts: 0 });
+      new events.Rule(this, 'ServedCheckSchedule', {
+        description: 'Runs the served check.',
+        schedule: events.Schedule.rate(cdk.Duration.minutes(SERVED_CHECK_RATE_MINUTES)),
+        targets: [new targets.LambdaFunction(fn)],
+      });
+
+      // Two alarms, as the served canary has. They notify where the
+      // deployment's other alarms do (alarmNotification, lib/alarm-notification.ts).
+      const period = cdk.Duration.minutes(SERVED_CHECK_RATE_MINUTES);
+      const alarmName = `${alarmNamePrefix(props.environmentPrefix)}-served-check`;
+      new cloudwatch.Alarm(this, 'ServedCheckAlarm', {
+        alarmName,
+        alarmDescription: 'A run of the served check failed: on a lane, a request the gateway admits was not answered by a model. The log of the function names the lane, the status and the error code.',
+        metric: new cloudwatch.Metric({
+          namespace: SERVED_CHECK_NAMESPACE,
+          metricName: SERVED_CHECK_METRICS.failure,
+          statistic: 'Sum',
+          period,
+        }),
+        threshold: 1,
+        evaluationPeriods: 1,
+        comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      });
+      // The alarm above reads the failure metric alone and takes missing
+      // data as healthy, so a check that stops running would read healthy
+      // for ever. Every run that ends reports one of OK or Failure: neither
+      // in two periods in a row is the check gone silent. Two, because a run
+      // at the end of a period reports in the next. A new deployment is in
+      // ALARM here until its first runs have reported.
+      const reports = (metricName: string) => new cloudwatch.Metric({
+        namespace: SERVED_CHECK_NAMESPACE, metricName, statistic: 'SampleCount', period,
+      });
+      new cloudwatch.Alarm(this, 'ServedCheckSilentAlarm', {
+        alarmName: `${alarmName}-silent`,
+        alarmDescription: 'The served check reported neither OK nor Failure in 2 periods: it is not running, or fails before it can write its metric.',
+        metric: new cloudwatch.MathExpression({
+          expression: 'FILL(ok, 0) + FILL(failure, 0)',
+          label: 'served check reports',
+          period,
+          usingMetrics: {
+            ok: reports(SERVED_CHECK_METRICS.ok),
+            failure: reports(SERVED_CHECK_METRICS.failure),
+          },
+        }),
+        comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+        threshold: 1,
+        evaluationPeriods: 2,
+        datapointsToAlarm: 2,
+        treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+      });
+      new cdk.CfnOutput(this, 'ServedCheckFunctionName', { value: fn.functionName });
+    }
   }
 }

@@ -12,6 +12,7 @@
  */
 import { AppSettings, loadAppSettings } from './app-settings';
 import { absent } from './data-settings';
+import { SERVED_CHECK_GROUP } from './served-check-settings';
 
 /** The group the metering canaries' users pass the check through (lib/gateway-stack.ts makes it). */
 export const METERING_CANARY_GROUP = 'metering-canary';
@@ -42,11 +43,16 @@ export function checkedGatewaySettings(raw: { gatewayGroupCheck?: unknown }): Ga
 /**
  * The groups the gateway permits: `OAUTH_ALLOWED_ROLES` of
  * config/app-settings.json, split on commas as Open WebUI splits it, and the
- * canary's group when metering is on. The gateway takes no list of its own:
+ * canary's group when metering is on, and the served check's group when the
+ * check is on (lib/served-check-settings.ts). The gateway takes no list of its own:
  * the Compute stack's value is held equal to this file's by
  * test/deploy-by-cloudformation.test.ts and test/sign-in-surface.test.ts.
  */
-export function permittedGroups(metering: boolean, settings: AppSettings = loadAppSettings()): string[] {
+export function permittedGroups(
+  metering: boolean,
+  settings: AppSettings = loadAppSettings(),
+  servedCheck = false,
+): string[] {
   const roles = settings.setByStack?.OAUTH_ALLOWED_ROLES;
   if (typeof roles !== 'string') {
     throw new Error('config/app-settings.json: setByStack.OAUTH_ALLOWED_ROLES is not set; the gateway\'s group check has no list.');
@@ -64,8 +70,18 @@ export function permittedGroups(metering: boolean, settings: AppSettings = loadA
       );
     }
   }
-  const all = metering && !groups.includes(METERING_CANARY_GROUP) ? [...groups, METERING_CANARY_GROUP] : groups;
-  return [...new Set(all)];
+  if (servedCheck && groups.includes(SERVED_CHECK_GROUP)) {
+    throw new Error(
+      `config/app-settings.json: OAUTH_ALLOWED_ROLES names the group ${JSON.stringify(SERVED_CHECK_GROUP)}, `
+      + 'which with servedCheck=on is the served check\'s own: its user would hold a role of the application. '
+      + 'Rename the role, or leave servedCheck off.',
+    );
+  }
+  return [...new Set([
+    ...groups,
+    ...(metering ? [METERING_CANARY_GROUP] : []),
+    ...(servedCheck ? [SERVED_CHECK_GROUP] : []),
+  ])];
 }
 
 /**
